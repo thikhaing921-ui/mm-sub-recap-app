@@ -27,7 +27,20 @@ import {
   resetQuotaUsage,
   saveUserQuotaTargets,
 } from '../utils/quotaTracker';
-import { resetAllRouterCooldowns } from '../services/aiTaskRouter';
+import {
+  GEMINI_QUALITY_TRANSLATE_MODELS,
+  GITHUB_VISION_MODELS,
+  GROQ_TEXT_MODELS,
+  resetAllRouterCooldowns,
+} from '../services/aiTaskRouter';
+import { GROQ_STT_LOCKED_CHAIN } from '../services/groqService';
+import {
+  KeyModelHealthSnapshot,
+  PoolHealthSnapshot,
+  clearKeyHealth,
+  formatRemainingDurationLabel,
+  getPoolHealthSnapshot,
+} from '../utils/keyHealthStore';
 
 interface ApiQuotaTrackerProps {
   uiLanguage: UILanguage;
@@ -562,6 +575,159 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
     setTick((t) => t + 1);
   };
 
+  const handleResetProviderCooldowns = (provider?: 'gemini' | 'groq' | 'github') => {
+    clearKeyHealth(provider);
+    resetAllRouterCooldowns(true, provider);
+    const label =
+      provider === 'gemini'
+        ? 'Gemini'
+        : provider === 'groq'
+        ? 'Groq'
+        : provider === 'github'
+        ? 'GitHub Models'
+        : isMy
+        ? 'Key အားလုံး'
+        : 'All Keys';
+    setVerifyFeedback(
+      isMy
+        ? `${label} Cooldown နှင့် Health မှတ်တမ်းများကို Reset လုပ်ပြီးပါပြီ။`
+        : `Reset cooldowns and health status for ${label}.`
+    );
+    setTick((t) => t + 1);
+  };
+
+  const groqHealthModels = useMemo(
+    () => Array.from(new Set([...GROQ_STT_LOCKED_CHAIN, GROQ_TEXT_MODELS[0]])),
+    []
+  );
+
+  const liveHealthSnapshots = useMemo(() => {
+    void tick;
+    const now = Date.now();
+    return {
+      gemini: getPoolHealthSnapshot('gemini', orderedGeminiKeys, GEMINI_QUALITY_TRANSLATE_MODELS, now),
+      groq: getPoolHealthSnapshot('groq', orderedGroqKeys, groqHealthModels, now),
+      github: getPoolHealthSnapshot('github', orderedGitHubKeys, GITHUB_VISION_MODELS, now),
+    };
+  }, [tick, orderedGeminiKeys, orderedGroqKeys, orderedGitHubKeys, groqHealthModels]);
+
+  const renderLiveModelHealthBadge = (cell: KeyModelHealthSnapshot | undefined) => {
+    if (!cell || cell.status === 'ready') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 whitespace-nowrap">
+          <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
+          <span>Ready</span>
+        </span>
+      );
+    }
+    if (cell.status === 'rpm_cooldown') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/40 font-mono-tabular whitespace-nowrap">
+          <Clock className="w-2.5 h-2.5 shrink-0" />
+          <span>
+            {isMy
+              ? `RPM Cooldown (${cell.remainingSec}s ကျန်)`
+              : `RPM Cooldown (${cell.remainingSec}s)`}
+          </span>
+        </span>
+      );
+    }
+    if (cell.status === 'rpd_exhausted') {
+      const remLabel = formatRemainingDurationLabel(cell.remainingSec);
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/40 font-mono-tabular whitespace-nowrap">
+          <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+          <span>{isMy ? `RPD ကုန်ပြီ (${remLabel} ကျန်)` : `RPD Exhausted (${remLabel})`}</span>
+        </span>
+      );
+    }
+    if (cell.status === 'busy_503') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-orange-500/15 text-orange-300 border border-orange-500/40 font-mono-tabular whitespace-nowrap">
+          <Clock className="w-2.5 h-2.5 shrink-0" />
+          <span>
+            {isMy ? `503 Busy (${cell.remainingSec}s ကျန်)` : `503 Busy (${cell.remainingSec}s)`}
+          </span>
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-950/75 text-red-300 border border-red-600/50 whitespace-nowrap">
+        <XCircle className="w-2.5 h-2.5 shrink-0" />
+        <span>Dead Key (401/403)</span>
+      </span>
+    );
+  };
+
+  const renderLiveProviderHealthTable = (opts: {
+    provider: 'gemini' | 'groq' | 'github';
+    title: string;
+    accentClass: string;
+    keys: string[];
+    models: readonly string[];
+    snapshot: PoolHealthSnapshot;
+  }) => {
+    if (opts.keys.length === 0) return null;
+    return (
+      <div
+        key={opts.provider}
+        className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5 space-y-2"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className={`text-[11px] font-bold uppercase tracking-wide ${opts.accentClass}`}>
+              {opts.title}
+            </span>
+            <span className="text-[10px] font-mono-tabular text-slate-300">
+              {opts.snapshot.readyKeys}/{opts.snapshot.totalKeys} Ready
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleResetProviderCooldowns(opts.provider)}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer font-myanmar"
+          >
+            <RotateCcw className="w-2.5 h-2.5" />
+            <span>Reset Cooldowns</span>
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-[11px]">
+            <thead>
+              <tr className="border-b border-slate-800 text-[10px] text-slate-400">
+                <th className="py-1 pr-2 font-medium">Key</th>
+                {opts.models.map((m) => (
+                  <th key={m} className="py-1 px-2 font-mono font-medium whitespace-nowrap">
+                    {m}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {opts.keys.map((k, idx) => {
+                const snap = opts.snapshot.keys[idx];
+                return (
+                  <tr key={k}>
+                    <td className="py-1.5 pr-2 font-mono-tabular text-slate-300 whitespace-nowrap">
+                      <span className="text-slate-500 mr-1">#{idx + 1}</span>
+                      {maskKey(k)}
+                    </td>
+                    {opts.models.map((m) => (
+                      <td key={m} className="py-1.5 px-2">
+                        {renderLiveModelHealthBadge(snap?.models[m])}
+                      </td>
+                    ))}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 space-y-4">
       {/* Header Row */}
@@ -626,6 +792,59 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
           >
             ✕
           </button>
+        </div>
+      )}
+
+      {/* Live Key × Model Pool Health Dashboard (1s Live Countdown) */}
+      {(orderedGeminiKeys.length > 0 ||
+        orderedGroqKeys.length > 0 ||
+        orderedGitHubKeys.length > 0) && (
+        <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span className="text-xs font-semibold text-slate-100 font-myanmar">
+                {isMy
+                  ? 'Live Key × Model Pool အခြေအနေ (အချိန်နှင့်တပြေးညီ)'
+                  : 'Live Key × Model Pool Status'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleResetProviderCooldowns()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer font-myanmar"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>{isMy ? 'Reset Cooldowns (All)' : 'Reset Cooldowns (All)'}</span>
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {renderLiveProviderHealthTable({
+              provider: 'gemini',
+              title: 'Gemini',
+              accentClass: 'text-indigo-300',
+              keys: orderedGeminiKeys,
+              models: GEMINI_QUALITY_TRANSLATE_MODELS,
+              snapshot: liveHealthSnapshots.gemini,
+            })}
+            {renderLiveProviderHealthTable({
+              provider: 'groq',
+              title: 'Groq',
+              accentClass: 'text-amber-300',
+              keys: orderedGroqKeys,
+              models: groqHealthModels,
+              snapshot: liveHealthSnapshots.groq,
+            })}
+            {renderLiveProviderHealthTable({
+              provider: 'github',
+              title: 'GitHub Models',
+              accentClass: 'text-cyan-300',
+              keys: orderedGitHubKeys,
+              models: GITHUB_VISION_MODELS,
+              snapshot: liveHealthSnapshots.github,
+            })}
+          </div>
         </div>
       )}
 

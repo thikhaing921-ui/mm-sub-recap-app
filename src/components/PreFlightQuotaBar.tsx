@@ -18,6 +18,16 @@ import {
   QuotaProvider,
   getKeyQuotaStats,
 } from '../utils/quotaTracker';
+import {
+  GEMINI_QUALITY_TRANSLATE_MODELS,
+  GITHUB_VISION_MODELS,
+} from '../services/aiTaskRouter';
+import { GROQ_STT_LOCKED_CHAIN } from '../services/groqService';
+import {
+  PoolHealthSnapshot,
+  formatRemainingDurationLabel,
+  getPoolHealthSnapshot,
+} from '../utils/keyHealthStore';
 
 export interface PreFlightQuotaBarProps {
   uiLanguage: UILanguage;
@@ -39,6 +49,7 @@ interface PoolHealth {
   invalidKeys: number;
   usedRequestsToday: number;
   remainingGroqMinutes?: number;
+  snapshot: PoolHealthSnapshot;
 }
 
 function normalizePool(primary: string | undefined, pool: string[] | undefined): string[] {
@@ -53,26 +64,35 @@ function normalizePool(primary: string | undefined, pool: string[] | undefined):
 function analyzePool(
   provider: QuotaProvider,
   label: string,
-  keys: string[]
+  keys: string[],
+  models: readonly string[]
 ): PoolHealth {
-  let readyKeys = 0;
-  let cooldownKeys = 0;
-  let invalidKeys = 0;
+  const snapshot = getPoolHealthSnapshot(provider, keys, models);
   let usedRequestsToday = 0;
   let usedAudioSecondsToday = 0;
+  let trackerInvalidCount = 0;
+  let trackerCooldownCount = 0;
 
   for (const key of keys) {
     const stats = getKeyQuotaStats(provider, key);
     usedRequestsToday += stats.dailyRequests;
     usedAudioSecondsToday += stats.dailyAudioSeconds;
     if (stats.status === 'invalid_key') {
-      invalidKeys++;
+      trackerInvalidCount++;
     } else if (stats.status === 'cooldown_429') {
-      cooldownKeys++;
-    } else {
-      readyKeys++;
+      trackerCooldownCount++;
     }
   }
+
+  const invalidKeys = Math.max(snapshot.deadKeys, trackerInvalidCount);
+  const cooldownKeys = Math.max(
+    snapshot.coolingKeys + snapshot.rpdExhaustedKeys + snapshot.busyKeys,
+    trackerCooldownCount
+  );
+  const readyKeys = Math.max(
+    0,
+    Math.min(snapshot.readyKeys, keys.length - invalidKeys)
+  );
 
   const remainingGroqMinutes =
     provider === 'groq'
@@ -92,6 +112,7 @@ function analyzePool(
     invalidKeys,
     usedRequestsToday,
     remainingGroqMinutes,
+    snapshot,
   };
 }
 
@@ -112,7 +133,11 @@ export const PreFlightQuotaBar: React.FC<PreFlightQuotaBarProps> = ({
   useEffect(() => {
     const onQuotaUpdate = () => setQuotaTick((t) => t + 1);
     window.addEventListener(QUOTA_UPDATED_EVENT, onQuotaUpdate);
-    return () => window.removeEventListener(QUOTA_UPDATED_EVENT, onQuotaUpdate);
+    const interval = window.setInterval(() => setQuotaTick((t) => t + 1), 1000);
+    return () => {
+      window.removeEventListener(QUOTA_UPDATED_EVENT, onQuotaUpdate);
+      window.clearInterval(interval);
+    };
   }, []);
 
   const health = useMemo(() => {
@@ -127,9 +152,14 @@ export const PreFlightQuotaBar: React.FC<PreFlightQuotaBarProps> = ({
       settings.githubApiKeyPool
     );
 
-    const gemini = analyzePool('gemini', 'Gemini', geminiKeys);
-    const groq = analyzePool('groq', 'Groq STT', groqKeys);
-    const github = analyzePool('github', 'GitHub OCR', githubKeys);
+    const gemini = analyzePool(
+      'gemini',
+      'Gemini',
+      geminiKeys,
+      GEMINI_QUALITY_TRANSLATE_MODELS
+    );
+    const groq = analyzePool('groq', 'Groq STT', groqKeys, GROQ_STT_LOCKED_CHAIN);
+    const github = analyzePool('github', 'GitHub OCR', githubKeys, GITHUB_VISION_MODELS);
 
     // Estimate workload for currently loaded video (exact cache duration if available, else conservative MB estimate)
     let estDurationMin = 0;
@@ -175,11 +205,41 @@ export const PreFlightQuotaBar: React.FC<PreFlightQuotaBarProps> = ({
         : 0;
 
     const warnings: string[] = [];
-    if (gemini.readyKeys === 0) {
+    const describePoolWait = (pool: PoolHealth, displayName: string): string | null => {
+      if (pool.totalKeys === 0 || pool.readyKeys > 0) return null;
+      const snap = pool.snapshot;
+      if (snap.soonestTransientWaitSec > 0) {
+        const lbl = formatRemainingDurationLabel(snap.soonestTransientWaitSec);
+        return isMy
+          ? `${displayName} Key အားလုံး ခေတ္တ Cooldown (${lbl} စောင့်ပါ)`
+          : `All ${displayName} keys cooling (~${lbl} left)`;
+      }
+      if (snap.soonestRpdWaitSec > 0) {
+        const lbl = formatRemainingDurationLabel(snap.soonestRpdWaitSec);
+        return isMy
+          ? `${displayName} Key အားလုံး RPD ကုန်ပြီ (${lbl} စောင့်ပါ သို့ Key အသစ်ထည့်ပါ)`
+          : `All ${displayName} keys RPD exhausted (${lbl} until reset)`;
+      }
+      if (pool.invalidKeys >= pool.totalKeys) {
+        return isMy
+          ? `${displayName} Key မှား/ပိတ်ခံထားရသည် (401/403)`
+          : `${displayName} key invalid/blocked (401/403)`;
+      }
+      return null;
+    };
+
+    if (gemini.totalKeys === 0) {
       warnings.push(
         isMy
-          ? 'Gemini Key မရှိသေး (သို့) Cooldown ဖြစ်နေပါသည်'
-          : 'No active Gemini API key ready'
+          ? 'Gemini Key မရှိသေးပါ (Keys Modal တွင် ထည့်ပါ)'
+          : 'No Gemini API key configured'
+      );
+    } else if (gemini.readyKeys === 0) {
+      warnings.push(
+        describePoolWait(gemini, 'Gemini') ||
+          (isMy
+            ? 'Gemini Key အားလုံး Cooldown ဖြစ်နေပါသည်'
+            : 'No active Gemini API key ready')
       );
     }
     if (!hasAudioCache && groq.totalKeys === 0 && settings.sttEngine !== 'gemini_primary') {
@@ -188,6 +248,9 @@ export const PreFlightQuotaBar: React.FC<PreFlightQuotaBarProps> = ({
           ? 'Groq Key မရှိသေးပါ (Audio STT အတွက် ထည့်ထားသင့်သည်)'
           : 'No Groq API key configured for Whisper STT'
       );
+    } else if (!hasAudioCache && groq.totalKeys > 0 && groq.readyKeys === 0) {
+      const w = describePoolWait(groq, 'Groq');
+      if (w) warnings.push(w);
     }
     if (
       !hasCompleteVisionCache &&
@@ -195,9 +258,10 @@ export const PreFlightQuotaBar: React.FC<PreFlightQuotaBarProps> = ({
       github.readyKeys === 0
     ) {
       warnings.push(
-        isMy
-          ? 'GitHub Token မရှိသေးပါ (Vision OCR အတွက် ထည့်ထားပါ)'
-          : 'No active GitHub Token for Vision OCR'
+        describePoolWait(github, 'GitHub') ||
+          (isMy
+            ? 'GitHub Token မရှိသေးပါ (Vision OCR အတွက် ထည့်ထားပါ)'
+            : 'No active GitHub Token for Vision OCR')
       );
     }
     if (
@@ -324,6 +388,13 @@ export const PreFlightQuotaBar: React.FC<PreFlightQuotaBarProps> = ({
           <KeyRound className="w-2.5 h-2.5" />
           <span>{isMy ? 'Key စစ်/ထည့်' : 'Keys'}</span>
         </button>
+      </div>
+
+      {/* Compact Live Ready Summary Line */}
+      <div className="text-[10px] font-mono-tabular text-slate-300 truncate">
+        Gemini: {health.gemini.readyKeys}/{health.gemini.totalKeys} Ready • Groq:{' '}
+        {health.groq.readyKeys}/{health.groq.totalKeys} Ready • GitHub:{' '}
+        {health.github.readyKeys}/{health.github.totalKeys} Ready
       </div>
 
       {/* Live Key Pool Chips */}

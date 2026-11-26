@@ -1,3 +1,17 @@
+import {
+  GEMINI_QUALITY_TRANSLATE_MODELS,
+  GITHUB_VISION_MODELS,
+  loadGeminiKeysOrdered,
+  loadGitHubTokensOrdered,
+  loadGroqKeysOrdered,
+} from '../services/aiTaskRouter';
+import { GROQ_STT_LOCKED_CHAIN } from '../services/groqService';
+import {
+  formatRemainingDurationLabel,
+  getPoolHealthSnapshot,
+} from './keyHealthStore';
+import type { QuotaProvider } from './quotaTracker';
+
 export type PipelineStopCategory =
   | 'gemini_quota_exhausted'
   | 'groq_quota_exhausted'
@@ -26,6 +40,125 @@ export interface PipelineStopDiagnosis {
   needsKeyAction: 'gemini' | 'groq' | null;
   canResumeDirectly: boolean;
   rawError: string;
+}
+
+function diagnoseProviderPoolState(
+  provider: QuotaProvider,
+  providerLabel: string,
+  stageLabelMy: string,
+  stageLabelEn: string,
+  rawMsg: string
+): PipelineStopDiagnosis | null {
+  const keys =
+    provider === 'gemini'
+      ? loadGeminiKeysOrdered()
+      : provider === 'groq'
+      ? loadGroqKeysOrdered()
+      : loadGitHubTokensOrdered();
+  if (keys.length === 0) return null;
+
+  const models =
+    provider === 'gemini'
+      ? GEMINI_QUALITY_TRANSLATE_MODELS
+      : provider === 'groq'
+      ? GROQ_STT_LOCKED_CHAIN
+      : GITHUB_VISION_MODELS;
+  const snap = getPoolHealthSnapshot(provider, keys, models);
+  if (snap.readyKeys > 0) return null;
+
+  const needsKeyAction: 'gemini' | 'groq' | null =
+    provider === 'groq' ? 'groq' : provider === 'gemini' ? 'gemini' : null;
+
+  if (
+    snap.deadKeys > 0 &&
+    snap.coolingKeys === 0 &&
+    snap.busyKeys === 0 &&
+    snap.rpdExhaustedKeys === 0
+  ) {
+    return {
+      category:
+        provider === 'groq'
+          ? 'missing_or_invalid_groq_key'
+          : 'missing_or_invalid_gemini_key',
+      severity: 'error',
+      badgeMy: `${providerLabel} Key မှားယွင်း/ပိတ်ခံရသည် (401/403)`,
+      badgeEn: `${providerLabel} Key Invalid / Blocked (401/403)`,
+      stageLabelMy,
+      stageLabelEn,
+      titleMy:
+        'API Key မှားယွင်း/ပိတ်ခံထားရပါသည် (401/403) — Keys Modal တွင် ပြန်စစ်ပါ',
+      titleEn: `${providerLabel} API Key Invalid or Blocked (401/403)`,
+      reasonMy: `${providerLabel} Pool ရှိ Key (${snap.totalKeys} ခု) အားလုံး 401/403 Auth Error ဖြင့် ပယ်ချခံထားရပါသည်။`,
+      reasonEn: `All ${snap.totalKeys} configured ${providerLabel} key(s) failed authentication (401/403).`,
+      solutionMy:
+        'API Keys Modal ကိုဖွင့်၍ Key မှန်ကန်မှု နှင့် Permission ကို ပြန်လည်စစ်ဆေးပြီး Key အသစ်ထည့်ပါ။',
+      solutionEn:
+        'Open the API Keys Modal to verify or replace the invalid/blocked keys.',
+      needsKeyAction,
+      canResumeDirectly: true,
+      rawError: rawMsg,
+    };
+  }
+
+  if (snap.coolingKeys > 0 || snap.busyKeys > 0) {
+    const waitSec = Math.max(1, snap.soonestTransientWaitSec || 60);
+    const isBusyOnly = snap.coolingKeys === 0 && snap.busyKeys > 0;
+    return {
+      category: 'paused_rate_limit_checkpoint',
+      severity: 'warning',
+      badgeMy: isBusyOnly
+        ? `Server 503 Busy (${waitSec}s ကျန်)`
+        : `1-min RPM Cooldown (${waitSec}s ကျန်)`,
+      badgeEn: isBusyOnly
+        ? `Server Busy 503 (${waitSec}s left)`
+        : `1-min RPM Limit (${waitSec}s left)`,
+      stageLabelMy,
+      stageLabelEn,
+      titleMy: isBusyOnly
+        ? `AI Server ခေတ္တ Busy ဖြစ်နေပါသည် (503/504) — ခန့်မှန်း ${waitSec} စက္ကန့်စောင့်ပြီး Resume ပြန်နှိပ်ပါ`
+        : `Key အားလုံး 1-min RPM limit ထိနေပါသည် — ခန့်မှန်း ${waitSec} စက္ကန့်စောင့်ပြီး Resume ပြန်နှိပ်ပါ`,
+      titleEn: isBusyOnly
+        ? `${providerLabel} Server Temporarily Busy — Wait ~${waitSec}s and Resume`
+        : `All ${providerLabel} Keys Hit 1-min RPM Limit — Wait ~${waitSec}s and Resume`,
+      reasonMy: `${providerLabel} Pool ရှိ Key များသည် တစ်နေကုန် RPD ကုန်ခြင်းမဟုတ်ဘဲ ယာယီ 1-မိနစ်နှုန်း (RPM / Server Busy) ကန့်သတ်ချက် ထိနေခြင်းသာ ဖြစ်ပါသည်။`,
+      reasonEn: `${providerLabel} keys are only in temporary RPM/busy cooldown (not daily RPD exhaustion).`,
+      solutionMy: `ခန့်မှန်း ${waitSec} စက္ကန့်ခန့် စောင့်ဆိုင်းပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန် (Resume)" ကို နှိပ်ပါ (ပြီးစီးသလောက် Checkpoint သိမ်းထားပြီး ဖြစ်ပါသည်)။`,
+      solutionEn: `Wait ~${waitSec} seconds and click Resume to continue from the saved checkpoint.`,
+      needsKeyAction,
+      canResumeDirectly: true,
+      rawError: rawMsg,
+    };
+  }
+
+  if (snap.rpdExhaustedKeys > 0) {
+    const resetLabel =
+      snap.soonestRpdWaitSec > 0
+        ? formatRemainingDurationLabel(snap.soonestRpdWaitSec)
+        : 'UTC 00:00';
+    return {
+      category:
+        provider === 'groq' ? 'groq_quota_exhausted' : 'gemini_quota_exhausted',
+      severity: 'error',
+      badgeMy: `${providerLabel} RPD ကုန်ပြီ (${resetLabel} ကျန်)`,
+      badgeEn: `${providerLabel} Daily RPD Exhausted (${resetLabel})`,
+      stageLabelMy,
+      stageLabelEn,
+      titleMy:
+        'Key အားလုံး တစ်နေကုန် RPD ကုန်သွားပါပြီ — Key အသစ်ထည့်ပါ (သို့မဟုတ် Reset ချိန်စောင့်ပါ)',
+      titleEn: `All ${providerLabel} Keys Exhausted Daily RPD`,
+      reasonMy: `${providerLabel} Pool ရှိ Key (${snap.totalKeys} ခု) နှင့် Model များအားလုံး တစ်နေ့တာ RPD/Quota ပြည့်သွားပါပြီ (Reset ချိန်ခန့်မှန်း ~${resetLabel} ကျန်)။`,
+      reasonEn: `All ${snap.totalKeys} ${providerLabel} key(s) reached their daily RPD quota across all configured models (~${resetLabel} until reset).`,
+      solutionMy:
+        'API Keys Modal တွင် Key အသစ်ထပ်ထည့်ပြီး Resume နှိပ်ပါ (သို့မဟုတ် Reset ချိန်စောင့်ပါ) — ပြီးစီးသလောက် Checkpoint များ မပျက်ပါ။',
+      solutionEn:
+        'Add a new API key in the API Keys Modal and click Resume, or wait until the daily reset.',
+      needsKeyAction,
+      canResumeDirectly: true,
+      rawError: rawMsg,
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -103,6 +236,17 @@ export function classifyPipelineStopReason(
       ? 'GitHub Models Vision OCR (openai/gpt-4.1-mini -> openai/gpt-4.1)'
       : 'Gemini Burmese Writer (gemini-4-hydrogen -> gemini-3.1-flash-lite)';
 
+    const poolDiag = diagnoseProviderPoolState(
+      isGroqExhausted ? 'groq' : isGitHubExhausted ? 'github' : 'gemini',
+      isGroqExhausted ? 'Groq' : isGitHubExhausted ? 'GitHub Models' : 'Gemini',
+      stageLabelMy,
+      stageLabelEn,
+      msg
+    );
+    if (poolDiag) {
+      return poolDiag;
+    }
+
     return {
       category: 'paused_rate_limit_checkpoint',
       severity: 'warning',
@@ -143,6 +287,19 @@ export function classifyPipelineStopReason(
     const isExplicitGemini = lower.includes('gemini') || lower.includes('resource_exhausted');
     const isGroqStage =
       !isExplicitGemini && (lower.includes('groq') || lower.includes('whisper'));
+    const isGitHubStage =
+      lower.includes('github') || lower.includes('gpt-4.1') || lower.includes('models.github.ai');
+
+    const poolDiag = diagnoseProviderPoolState(
+      isGroqStage ? 'groq' : isGitHubStage ? 'github' : 'gemini',
+      isGroqStage ? 'Groq' : isGitHubStage ? 'GitHub Models' : 'Gemini',
+      stageLabelMy,
+      stageLabelEn,
+      msg
+    );
+    if (poolDiag) {
+      return poolDiag;
+    }
 
     if (isGroqStage) {
       return {
@@ -207,6 +364,8 @@ export function classifyPipelineStopReason(
     msg.includes('Gemini API Key ထည့်သွင်းရန် လိုအပ်ပါသည်');
 
   if (isGeminiKeyIssue) {
+    const poolDiag = diagnoseProviderPoolState('gemini', 'Gemini', stageLabelMy, stageLabelEn, msg);
+    if (poolDiag) return poolDiag;
     return {
       category: 'missing_or_invalid_gemini_key',
       severity: 'error',
@@ -241,6 +400,8 @@ export function classifyPipelineStopReason(
     msg.includes('Groq API Key လိုအပ်ပါသည်');
 
   if (isGroqKeyIssue) {
+    const poolDiag = diagnoseProviderPoolState('groq', 'Groq', stageLabelMy, stageLabelEn, msg);
+    if (poolDiag) return poolDiag;
     return {
       category: 'missing_or_invalid_groq_key',
       severity: 'error',

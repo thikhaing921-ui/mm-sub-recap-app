@@ -38,7 +38,24 @@ export interface PoolHealthSnapshot {
   rpdExhaustedKeys: number;
   busyKeys: number;
   deadKeys: number;
+  soonestTransientWaitSec: number;
+  soonestRpdWaitSec: number;
   keys: KeyPoolItemHealthSnapshot[];
+}
+
+export function formatRemainingDurationLabel(seconds: number): string {
+  const sec = Math.max(0, Math.ceil(seconds));
+  if (sec >= 3600) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
+  if (sec >= 60) {
+    const m = Math.floor(sec / 60);
+    const remS = sec % 60;
+    return remS > 0 ? `${m}m ${remS}s` : `${m}m`;
+  }
+  return `${sec}s`;
 }
 
 interface KeyHealthStorePayload {
@@ -280,6 +297,8 @@ export function getPoolHealthSnapshot(
   let rpdExhaustedKeys = 0;
   let busyKeys = 0;
   let deadKeys = 0;
+  let soonestTransientWaitSec = 0;
+  let soonestRpdWaitSec = 0;
 
   const keySnapshots: KeyPoolItemHealthSnapshot[] = uniqueKeys.map((key) => {
     const fp = getKeyFingerprint(provider, key);
@@ -291,6 +310,7 @@ export function getPoolHealthSnapshot(
     let hasBusy = false;
     let hasRpd = false;
     let soonestCooldownSec = 0;
+    let keySoonestRpdSec = 0;
 
     for (const model of modelList) {
       const entry = getKeyStatus(provider, key, model, now);
@@ -312,6 +332,8 @@ export function getPoolHealthSnapshot(
         isDead = true;
       } else if (entry.status === 'rpd_exhausted') {
         hasRpd = true;
+        keySoonestRpdSec =
+          keySoonestRpdSec === 0 ? remainingSec : Math.min(keySoonestRpdSec, remainingSec);
       } else if (entry.status === 'busy_503') {
         hasBusy = true;
         soonestCooldownSec =
@@ -333,12 +355,28 @@ export function getPoolHealthSnapshot(
     } else if (hasRpm) {
       overallStatus = 'rpm_cooldown';
       coolingKeys++;
+      if (soonestCooldownSec > 0) {
+        soonestTransientWaitSec =
+          soonestTransientWaitSec === 0
+            ? soonestCooldownSec
+            : Math.min(soonestTransientWaitSec, soonestCooldownSec);
+      }
     } else if (hasBusy) {
       overallStatus = 'busy_503';
       busyKeys++;
+      if (soonestCooldownSec > 0) {
+        soonestTransientWaitSec =
+          soonestTransientWaitSec === 0
+            ? soonestCooldownSec
+            : Math.min(soonestTransientWaitSec, soonestCooldownSec);
+      }
     } else if (hasRpd) {
       overallStatus = 'rpd_exhausted';
       rpdExhaustedKeys++;
+      if (keySoonestRpdSec > 0) {
+        soonestRpdWaitSec =
+          soonestRpdWaitSec === 0 ? keySoonestRpdSec : Math.min(soonestRpdWaitSec, keySoonestRpdSec);
+      }
     } else {
       readyKeys++;
     }
@@ -359,6 +397,8 @@ export function getPoolHealthSnapshot(
     rpdExhaustedKeys,
     busyKeys,
     deadKeys,
+    soonestTransientWaitSec,
+    soonestRpdWaitSec,
     keys: keySnapshots,
   };
 }
