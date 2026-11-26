@@ -137,7 +137,7 @@ function renderStatusBadge(
 
 interface VerifiedKeyResult {
   keyIndex?: number;
-  status: 'ready' | 'invalid_key' | 'cooldown_429' | 'error';
+  status: 'ready' | 'invalid_key' | 'cooldown_429' | 'busy' | 'error';
   message: string;
   freeTierEligible?: boolean;
   freeTierDetail?: string;

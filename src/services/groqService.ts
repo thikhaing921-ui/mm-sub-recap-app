@@ -2,6 +2,11 @@ import { LogLevel, SubtitleSegment, WhisperModelOption } from '../types/subtitle
 import { ExtractedAudioChunk } from './ffmpegService';
 import { LiveProviderRateLimits, recordApiQuotaUsage } from '../utils/quotaTracker';
 import { RawTranscriptSegment, snapSegmentsToSpeechVAD } from '../utils/audioVadSync';
+import {
+  getKeyStatus,
+  isExplicitDailyRpdText,
+  markKeyStatus,
+} from '../utils/keyHealthStore';
 
 export const GROQ_STT_LOCKED_CHAIN: readonly WhisperModelOption[] = [
   'whisper-large-v3',
@@ -179,6 +184,35 @@ async function transcribeSingleChunkWithRetry(
   let lastErrorText = 'Groq Whisper request failed across all keys and models.';
   const deadKeyIndices = new Set<number>();
 
+  for (let pass = 1; pass <= 2; pass++) {
+    if (pass === 2) {
+      const now = Date.now();
+      let hasNonExhausted = false;
+      let minWaitMs = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < candidateKeys.length; i++) {
+        if (deadKeyIndices.has(i)) continue;
+        for (const m of GROQ_STT_LOCKED_CHAIN) {
+          const st = getKeyStatus('groq', candidateKeys[i], m, now);
+          if (st?.status === 'dead_key') break;
+          if (st?.status === 'rpd_exhausted') continue;
+          hasNonExhausted = true;
+          minWaitMs = st ? Math.min(minWaitMs, Math.max(0, st.expiresAtMs - now)) : 0;
+        }
+      }
+      if (!hasNonExhausted || !Number.isFinite(minWaitMs) || minWaitMs > 70_000) {
+        break;
+      }
+      if (minWaitMs > 0) {
+        onLog(
+          `[Groq STT Pool] All active Groq keys temporarily cooling. Waiting ${Math.ceil(
+            minWaitMs / 1000
+          )}s before auto-retry...`,
+          'warn'
+        );
+        await abortableSleep(minWaitMs, shouldAbort);
+      }
+    }
+
   for (const activeModel of GROQ_STT_LOCKED_CHAIN) {
     // Strictly per-model scope: reset rate-limit set before trying Model 2 across the key pool
     const rateLimitedKeyIndices = new Set<number>();
@@ -193,6 +227,15 @@ async function transcribeSingleChunkWithRetry(
       }
 
       const currentKey = candidateKeys[keyIdx];
+      const persistedStatus = getKeyStatus('groq', currentKey, activeModel);
+      if (persistedStatus) {
+        if (persistedStatus.status === 'dead_key') {
+          deadKeyIndices.add(keyIdx);
+        } else {
+          rateLimitedKeyIndices.add(keyIdx);
+        }
+        continue;
+      }
       const sttController = new AbortController();
       let sttTimedOut = false;
       let sttAbortedByUser = false;
@@ -286,13 +329,6 @@ async function transcribeSingleChunkWithRetry(
         }
 
         if (ok) {
-          if (keyIdx > 0) {
-            try {
-              localStorage.setItem('groq_api_key', currentKey);
-            } catch {
-              // ignore
-            }
-          }
           const segs = data.segments ?? [];
           const lastEndSec = segs.length > 0 ? Math.ceil(segs[segs.length - 1].end || 0) : 0;
           const billedAudioSec = Math.max(
@@ -313,23 +349,62 @@ async function transcribeSingleChunkWithRetry(
         lastErrorText = errorText || `HTTP ${status}`;
         const hintedDelayMs =
           status === 429 ? extractGroqRetryDelayMs(liveRateLimits?.retryAfterSeconds, errorText) : null;
+        const retryAfterSec = hintedDelayMs
+          ? Math.ceil(hintedDelayMs / 1000)
+          : liveRateLimits?.retryAfterSeconds;
 
         if (status === 429) {
           rateLimitedKeyIndices.add(keyIdx);
+          const isDaily = isExplicitDailyRpdText(errorText, retryAfterSec);
+          markKeyStatus({
+            provider: 'groq',
+            apiKey: currentKey,
+            model: activeModel,
+            status: isDaily ? 'rpd_exhausted' : 'rpm_cooldown',
+            retryAfterSec,
+            detail: lastErrorText,
+          });
           recordApiQuotaUsage({
             provider: 'groq',
             apiKey: currentKey,
             category: 'stt',
             modelUsed: activeModel,
             isRateLimitHit: true,
-            retryAfterSeconds: hintedDelayMs
-              ? Math.ceil(hintedDelayMs / 1000)
-              : liveRateLimits?.retryAfterSeconds,
-            errorSummary: `Groq HTTP 429 Rate Limit (${activeModel})`,
+            retryAfterSeconds: retryAfterSec,
+            errorSummary: isDaily
+              ? `Groq RPD နေ့စဉ် Quota ပြည့် (${activeModel})`
+              : `Groq HTTP 429 Rate Limit (${activeModel})`,
+            liveRateLimits,
+          });
+        } else if (status === 402) {
+          rateLimitedKeyIndices.add(keyIdx);
+          markKeyStatus({
+            provider: 'groq',
+            apiKey: currentKey,
+            model: activeModel,
+            status: 'rpd_exhausted',
+            ttlMs: 6 * 60 * 60 * 1000,
+            detail: lastErrorText,
+          });
+          recordApiQuotaUsage({
+            provider: 'groq',
+            apiKey: currentKey,
+            category: 'stt',
+            modelUsed: activeModel,
+            isRateLimitHit: true,
+            retryAfterSeconds: 3600,
+            errorSummary: `Groq Credit Limit (HTTP 402 · ${activeModel})`,
             liveRateLimits,
           });
         } else if (status === 401 || status === 403) {
           deadKeyIndices.add(keyIdx);
+          markKeyStatus({
+            provider: 'groq',
+            apiKey: currentKey,
+            model: '*',
+            status: 'dead_key',
+            detail: lastErrorText,
+          });
           recordApiQuotaUsage({
             provider: 'groq',
             apiKey: currentKey,
@@ -338,14 +413,24 @@ async function transcribeSingleChunkWithRetry(
             isInvalidKey: true,
             errorSummary: `Groq Key မမှန်ပါ (HTTP ${status})`,
           });
+        } else if (status === 503 || status === 504 || status >= 500) {
+          rateLimitedKeyIndices.add(keyIdx);
+          markKeyStatus({
+            provider: 'groq',
+            apiKey: currentKey,
+            model: activeModel,
+            status: 'busy_503',
+            detail: lastErrorText,
+          });
         } else {
           rateLimitedKeyIndices.add(keyIdx);
         }
 
-        if (keyIdx < candidateKeys.length - 1) {
+        if (kStep < candidateKeys.length - 1) {
+          const nextKeyIdx = (preferredKeyOffset + kStep + 1) % candidateKeys.length;
           onLog(
             `[Groq STT Pool] Key #${keyIdx + 1}/${candidateKeys.length} hit HTTP ${status} on ${activeModel}. Auto-rotating to Groq Key #${
-              keyIdx + 2
+              nextKeyIdx + 1
             }/${candidateKeys.length} on ${activeModel}...`,
             'warn'
           );
@@ -366,12 +451,22 @@ async function transcribeSingleChunkWithRetry(
           : String(err);
         lastErrorText = errMsg;
         rateLimitedKeyIndices.add(keyIdx);
-        if (keyIdx < candidateKeys.length - 1) {
+        if (sttTimedOut) {
+          markKeyStatus({
+            provider: 'groq',
+            apiKey: currentKey,
+            model: activeModel,
+            status: 'busy_503',
+            detail: errMsg,
+          });
+        }
+        if (kStep < candidateKeys.length - 1) {
+          const nextKeyIdx = (preferredKeyOffset + kStep + 1) % candidateKeys.length;
           onLog(
             `[Groq STT Pool] Key #${keyIdx + 1}/${candidateKeys.length} failed on ${activeModel} (${errMsg.slice(
               0,
               140
-            )}). Rotating to Groq Key #${keyIdx + 2}/${candidateKeys.length}...`,
+            )}). Rotating to Groq Key #${nextKeyIdx + 1}/${candidateKeys.length}...`,
             'warn'
           );
           await abortableSleep(500, shouldAbort);
@@ -396,6 +491,7 @@ async function transcribeSingleChunkWithRetry(
       );
       await abortableSleep(800, shouldAbort);
     }
+  }
   }
 
   throw new Error(

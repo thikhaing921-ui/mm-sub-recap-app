@@ -13,6 +13,7 @@ import {
 import { AppSettings } from '../types/subtitle';
 import { getTotalConfiguredApiKeys } from '../utils/translationStyle';
 import { resetAllRouterCooldowns } from '../services/aiTaskRouter';
+import { clearKeyHealth } from '../utils/keyHealthStore';
 import { ApiQuotaTracker } from './ApiQuotaTracker';
 
 export type ApiKeysModalTab = 'keys' | 'usage';
@@ -173,6 +174,8 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
         githubApiKeyPool: remaining,
       });
     }
+    clearKeyHealth(provider, keyToRemove);
+    resetAllRouterCooldowns(true, provider);
     showTempFeedback(
       `Key (${maskApiKey(keyToRemove)}) ကို ဖျက်ပြီးပါပြီ။`,
       `Removed key ${maskApiKey(keyToRemove)}.`
@@ -191,6 +194,8 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
       setGithubKeyInput('');
       onSaveSettings({ ...settings, githubApiKey: '', githubApiKeyPool: [] });
     }
+    clearKeyHealth(provider);
+    resetAllRouterCooldowns(true, provider);
     showTempFeedback(
       `${providerLabel} Key အားလုံး ဖျက်ပြီးပါပြီ။`,
       `Cleared all ${providerLabel} keys.`
@@ -214,6 +219,8 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
         githubApiKeyPool: [],
       });
     }
+    clearKeyHealth();
+    resetAllRouterCooldowns(true);
     showTempFeedback(
       'သိမ်းထားသော API Key အားလုံးကို ဖျက်ပြီးပါပြီ။',
       'Cleared all saved API keys.'

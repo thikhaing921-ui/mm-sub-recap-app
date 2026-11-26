@@ -1191,7 +1191,7 @@ export function createGeminiRouter(): Router {
 
       type KeyVerifyItem = {
         keyIndex: number;
-        status: 'ready' | 'invalid_key' | 'cooldown_429' | 'error';
+        status: 'ready' | 'invalid_key' | 'cooldown_429' | 'busy' | 'error';
         message: string;
         freeTierEligible?: boolean;
         freeTierDetail?: string;
@@ -1260,12 +1260,15 @@ export function createGeminiRouter(): Router {
       const verifySingleGemini = async (key: string, keyIndex: number): Promise<KeyVerifyItem> => {
         const keyFp = getGeminiKeyFingerprint(key);
         try {
-          // Step 1: Zero-cost live models discovery
+          // Step 1: Zero-cost live models discovery (API key passed via header, never URL query)
           const gResp = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(
-              key
-            )}`,
-            { method: 'GET' }
+            'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
+            {
+              method: 'GET',
+              headers: {
+                'x-goog-api-key': key,
+              },
+            }
           );
           if (!gResp.ok) {
             if (gResp.status === 429) {
@@ -1392,24 +1395,20 @@ export function createGeminiRouter(): Router {
               : '✕';
 
           const summaryDetail = `Hydrogen: ${fmt(hProbe.status)} · Flash-Lite: ${fmt(fProbe.status)}`;
-          const anyUsableNow =
-            hProbe.status === 'ready' ||
-            fProbe.status === 'ready' ||
-            hProbe.status === 'server_503' ||
-            fProbe.status === 'server_503';
+          const hReady = hProbe.status === 'ready';
+          const fReady = fProbe.status === 'ready';
+          const anyReadyNow = hReady || fReady;
+          const anyBusy503 =
+            hProbe.status === 'server_503' || fProbe.status === 'server_503';
 
-          if (anyUsableNow) {
+          if (anyReadyNow) {
             clearServerKeyHealth('gemini', keyFp);
-            const hReady = hProbe.status === 'ready';
-            const fReady = fProbe.status === 'ready';
             const msg =
               hReady && fReady
                 ? `Free Tier အသင့် (${summaryDetail})`
                 : hReady
                 ? `Free Tier အသင့် — Hydrogen ✓ (${summaryDetail})`
-                : fReady
-                ? `Free Tier အသင့် — Flash-Lite ✓ (${summaryDetail})`
-                : `Free Tier မှန်ကန် · Google Server 503 ခေတ္တကျပ်နေသည် (${summaryDetail})`;
+                : `Free Tier အသင့် — Flash-Lite ✓ (${summaryDetail})`;
             return {
               keyIndex,
               status: 'ready',
@@ -1418,6 +1417,18 @@ export function createGeminiRouter(): Router {
               modelStatuses,
               availableQualityModels,
               message: msg,
+            };
+          }
+
+          if (anyBusy503) {
+            return {
+              keyIndex,
+              status: 'busy',
+              freeTierEligible: true,
+              freeTierDetail: `Server 503 ခေတ္တကျပ်နေသည် (${summaryDetail})`,
+              modelStatuses,
+              availableQualityModels,
+              message: `Free Tier မှန်ကန် · Google Server 503 ခေတ္တကျပ်နေသည် (${summaryDetail})`,
             };
           }
 
@@ -1622,10 +1633,26 @@ export function createGeminiRouter(): Router {
       const groqKeys = buildOrderedApiKeys(groqApiKey, groqApiKeyPool, 20);
       const githubKeys = buildOrderedApiKeys(githubApiKey, githubApiKeyPool, 20);
 
+      // Gentle sequential verification with 350ms spacing per provider to prevent burst 429s
+      const runGentleVerifyPool = async (
+        keys: string[],
+        verifier: (k: string, idx: number) => Promise<KeyVerifyItem>,
+        delayMs = 350
+      ): Promise<KeyVerifyItem[]> => {
+        const items: KeyVerifyItem[] = [];
+        for (let idx = 0; idx < keys.length; idx++) {
+          if (idx > 0 && delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
+          items.push(await verifier(keys[idx], idx));
+        }
+        return items;
+      };
+
       const [geminiResults, groqResults, githubResults] = await Promise.all([
-        Promise.all(geminiKeys.map((k, idx) => verifySingleGemini(k, idx))),
-        Promise.all(groqKeys.map((k, idx) => verifySingleGroq(k, idx))),
-        Promise.all(githubKeys.map((k, idx) => verifySingleGitHub(k, idx))),
+        runGentleVerifyPool(geminiKeys, verifySingleGemini, 350),
+        runGentleVerifyPool(groqKeys, verifySingleGroq, 350),
+        runGentleVerifyPool(githubKeys, verifySingleGitHub, 350),
       ]);
 
       if (geminiResults.length > 0) {

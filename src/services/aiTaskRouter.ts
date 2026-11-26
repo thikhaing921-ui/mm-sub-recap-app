@@ -15,6 +15,12 @@ import {
   parseJsonArrayFromLlmText,
   persistActiveGitHubToken,
 } from './githubModelsService';
+import {
+  clearKeyHealth,
+  getKeyStatus,
+  isExplicitDailyRpdText,
+  markKeyStatus,
+} from '../utils/keyHealthStore';
 
 // ============================================================================
 // Verified $0 Free-Tier Model Roster (Single Source of Truth)
@@ -379,6 +385,13 @@ export function markClientKeyModelDailyExhausted(
   ttlMs: number = CLIENT_RPD_EXHAUSTED_TTL_MS
 ): void {
   clientKeyModelRpdUntil.set(`${provider}:${apiKey}:${modelName}`, Date.now() + ttlMs);
+  markKeyStatus({
+    provider,
+    apiKey,
+    model: modelName,
+    status: 'rpd_exhausted',
+    ...(ttlMs !== CLIENT_RPD_EXHAUSTED_TTL_MS ? { ttlMs } : {}),
+  });
 }
 
 export function isClientKeyModelDailyExhausted(
@@ -386,6 +399,10 @@ export function isClientKeyModelDailyExhausted(
   apiKey: string,
   modelName: string
 ): boolean {
+  const persisted = getKeyStatus(provider, apiKey, modelName);
+  if (persisted?.status === 'rpd_exhausted') {
+    return true;
+  }
   const id = `${provider}:${apiKey}:${modelName}`;
   const exp = clientKeyModelRpdUntil.get(id);
   if (exp === undefined) return false;
@@ -444,10 +461,11 @@ export function getVisionConcurrencyCapacity(): number {
     if (deadKeySet.has(id)) continue;
     const coolUntil = keyCooldownUntil.get(id) ?? 0;
     if (coolUntil > now) continue;
-    const allModelsExhausted = GITHUB_VISION_MODELS.every((m) =>
-      isClientKeyModelDailyExhausted('github', token, m)
-    );
-    if (allModelsExhausted) continue;
+    const allModelsBlocked = GITHUB_VISION_MODELS.every((m) => {
+      const persisted = getKeyStatus('github', token, m, now);
+      return Boolean(persisted) || isClientKeyModelDailyExhausted('github', token, m);
+    });
+    if (allModelsBlocked) continue;
     healthyCount++;
   }
   // Cap at 2 concurrent Vision requests to avoid slamming GitHub Models' 8K/10K TPM ceiling
@@ -468,10 +486,11 @@ export function getGeminiConcurrencyCapacity(): number {
     if (deadKeySet.has(id)) continue;
     const coolUntil = keyCooldownUntil.get(id) ?? 0;
     if (coolUntil > now) continue;
-    const allModelsExhausted = GEMINI_QUALITY_TRANSLATE_MODELS.every((m) =>
-      isClientKeyModelDailyExhausted('gemini', key, m)
-    );
-    if (allModelsExhausted) continue;
+    const allModelsBlocked = GEMINI_QUALITY_TRANSLATE_MODELS.every((m) => {
+      const persisted = getKeyStatus('gemini', key, m, now);
+      return Boolean(persisted) || isClientKeyModelDailyExhausted('gemini', key, m);
+    });
+    if (allModelsBlocked) continue;
     healthyCount++;
   }
   return Math.max(1, Math.min(2, healthyCount));
@@ -501,10 +520,25 @@ export function getRouterKeyLastUsedAt(provider: AiProviderId, apiKey: string): 
  * Clears all stale in-memory client & server key cooldowns, dead flags, and RPD caches.
  * Called on Resume or whenever the user updates/adds/verifies API keys.
  */
-export function resetAllRouterCooldowns(syncServer = true): void {
-  keyCooldownUntil.clear();
-  deadKeySet.clear();
-  clientKeyModelRpdUntil.clear();
+export function resetAllRouterCooldowns(syncServer = true, provider?: AiProviderId): void {
+  if (provider) {
+    const prefix = `${provider}:`;
+    for (const k of Array.from(keyCooldownUntil.keys())) {
+      if (k.startsWith(prefix)) keyCooldownUntil.delete(k);
+    }
+    for (const k of Array.from(deadKeySet.keys())) {
+      if (k.startsWith(prefix)) deadKeySet.delete(k);
+    }
+    for (const k of Array.from(clientKeyModelRpdUntil.keys())) {
+      if (k.startsWith(prefix)) clientKeyModelRpdUntil.delete(k);
+    }
+    clearKeyHealth(provider);
+  } else {
+    keyCooldownUntil.clear();
+    deadKeySet.clear();
+    clientKeyModelRpdUntil.clear();
+    clearKeyHealth();
+  }
   if (syncServer && typeof fetch === 'function') {
     void fetch('/api/quota/reset-cooldowns', { method: 'POST' }).catch(() => {
       // non-blocking best-effort server cache reset
@@ -786,13 +820,13 @@ function classifyHttpFailure(
         lower.includes('rate limit') ||
         lower.includes('too many requests') ||
         (!isNegatedQuota && lower.includes('quota'))));
-  const isAuthOrCredit =
+  const isAuthError =
     status === 401 ||
-    status === 402 ||
     status === 403 ||
     errMsg.includes('API_KEY_INVALID') ||
     lower.includes('api key not valid') ||
     errMsg.includes('PERMISSION_DENIED');
+  const isCreditLimit = status === 402;
   const isTransient =
     isTimeout ||
     isServerOverload ||
@@ -804,18 +838,63 @@ function classifyHttpFailure(
     lower.includes('malformed json') ||
     lower.includes('empty content');
 
-  return { isRateLimit, isAuthOrCredit, isTimeout, isTransient };
+  return { isRateLimit, isAuthOrCredit: isAuthError || isCreditLimit, isTimeout, isTransient };
+}
+
+function findSoonestTransientWaitMs(
+  provider: AiProviderId,
+  keys: string[],
+  models: readonly string[],
+  deadIndices: Set<number>
+): { hasNonExhaustedCandidate: boolean; minWaitMs: number } {
+  const now = Date.now();
+  let hasNonExhaustedCandidate = false;
+  let minWaitMs = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < keys.length; i++) {
+    if (deadIndices.has(i)) continue;
+    const key = keys[i];
+    if (deadKeySet.has(makeKeyId(provider, key))) continue;
+
+    for (const model of models) {
+      const persisted = getKeyStatus(provider, key, model, now);
+      if (persisted?.status === 'dead_key') {
+        break;
+      }
+      if (
+        persisted?.status === 'rpd_exhausted' ||
+        isClientKeyModelDailyExhausted(provider, key, model)
+      ) {
+        continue;
+      }
+      hasNonExhaustedCandidate = true;
+      if (!persisted) {
+        minWaitMs = 0;
+        continue;
+      }
+      const remMs = Math.max(0, persisted.expiresAtMs - now);
+      if (remMs < minWaitMs) {
+        minWaitMs = remMs;
+      }
+    }
+  }
+
+  return {
+    hasNonExhaustedCandidate,
+    minWaitMs: Number.isFinite(minWaitMs) ? minWaitMs : 0,
+  };
 }
 
 /**
  * Core Unified Multi-Provider Executor:
- * Iterates provider tiers -> Round-Robin pinned healthy keys -> 400ms key rotation on 429/timeout/5xx ->
- * instant failover to next provider tier when current tier is cooling down -> live onProgress updates.
+ * Iterates provider tiers -> Model outer / Key inner (Key-First, Model-Second) ->
+ * respects keyHealthStore cooldowns/RPD -> fails over across providers.
  */
 async function executeAcrossProviders<T>(params: {
   profile: AiTaskProfile;
   label: string;
   providerOrder?: AiProviderId[];
+  getModelsForProvider?: (provider: AiProviderId) => string[];
   progressPercent?: number;
   onLog?: (message: string, level?: LogLevel) => void;
   onProgress?: (percent: number, subText: string) => void;
@@ -825,7 +904,8 @@ async function executeAcrossProviders<T>(params: {
     provider: AiProviderId,
     apiKey: string,
     keyIndex: number,
-    poolSize: number
+    poolSize: number,
+    modelName: string
   ) => Promise<ProviderAttemptOutcome<T>>;
 }): Promise<{ data: T; providerUsed: AiProviderId; modelUsed: string; keyUsed: string }> {
   const {
@@ -857,163 +937,174 @@ async function executeAcrossProviders<T>(params: {
     for (let pIdx = 0; pIdx < configuredProviders.length; pIdx++) {
       const provider = configuredProviders[pIdx];
       const keys = loadKeysForProvider(provider);
-      const triedKeysThisTier = new Set<string>();
+      const modelsRaw = params.getModelsForProvider
+        ? params.getModelsForProvider(provider)
+        : ['*'];
+      const candidateModels = modelsRaw.length > 0 ? modelsRaw : ['*'];
 
-      while (triedKeysThisTier.size < keys.length) {
-        if (shouldAbort?.() || signal?.aborted) {
-          throw new Error('PIPELINE_PAUSED_BY_USER');
-        }
+      let tierHadAttempt = false;
+      for (const candidateModel of candidateModels) {
+        const triedKeysThisModel = new Set<string>();
 
-        const picked = pickNextHealthyKey(provider, keys, triedKeysThisTier, true);
-        if (!picked) {
-          // All remaining keys in this provider tier are dead or cooling down -> route immediately to next tier!
-          if (pIdx < configuredProviders.length - 1) {
-            const nextProv = configuredProviders[pIdx + 1];
+        while (triedKeysThisModel.size < keys.length) {
+          if (shouldAbort?.() || signal?.aborted) {
+            throw new Error('PIPELINE_PAUSED_BY_USER');
+          }
+
+          const picked = pickNextHealthyKey(provider, keys, triedKeysThisModel, true);
+          if (!picked) {
+            break;
+          }
+
+          const { key: activeKey, index: keyIdx } = picked;
+          triedKeysThisModel.add(activeKey);
+
+          const persisted = getKeyStatus(provider, activeKey, candidateModel);
+          if (persisted) {
+            if (persisted.status === 'dead_key') {
+              markRouterKeyDead(provider, activeKey);
+            }
+            continue;
+          }
+
+          tierHadAttempt = true;
+          markRouterKeyUsed(provider, activeKey);
+
+          const providerName = providerDisplayName(provider);
+          const keyBadge = `${providerName} Key #${keyIdx + 1}/${keys.length}`;
+
+          if (passNumber > 1 || pIdx > 0 || triedKeysThisModel.size > 1) {
             onProgress?.(
               progressPercent,
-              `🔄 ${label} · ${providerDisplayName(provider)} pool cooling → failing over to ${providerDisplayName(nextProv)}...`
+              `${label} · ${keyBadge}${pIdx > 0 ? ' (Fallback)' : ''}...`
             );
           }
-          break;
-        }
 
-        const { key: activeKey, index: keyIdx } = picked;
-        triedKeysThisTier.add(activeKey);
-        markRouterKeyUsed(provider, activeKey);
-
-        const providerName = providerDisplayName(provider);
-        const keyBadge = `${providerName} Key #${keyIdx + 1}/${keys.length}`;
-
-        if (passNumber > 1 || pIdx > 0 || triedKeysThisTier.size > 1) {
-          onProgress?.(
-            progressPercent,
-            `${label} · ${keyBadge}${pIdx > 0 ? ' (Fallback)' : ''}...`
+          const outcome = await attemptProvider(
+            provider,
+            activeKey,
+            keyIdx,
+            keys.length,
+            candidateModel
           );
-        }
 
-        const outcome = await attemptProvider(provider, activeKey, keyIdx, keys.length);
+          if (outcome.ok && outcome.data !== undefined) {
+            persistHealthyKey(provider, activeKey);
+            lastSuccessKeyByProfile.set(profile, { provider, apiKey: activeKey });
+            return {
+              data: outcome.data,
+              providerUsed: provider,
+              modelUsed: outcome.modelUsed || candidateModel || providerName,
+              keyUsed: activeKey,
+            };
+          }
 
-        if (outcome.ok && outcome.data !== undefined) {
-          persistHealthyKey(provider, activeKey);
-          lastSuccessKeyByProfile.set(profile, { provider, apiKey: activeKey });
-          return {
-            data: outcome.data,
-            providerUsed: provider,
-            modelUsed: outcome.modelUsed || providerName,
-            keyUsed: activeKey,
-          };
-        }
+          const errText = outcome.error || `${providerName} HTTP ${outcome.status}`;
+          lastError = `${providerName} (${maskKeyShort(activeKey)}): ${errText}`;
+          if (outcome.isTimeout || errText.toLowerCase().includes('malformed json')) {
+            sawTimeoutOrMalformed = true;
+          }
 
-        const errText = outcome.error || `${providerName} HTTP ${outcome.status}`;
-        lastError = `${providerName} (${maskKeyShort(activeKey)}): ${errText}`;
-        if (outcome.isTimeout || errText.toLowerCase().includes('malformed json')) {
-          sawTimeoutOrMalformed = true;
-        }
-
-        if (outcome.isAuthOrCredit) {
-          // 401/403 permanently dead for this session; 402 put in cooldown so user can top up or rotate
           if (outcome.status === 402) {
-            markRouterKeyCooldown(provider, activeKey, KEY_COOLDOWN_MS);
-          } else {
+            markKeyStatus({
+              provider,
+              apiKey: activeKey,
+              model: candidateModel,
+              status: 'rpd_exhausted',
+              ttlMs: 6 * 60 * 60 * 1000,
+              detail: errText,
+            });
+            markRouterKeyCooldown(provider, activeKey, 6 * 60 * 60 * 1000);
+          } else if (outcome.isAuthOrCredit) {
+            markKeyStatus({
+              provider,
+              apiKey: activeKey,
+              model: '*',
+              status: 'dead_key',
+              detail: errText,
+            });
             markRouterKeyDead(provider, activeKey);
-          }
-          onLog?.(
-            `[AI Router] ${keyBadge} rejected (HTTP ${outcome.status}) on ${label}. Rotating immediately...`,
-            'warn'
-          );
-        } else if (outcome.isRateLimit || outcome.isTimeout || outcome.isTransient) {
-          // Do not harshly cool a key for 60s on HTTP 404/400 config/model errors; keep cooldown short (10s)
-          const isModelOrClientErr = outcome.status === 404 || outcome.status === 400;
-          const coolMs = isModelOrClientErr
-            ? 10_000
-            : outcome.retryAfterSec
-            ? Math.min(90_000, Math.max(15_000, outcome.retryAfterSec * 1000))
-            : KEY_COOLDOWN_MS;
-          markRouterKeyCooldown(provider, activeKey, coolMs);
-          onLog?.(
-            `[AI Router] ${keyBadge} hit ${
-              outcome.isTimeout
-                ? 'timeout (504)'
-                : outcome.isRateLimit
-                ? 'HTTP 429 rate limit'
-                : `HTTP ${outcome.status}`
-            } on ${label} (${errText.slice(0, 140)}). Cooling key ${Math.round(
-              coolMs / 1000
-            )}s & rotating...`,
-            'warn'
-          );
-        } else {
-          markRouterKeyCooldown(provider, activeKey, 15_000);
-          onLog?.(`[AI Router] ${keyBadge} failed on ${label}: ${errText.slice(0, 160)}`, 'warn');
-        }
-
-        const hasMoreHealthyInTier = Boolean(
-          pickNextHealthyKey(provider, keys, triedKeysThisTier, false)
-        );
-        if (hasMoreHealthyInTier) {
-          onProgress?.(
-            progressPercent,
-            `🔄 ${label} · Rotating to next ${providerName} key...`
-          );
-          await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
-          continue;
-        }
-
-        // Quality Protection for Burmese Translation:
-        // Before degrading Burmese translation from Gemini to Groq/OpenRouter (which often yields
-        // unnatural Burmese or foreign-script leaks), if a non-dead Gemini key finishes cooling within <= 35s,
-        // wait briefly and retry Gemini on pass 1!
-        if (
-          profile === 'burmese_translate' &&
-          provider === 'gemini' &&
-          passNumber === 1 &&
-          pIdx < configuredProviders.length - 1
-        ) {
-          const soonestGemini = findSoonestCoolingProviderKey(['gemini']);
-          if (soonestGemini && soonestGemini.waitMs > 0 && soonestGemini.waitMs <= 35_000) {
-            const waitSec = Math.ceil(soonestGemini.waitMs / 1000);
             onLog?.(
-              `[Quality Guard] Holding ${waitSec}s for Gemini cooldown on ${label} so Burmese quality stays on Gemini instead of degrading to ${providerDisplayName(
-                configuredProviders[pIdx + 1]
-              )}...`,
-              'info'
+              `[AI Router] ${keyBadge} rejected (HTTP ${outcome.status}) on ${label}. Rotating immediately...`,
+              'warn'
             );
-            for (let s = waitSec; s > 0; s--) {
-              if (shouldAbort?.() || signal?.aborted) {
-                throw new Error('PIPELINE_PAUSED_BY_USER');
-              }
-              onProgress?.(
-                progressPercent,
-                `✨ ${label} · မြန်မာဘာသာပြန်အရည်အသွေးထိန်းရန် Gemini Cooldown စောင့်နေသည် (${s}s)...`
-              );
-              await abortableSleep(1000, shouldAbort, signal);
+          } else if (outcome.isRateLimit) {
+            const isDaily = isExplicitDailyRpdText(errText, outcome.retryAfterSec);
+            if (isDaily) {
+              markKeyStatus({
+                provider,
+                apiKey: activeKey,
+                model: candidateModel,
+                status: 'rpd_exhausted',
+                retryAfterSec: outcome.retryAfterSec,
+                detail: errText,
+              });
+            } else {
+              const entry = markKeyStatus({
+                provider,
+                apiKey: activeKey,
+                model: candidateModel,
+                status: 'rpm_cooldown',
+                retryAfterSec: outcome.retryAfterSec,
+                detail: errText,
+              });
+              const coolMs = entry ? Math.max(15_000, entry.expiresAtMs - Date.now()) : 65_000;
+              markRouterKeyCooldown(provider, activeKey, coolMs);
             }
-            keyCooldownUntil.delete(makeKeyId('gemini', soonestGemini.key));
-            triedKeysThisTier.delete(soonestGemini.key);
+            onLog?.(
+              `[AI Router] ${keyBadge} hit HTTP 429 rate limit on ${label} (${candidateModel}). Rotating...`,
+              'warn'
+            );
+          } else if (outcome.status === 503 || outcome.status === 504 || outcome.isTimeout) {
+            markKeyStatus({
+              provider,
+              apiKey: activeKey,
+              model: candidateModel,
+              status: 'busy_503',
+              detail: errText,
+            });
+            markRouterKeyCooldown(provider, activeKey, 20_000);
+            onLog?.(
+              `[AI Router] ${keyBadge} hit ${outcome.isTimeout ? 'timeout (504)' : 'HTTP 503'} on ${label}. Cooling 20s & rotating...`,
+              'warn'
+            );
+          } else if (outcome.isTransient) {
+            const coolMs = outcome.status === 404 || outcome.status === 400 ? 10_000 : 20_000;
+            markRouterKeyCooldown(provider, activeKey, coolMs);
+            onLog?.(
+              `[AI Router] ${keyBadge} hit HTTP ${outcome.status} on ${label}. Rotating...`,
+              'warn'
+            );
+          } else {
+            markRouterKeyCooldown(provider, activeKey, 15_000);
+            onLog?.(`[AI Router] ${keyBadge} failed on ${label}: ${errText.slice(0, 160)}`, 'warn');
+          }
+
+          const hasMoreHealthyInModel = Boolean(
+            pickNextHealthyKey(provider, keys, triedKeysThisModel, false)
+          );
+          if (hasMoreHealthyInModel) {
+            onProgress?.(
+              progressPercent,
+              `🔄 ${label} · Rotating to next ${providerName} key...`
+            );
+            await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
             continue;
           }
         }
+      }
 
-        // Move immediately to next provider tier
-        if (pIdx < configuredProviders.length - 1) {
-          const nextProv = configuredProviders[pIdx + 1];
-          onLog?.(
-            profile === 'burmese_translate' && provider === 'gemini'
-              ? `[AI Router] All Gemini keys exhausted/cooling on ${label} -> Falling back to ${providerDisplayName(
-                  nextProv
-                )} (Burmese quality may be lower than Gemini).`
-              : `[AI Router] ${providerName} pool exhausted/cooling on ${label} -> Failing over immediately to ${providerDisplayName(
-                  nextProv
-                )}...`,
-            'warn'
-          );
-          onProgress?.(
-            progressPercent,
-            `⚡ ${label} · ${providerName} → ${providerDisplayName(nextProv)} fallback...`
-          );
-          await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
-        }
-        break;
+      if (pIdx < configuredProviders.length - 1) {
+        const nextProv = configuredProviders[pIdx + 1];
+        onLog?.(
+          `[AI Router] ${providerDisplayName(provider)} pool ${tierHadAttempt ? 'exhausted/cooling' : 'cooling'} on ${label} -> Failing over to ${providerDisplayName(nextProv)}...`,
+          'warn'
+        );
+        onProgress?.(
+          progressPercent,
+          `⚡ ${label} · ${providerDisplayName(provider)} → ${providerDisplayName(nextProv)} fallback...`
+        );
+        await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
       }
     }
     return null;
@@ -1122,22 +1213,27 @@ export async function executeBurmeseTranslateTask(params: {
 
   for (let pass = 1; pass <= 2; pass++) {
     if (pass === 2) {
-      if (deadGeminiKeyIndices.size >= geminiKeys.length || !sawQuotaExhausted || sawExplicitDailyRpdOnly) {
+      const { hasNonExhaustedCandidate, minWaitMs } = findSoonestTransientWaitMs(
+        'gemini',
+        geminiKeys,
+        lockedGeminiChain,
+        deadGeminiKeyIndices
+      );
+      if (!hasNonExhaustedCandidate || minWaitMs > 90_000) {
         break;
       }
-      const waitSec = Math.min(25, Math.max(10, Math.ceil(minTransientRetrySec || 15)));
-      await waitWithRpmCountdown({
-        waitMs: waitSec * 1000,
-        label,
-        providerLabel: 'Gemini API (Transient 429 Auto-Retry)',
-        progressPercent: params.progressPercent,
-        onLog,
-        onProgress: params.onProgress,
-        shouldAbort,
-        signal,
-      });
-      sawExplicitDailyRpdOnly = true;
-      minTransientRetrySec = undefined;
+      if (minWaitMs > 0) {
+        await waitWithRpmCountdown({
+          waitMs: minWaitMs,
+          label,
+          providerLabel: 'Gemini API (Transient Cooldown Auto-Retry)',
+          progressPercent: params.progressPercent,
+          onLog,
+          onProgress: params.onProgress,
+          shouldAbort,
+          signal,
+        });
+      }
     }
 
   for (const candidateModel of lockedGeminiChain) {
@@ -1175,8 +1271,24 @@ export async function executeBurmeseTranslateTask(params: {
         deadGeminiKeyIndices.add(keyIdx);
         continue;
       }
-      if (isClientKeyModelDailyExhausted('gemini', apiKey, candidateModel)) {
+
+      const persisted = getKeyStatus('gemini', apiKey, candidateModel);
+      if (persisted?.status === 'dead_key') {
+        deadKeySet.add(keyId);
+        deadGeminiKeyIndices.add(keyIdx);
+        continue;
+      }
+      if (
+        persisted?.status === 'rpd_exhausted' ||
+        isClientKeyModelDailyExhausted('gemini', apiKey, candidateModel)
+      ) {
         sawQuotaExhausted = true;
+        rateLimitedKeyIndices.add(keyIdx);
+        continue;
+      }
+      if (persisted?.status === 'rpm_cooldown' || persisted?.status === 'busy_503') {
+        if (persisted.status === 'rpm_cooldown') sawQuotaExhausted = true;
+        else sawServerOverload = true;
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
@@ -1233,6 +1345,14 @@ export async function executeBurmeseTranslateTask(params: {
         sawTimeout = true;
         lastError = networkError || `Gemini (${candidateModel}) translate timed out.`;
         rateLimitedKeyIndices.add(keyIdx);
+        markKeyStatus({
+          provider: 'gemini',
+          apiKey,
+          model: candidateModel,
+          status: 'busy_503',
+          detail: lastError,
+        });
+        markRouterKeyCooldown('gemini', apiKey, 20_000);
         if (orderPos < orderedGeminiIndices.length - 1) {
           onLog?.(
             `[Gemini Pool] Key #${keyIdx + 1}/${geminiKeys.length} timed out on ${candidateModel} (${label}). Rotating to next Gemini key...`,
@@ -1290,9 +1410,38 @@ export async function executeBurmeseTranslateTask(params: {
         errMsg.toLowerCase().includes('high demand') ||
         errMsg.toLowerCase().includes('overloaded');
 
-      if (flags.isAuthOrCredit || errMsg.toLowerCase().includes('free tier is not available')) {
+      if (effectiveStatus === 402) {
+        sawQuotaExhausted = true;
+        rateLimitedKeyIndices.add(keyIdx);
+        markKeyStatus({
+          provider: 'gemini',
+          apiKey,
+          model: candidateModel,
+          status: 'rpd_exhausted',
+          ttlMs: 6 * 60 * 60 * 1000,
+          detail: errMsg,
+        });
+        markRouterKeyCooldown('gemini', apiKey, 6 * 60 * 60 * 1000);
+        recordApiQuotaUsage({
+          provider: 'gemini',
+          apiKey,
+          category: 'translate',
+          modelUsed: candidateModel,
+          estimatedTokens: estInputTokens,
+          isRateLimitHit: true,
+          retryAfterSeconds: 3600,
+          errorSummary: `Gemini Credit/Quota Limit (HTTP 402 · ${candidateModel})`,
+        });
+      } else if (flags.isAuthOrCredit || errMsg.toLowerCase().includes('free tier is not available')) {
         deadGeminiKeyIndices.add(keyIdx);
         markRouterKeyDead('gemini', apiKey);
+        markKeyStatus({
+          provider: 'gemini',
+          apiKey,
+          model: '*',
+          status: 'dead_key',
+          detail: errMsg,
+        });
         recordApiQuotaUsage({
           provider: 'gemini',
           apiKey,
@@ -1306,6 +1455,14 @@ export async function executeBurmeseTranslateTask(params: {
       } else if (isServer503 && !flags.isRateLimit) {
         sawServerOverload = true;
         rateLimitedKeyIndices.add(keyIdx);
+        markKeyStatus({
+          provider: 'gemini',
+          apiKey,
+          model: candidateModel,
+          status: 'busy_503',
+          detail: errMsg,
+        });
+        markRouterKeyCooldown('gemini', apiKey, 20_000);
         onLog?.(
           `[Gemini Server Busy 503] Key #${keyIdx + 1}/${geminiKeys.length} တွင် Google Server ခေတ္တကျပ်နေသည် (${candidateModel} — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ 2.5s စောင့်ပြီး နောက် Key ဖြင့် စမ်းပါမည်...`,
           'warn'
@@ -1315,27 +1472,24 @@ export async function executeBurmeseTranslateTask(params: {
       } else if (flags.isRateLimit) {
         sawQuotaExhausted = true;
         rateLimitedKeyIndices.add(keyIdx);
-        const lowerErrMsg = errMsg.toLowerCase();
-        const isExplicitDailyRpd =
-          lowerErrMsg.includes('per day') ||
-          lowerErrMsg.includes('per-day') ||
-          lowerErrMsg.includes('per_day') ||
-          lowerErrMsg.includes('perday') ||
-          lowerErrMsg.includes('daily') ||
-          lowerErrMsg.includes('requestsperday') ||
-          lowerErrMsg.includes('limit: 0') ||
-          lowerErrMsg.includes('limit:0') ||
-          (typeof retrySec === 'number' && retrySec > 180);
+        const isExplicitDailyRpd = isExplicitDailyRpdText(errMsg, retrySec);
         if (isExplicitDailyRpd) {
           markClientKeyModelDailyExhausted('gemini', apiKey, candidateModel);
         } else {
           sawExplicitDailyRpdOnly = false;
-          if (typeof retrySec === 'number' && retrySec > 0) {
-            minTransientRetrySec =
-              minTransientRetrySec === undefined
-                ? retrySec
-                : Math.min(minTransientRetrySec, retrySec);
-          }
+          const entry = markKeyStatus({
+            provider: 'gemini',
+            apiKey,
+            model: candidateModel,
+            status: 'rpm_cooldown',
+            retryAfterSec: retrySec,
+            detail: errMsg,
+          });
+          const coolMs = entry ? Math.max(15_000, entry.expiresAtMs - Date.now()) : 65_000;
+          markRouterKeyCooldown('gemini', apiKey, coolMs);
+          const coolSec = Math.ceil(coolMs / 1000);
+          minTransientRetrySec =
+            minTransientRetrySec === undefined ? coolSec : Math.min(minTransientRetrySec, coolSec);
         }
         recordApiQuotaUsage({
           provider: 'gemini',
@@ -1352,6 +1506,14 @@ export async function executeBurmeseTranslateTask(params: {
       } else if (flags.isTimeout) {
         sawTimeout = true;
         rateLimitedKeyIndices.add(keyIdx);
+        markKeyStatus({
+          provider: 'gemini',
+          apiKey,
+          model: candidateModel,
+          status: 'busy_503',
+          detail: errMsg,
+        });
+        markRouterKeyCooldown('gemini', apiKey, 20_000);
       } else {
         rateLimitedKeyIndices.add(keyIdx);
       }
@@ -1469,26 +1631,27 @@ export async function executeVisionOcrTask(params: {
 
   for (let pass = 1; pass <= 2; pass++) {
     if (pass === 2) {
-      if (
-        deadGitHubKeyIndices.size >= githubTokens.length ||
-        !sawQuotaExhausted ||
-        sawExplicitDailyRpdOnly
-      ) {
+      const { hasNonExhaustedCandidate, minWaitMs } = findSoonestTransientWaitMs(
+        'github',
+        githubTokens,
+        lockedVisionChain,
+        deadGitHubKeyIndices
+      );
+      if (!hasNonExhaustedCandidate || minWaitMs > 90_000) {
         break;
       }
-      const waitSec = Math.min(25, Math.max(12, Math.ceil(minTransientRetrySec || 15)));
-      await waitWithRpmCountdown({
-        waitMs: waitSec * 1000,
-        label,
-        providerLabel: 'GitHub Vision (Transient 429 Auto-Retry)',
-        progressPercent: params.progressPercent,
-        onLog,
-        onProgress: params.onProgress,
-        shouldAbort,
-        signal,
-      });
-      sawExplicitDailyRpdOnly = true;
-      minTransientRetrySec = undefined;
+      if (minWaitMs > 0) {
+        await waitWithRpmCountdown({
+          waitMs: minWaitMs,
+          label,
+          providerLabel: 'GitHub Vision (Transient Cooldown Auto-Retry)',
+          progressPercent: params.progressPercent,
+          onLog,
+          onProgress: params.onProgress,
+          shouldAbort,
+          signal,
+        });
+      }
     }
 
   for (const candidateModel of lockedVisionChain) {
@@ -1526,8 +1689,24 @@ export async function executeVisionOcrTask(params: {
         deadGitHubKeyIndices.add(keyIdx);
         continue;
       }
-      if (isClientKeyModelDailyExhausted('github', apiKey, candidateModel)) {
+
+      const persisted = getKeyStatus('github', apiKey, candidateModel);
+      if (persisted?.status === 'dead_key') {
+        deadKeySet.add(keyId);
+        deadGitHubKeyIndices.add(keyIdx);
+        continue;
+      }
+      if (
+        persisted?.status === 'rpd_exhausted' ||
+        isClientKeyModelDailyExhausted('github', apiKey, candidateModel)
+      ) {
         sawQuotaExhausted = true;
+        rateLimitedKeyIndices.add(keyIdx);
+        continue;
+      }
+      if (persisted?.status === 'rpm_cooldown' || persisted?.status === 'busy_503') {
+        if (persisted.status === 'rpm_cooldown') sawQuotaExhausted = true;
+        else sawServerOverload = true;
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
@@ -1648,6 +1827,14 @@ export async function executeVisionOcrTask(params: {
           networkError ||
           `GitHub Models Vision (${candidateModel}) timed out after ${Math.round(CLIENT_VISION_TIMEOUT_MS / 1000)}s.`;
         rateLimitedKeyIndices.add(keyIdx);
+        markKeyStatus({
+          provider: 'github',
+          apiKey,
+          model: candidateModel,
+          status: 'busy_503',
+          detail: lastError,
+        });
+        markRouterKeyCooldown('github', apiKey, 20_000);
         if (orderPos < orderedGhIndices.length - 1) {
           onLog?.(
             `[GitHub Vision Pool] Token #${keyIdx + 1}/${githubTokens.length} timed out on ${candidateModel} (${label}). Rotating to next GitHub token...`,
@@ -1776,16 +1963,42 @@ export async function executeVisionOcrTask(params: {
         effectiveStatus === 429 ||
         (flags.isRateLimit && !isTimeoutResp && !isServer5xx && !flags.isAuthOrCredit);
       const isExplicitDailyRpd =
-        isTrueRateLimit &&
-        (lowerErr.includes('per day') ||
-          lowerErr.includes('per-day') ||
-          lowerErr.includes('daily') ||
-          (typeof retrySec === 'number' && retrySec > 180));
+        isTrueRateLimit && isExplicitDailyRpdText(errMsg, retrySec);
 
-      if (flags.isAuthOrCredit) {
+      if (effectiveStatus === 402) {
+        sawQuotaExhausted = true;
+        rateLimitedKeyIndices.add(keyIdx);
+        markKeyStatus({
+          provider: 'github',
+          apiKey,
+          model: candidateModel,
+          status: 'rpd_exhausted',
+          ttlMs: 6 * 60 * 60 * 1000,
+          detail: errMsg,
+        });
+        markRouterKeyCooldown('github', apiKey, 6 * 60 * 60 * 1000);
+        recordApiQuotaUsage({
+          provider: 'github',
+          apiKey,
+          category: 'other',
+          modelUsed: candidateModel,
+          estimatedTokens: estImageTokens,
+          isRateLimitHit: true,
+          retryAfterSeconds: 3600,
+          errorSummary: `GitHub Models Credit Limit (HTTP 402 · ${candidateModel})`,
+          liveRateLimits: payload.rateLimits,
+        });
+      } else if (flags.isAuthOrCredit) {
         sawAuthOrPermissionError = true;
         deadGitHubKeyIndices.add(keyIdx);
         markRouterKeyDead('github', apiKey);
+        markKeyStatus({
+          provider: 'github',
+          apiKey,
+          model: '*',
+          status: 'dead_key',
+          detail: errMsg,
+        });
         recordApiQuotaUsage({
           provider: 'github',
           apiKey,
@@ -1797,9 +2010,25 @@ export async function executeVisionOcrTask(params: {
       } else if (isTimeoutResp) {
         sawTimeout = true;
         rateLimitedKeyIndices.add(keyIdx);
+        markKeyStatus({
+          provider: 'github',
+          apiKey,
+          model: candidateModel,
+          status: 'busy_503',
+          detail: errMsg,
+        });
+        markRouterKeyCooldown('github', apiKey, 20_000);
       } else if (isServer5xx) {
         sawServerOverload = true;
         rateLimitedKeyIndices.add(keyIdx);
+        markKeyStatus({
+          provider: 'github',
+          apiKey,
+          model: candidateModel,
+          status: 'busy_503',
+          detail: errMsg,
+        });
+        markRouterKeyCooldown('github', apiKey, 20_000);
         await abortableSleep(SERVER_503_BACKOFF_MS, shouldAbort, signal);
         continue;
       } else if (isTrueRateLimit) {
@@ -1809,12 +2038,19 @@ export async function executeVisionOcrTask(params: {
           markClientKeyModelDailyExhausted('github', apiKey, candidateModel);
         } else {
           sawExplicitDailyRpdOnly = false;
-          if (typeof retrySec === 'number' && retrySec > 0) {
-            minTransientRetrySec =
-              minTransientRetrySec === undefined
-                ? retrySec
-                : Math.min(minTransientRetrySec, retrySec);
-          }
+          const entry = markKeyStatus({
+            provider: 'github',
+            apiKey,
+            model: candidateModel,
+            status: 'rpm_cooldown',
+            retryAfterSec: retrySec,
+            detail: errMsg,
+          });
+          const coolMs = entry ? Math.max(15_000, entry.expiresAtMs - Date.now()) : 65_000;
+          markRouterKeyCooldown('github', apiKey, coolMs);
+          const coolSec = Math.ceil(coolMs / 1000);
+          minTransientRetrySec =
+            minTransientRetrySec === undefined ? coolSec : Math.min(minTransientRetrySec, coolSec);
         }
         recordApiQuotaUsage({
           provider: 'github',
@@ -1941,26 +2177,36 @@ export async function executeGeneralTextTask(params: {
     profile: 'general_text',
     label,
     providerOrder,
+    getModelsForProvider: (provider) => {
+      if (provider === 'gemini') {
+        return Array.from(new Set([geminiModel, ...GEMINI_FAST_MODELS])).slice(0, 2);
+      }
+      if (provider === 'groq') {
+        return [...GROQ_TEXT_MODELS].slice(0, 2);
+      }
+      return [...GITHUB_TEXT_MODELS].slice(0, 2);
+    },
     onLog,
     onProgress,
     shouldAbort,
     signal,
-    attemptProvider: async (provider, apiKey) => {
+    attemptProvider: async (provider, apiKey, _keyIndex, _poolSize, candidateModel) => {
       if (provider === 'gemini') {
+        const activeGeminiModel = (candidateModel || geminiModel) as GeminiModelOption;
         const { response, timedOut, networkError } = await fetchWithAbortTimeout(
           '/api/gemini/chat',
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              model: geminiModel,
+              model: activeGeminiModel,
               systemInstruction,
               history,
               message,
               geminiApiKey: apiKey,
               pinnedApiKey: apiKey,
               timeoutMs: SERVER_AI_TIMEOUT_MS,
-              maxModelAttempts: 2,
+              maxModelAttempts: 1,
             }),
           },
           CLIENT_AI_TIMEOUT_MS,
@@ -1992,7 +2238,7 @@ export async function executeGeneralTextTask(params: {
         }>(rawText);
 
         if (response.ok && typeof payload.reply === 'string' && payload.reply.trim()) {
-          const usedModel = payload.modelUsed || geminiModel;
+          const usedModel = payload.modelUsed || activeGeminiModel;
           recordApiQuotaUsage({
             provider: 'gemini',
             apiKey,
@@ -2023,18 +2269,18 @@ export async function executeGeneralTextTask(params: {
             provider: 'gemini',
             apiKey,
             category: 'other',
-            modelUsed: geminiModel,
+            modelUsed: activeGeminiModel,
             estimatedTokens: estInputTokens,
             isRateLimitHit: true,
             retryAfterSeconds: retrySec,
             errorSummary: 'Gemini Chat HTTP 429 Rate Limit',
           });
-        } else if (flags.isAuthOrCredit) {
+        } else if (flags.isAuthOrCredit && effectiveStatus !== 402) {
           recordApiQuotaUsage({
             provider: 'gemini',
             apiKey,
             category: 'other',
-            modelUsed: geminiModel,
+            modelUsed: activeGeminiModel,
             isInvalidKey: true,
             errorSummary: `Gemini Key မမှန်ပါ (HTTP ${effectiveStatus})`,
           });
@@ -2049,8 +2295,12 @@ export async function executeGeneralTextTask(params: {
       }
 
       const endpoint = provider === 'groq' ? '/api/groq/chat' : '/api/github-models/chat';
-      const defaultModels =
-        provider === 'groq' ? [...GROQ_TEXT_MODELS].slice(0, 2) : [...GITHUB_TEXT_MODELS].slice(0, 2);
+      const activeModel =
+        candidateModel && candidateModel !== '*'
+          ? candidateModel
+          : provider === 'groq'
+          ? GROQ_TEXT_MODELS[0]
+          : GITHUB_TEXT_MODELS[0];
 
       const { response, timedOut, networkError } = await fetchWithAbortTimeout(
         endpoint,
@@ -2060,10 +2310,11 @@ export async function executeGeneralTextTask(params: {
           body: JSON.stringify({
             messages: openAiMessages,
             mode: 'text',
-            models: defaultModels,
+            models: [activeModel],
+            strictModels: true,
             temperature,
             timeoutMs: SERVER_AI_TIMEOUT_MS,
-            maxModelAttempts: 2,
+            maxModelAttempts: 1,
             pinnedApiKey: apiKey,
             ...(provider === 'groq' ? { groqApiKey: apiKey } : { githubApiKey: apiKey }),
           }),
@@ -2098,7 +2349,7 @@ export async function executeGeneralTextTask(params: {
       }>(rawText);
 
       if (response.ok && typeof payload.content === 'string' && payload.content.trim()) {
-        const usedModel = payload.modelUsed || defaultModels[0];
+        const usedModel = payload.modelUsed || activeModel;
         recordApiQuotaUsage({
           provider,
           apiKey,
@@ -2130,19 +2381,19 @@ export async function executeGeneralTextTask(params: {
           provider,
           apiKey,
           category: 'other',
-          modelUsed: defaultModels[0],
+          modelUsed: activeModel,
           estimatedTokens: estInputTokens,
           isRateLimitHit: true,
           retryAfterSeconds: retrySec,
           errorSummary: `${providerDisplayName(provider)} HTTP 429 Rate Limit`,
           liveRateLimits: payload.rateLimits,
         });
-      } else if (flags.isAuthOrCredit) {
+      } else if (flags.isAuthOrCredit && effectiveStatus !== 402) {
         recordApiQuotaUsage({
           provider,
           apiKey,
           category: 'other',
-          modelUsed: defaultModels[0],
+          modelUsed: activeModel,
           isInvalidKey: true,
           errorSummary: `${providerDisplayName(provider)} Auth Error (HTTP ${effectiveStatus})`,
         });
