@@ -180,6 +180,7 @@ export default function App() {
     handleStripTagsFromEditorLines,
     handlePrimaryDownloadSrt,
   } = useSubtitlePipeline({
+    activeProjectId,
     settings,
     setSettings,
     selectedFile,

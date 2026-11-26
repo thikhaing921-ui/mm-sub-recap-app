@@ -89,6 +89,7 @@ export interface BatchQueueItem {
 }
 
 export interface UseSubtitlePipelineParams {
+  activeProjectId?: string;
   settings: AppSettings;
   setSettings: React.Dispatch<React.SetStateAction<AppSettings>>;
   selectedFile: File | null;
@@ -127,6 +128,7 @@ export interface UseSubtitlePipelineParams {
 }
 
 export function useSubtitlePipeline({
+  activeProjectId,
   settings,
   setSettings,
   selectedFile,
@@ -246,7 +248,8 @@ export function useSubtitlePipeline({
   const handleRunAutoBlurDetection = useCallback(
     async (explicitVideoFile?: File) => {
       if (!overlayStyle || !onChangeOverlayStyle) return;
-      const targetVideo = explicitVideoFile || selectedFile || (await loadMediaFileFromIDB());
+      const targetVideo =
+        explicitVideoFile || selectedFile || (await loadMediaFileFromIDB(activeProjectId));
       if (!targetVideo) return;
       const isVideo =
         targetVideo.type.startsWith('video/') ||
@@ -269,7 +272,7 @@ export function useSubtitlePipeline({
         setIsDetectingAutoBlur(false);
       }
     },
-    [appendLog, onChangeOverlayStyle, overlayStyle, selectedFile, settings.uiLanguage]
+    [activeProjectId, appendLog, onChangeOverlayStyle, overlayStyle, selectedFile, settings.uiLanguage]
   );
 
   /**
@@ -278,7 +281,7 @@ export function useSubtitlePipeline({
    */
   const handleAttachPreviewMediaFile = async (file: File) => {
     setSelectedFile(file);
-    await saveMediaFileToIDB(file);
+    await saveMediaFileToIDB(file, activeProjectId);
     void handleRunAutoBlurDetection(file);
     appendLog(
       'Video Player',
@@ -315,7 +318,7 @@ export function useSubtitlePipeline({
 
     try {
       const targetMediaForCache =
-        explicitMediaFile || selectedFile || (await loadMediaFileFromIDB());
+        explicitMediaFile || selectedFile || (await loadMediaFileFromIDB(activeProjectId));
       const currentFingerprint = getVideoFingerprint(targetMediaForCache);
       const hasCachedMasterAudio = Boolean(
         currentFingerprint &&
@@ -344,7 +347,7 @@ export function useSubtitlePipeline({
         !checkpoint.stage2Completed &&
         chunks.length === 0
       ) {
-        const restored = await loadAudioChunksFromIDB();
+        const restored = await loadAudioChunksFromIDB(activeProjectId);
         if (restored.length > 0) {
           chunks = restored;
           setCachedAudioChunks(restored);
@@ -368,7 +371,7 @@ export function useSubtitlePipeline({
       if (needsStage1) {
         activeStageNumber = 1;
         const mediaSource =
-          explicitMediaFile || selectedFile || (await loadMediaFileFromIDB());
+          explicitMediaFile || selectedFile || (await loadMediaFileFromIDB(activeProjectId));
         if (!mediaSource) {
           throw new Error(
             settings.uiLanguage === 'my'
@@ -418,7 +421,7 @@ export function useSubtitlePipeline({
         );
 
         setCachedAudioChunks(chunks);
-        await saveAudioChunksToIDB(chunks);
+        await saveAudioChunksToIDB(chunks, activeProjectId);
 
         if (preservedExistingSegments.length === 0) {
           startWhisperChunkIdx = 0;
@@ -596,7 +599,7 @@ export function useSubtitlePipeline({
               startWhisperChunkIdx = 0;
             }
             if (chunks.length === 0) {
-              chunks = await loadAudioChunksFromIDB();
+              chunks = await loadAudioChunksFromIDB(activeProjectId);
               setCachedAudioChunks(chunks);
             }
             if (chunks.length === 0) {
@@ -616,7 +619,7 @@ export function useSubtitlePipeline({
                 appendLog('Timing Sync', msg, lvl)
               );
               setCachedAudioChunks(chunks);
-              await saveAudioChunksToIDB(chunks);
+              await saveAudioChunksToIDB(chunks, activeProjectId);
             }
 
             const runVadTimingSyncForChunk = async ({
@@ -841,7 +844,7 @@ export function useSubtitlePipeline({
           }
 
           const visionVideoSource =
-            explicitMediaFile || selectedFile || (await loadMediaFileFromIDB());
+            explicitMediaFile || selectedFile || (await loadMediaFileFromIDB(activeProjectId));
           const isVideoMedia = Boolean(
             visionVideoSource &&
               (visionVideoSource.type.startsWith('video/') ||
@@ -1509,8 +1512,8 @@ export function useSubtitlePipeline({
       lastUpdatedAt: new Date().toISOString(),
     };
     setCheckpoint(freshCheckpoint);
-    await saveMediaFileToIDB(file);
-    await saveAudioChunksToIDB([]);
+    await saveMediaFileToIDB(file, activeProjectId);
+    await saveAudioChunksToIDB([], activeProjectId);
 
     // Automatically run zero-token AI Auto-Blur bounding box detection when a video file is loaded
     void handleRunAutoBlurDetection(file);
@@ -1620,7 +1623,7 @@ export function useSubtitlePipeline({
     // so the Video Preview & Editor never display stale subtitles from an earlier video.
     setSegments([]);
     setCachedAudioChunks([]);
-    await saveAudioChunksToIDB([]);
+    await saveAudioChunksToIDB([], activeProjectId);
 
     try {
       appendLog(
@@ -1676,7 +1679,7 @@ export function useSubtitlePipeline({
 
       if (result.mediaFile) {
         setSelectedFile(result.mediaFile);
-        await saveMediaFileToIDB(result.mediaFile);
+        await saveMediaFileToIDB(result.mediaFile, activeProjectId);
         appendLog(
           'URL Fetcher',
           `Downloaded "${result.mediaFile.name}" (${(
@@ -2510,7 +2513,7 @@ export function useSubtitlePipeline({
   const handleRunVisionOcrOnly = useCallback(async () => {
     if (isProcessing) return;
 
-    const visionVideoSource = selectedFile || (await loadMediaFileFromIDB());
+    const visionVideoSource = selectedFile || (await loadMediaFileFromIDB(activeProjectId));
     const isVideoFile =
       visionVideoSource &&
       (visionVideoSource.type.startsWith('video/') ||
@@ -2834,8 +2837,8 @@ export function useSubtitlePipeline({
             setCachedAudioChunks([]);
             setSegments([]);
             setBaseFileName(epBaseName);
-            await saveMediaFileToIDB(nextItem.file);
-            await saveAudioChunksToIDB([]);
+            await saveMediaFileToIDB(nextItem.file, activeProjectId);
+            await saveAudioChunksToIDB([], activeProjectId);
             void handleRunAutoBlurDetection(nextItem.file);
             finishedSegments = (await executePipeline(false, nextItem.file, epBaseName)) ?? null;
           }

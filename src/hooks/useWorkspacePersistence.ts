@@ -40,7 +40,8 @@ import {
 } from '../components/editor/overlayStyleConstants';
 import {
   DEFAULT_CHECKPOINT,
-  clearAllIDBStorage,
+  PersistedWorkspaceState,
+  clearProjectMediaAndChunksFromIDB,
   clearRenderedRecapFileFromIDB,
   clearWorkspaceFromLocalStorage,
   createNewProject,
@@ -53,11 +54,12 @@ import {
   loadProjectSnapshot,
   loadRenderedRecapFileFromIDB,
   loadTranscriptBackupFromLocalStorage,
+  loadWorkspaceFromIDB,
   loadWorkspaceFromLocalStorage,
   parseMmprojFile,
   saveProjectSnapshot,
   saveRenderedRecapFileToIDB,
-  saveWorkspaceToLocalStorage,
+  saveWorkspaceToIDB,
 } from '../utils/persistence';
 import { ExtractedAudioChunk } from '../services/ffmpegService';
 import { extractGlossaryFromTranscript } from '../services/geminiService';
@@ -359,6 +361,109 @@ function loadInitialSettings(): AppSettings {
   };
 }
 
+function persistAppSettingsToLocalStorage(s: AppSettings): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.GROQ_KEY, s.groqApiKey || '');
+    localStorage.setItem(
+      STORAGE_KEYS.GROQ_KEY_POOL,
+      JSON.stringify(s.groqApiKeyPool || [])
+    );
+    localStorage.setItem(STORAGE_KEYS.GEMINI_KEY, s.geminiApiKey || '');
+    localStorage.setItem(
+      STORAGE_KEYS.GEMINI_KEY_POOL,
+      JSON.stringify(s.geminiApiKeyPool || [])
+    );
+    localStorage.setItem(STORAGE_KEYS.GITHUB_KEY, s.githubApiKey || '');
+    localStorage.setItem(
+      STORAGE_KEYS.GITHUB_KEY_POOL,
+      JSON.stringify(s.githubApiKeyPool || [])
+    );
+    localStorage.setItem(
+      STORAGE_KEYS.PROVIDER_ROUTING_MODE,
+      s.providerRoutingMode || 'smart_balanced'
+    );
+    localStorage.setItem(STORAGE_KEYS.GENRE, s.genre);
+    localStorage.setItem(STORAGE_KEYS.SLANG_MODE, String(s.slangMode));
+    localStorage.setItem(STORAGE_KEYS.TARGET_LANG, s.targetLanguage);
+    localStorage.setItem(STORAGE_KEYS.UI_LANG, s.uiLanguage);
+    localStorage.setItem(STORAGE_KEYS.GEMINI_MODEL, s.geminiModel);
+    localStorage.setItem(STORAGE_KEYS.WHISPER_MODEL, s.whisperModel);
+    localStorage.setItem(
+      STORAGE_KEYS.CHUNK_COOLDOWN,
+      String(s.chunkCooldownSeconds ?? 12)
+    );
+    localStorage.setItem(
+      STORAGE_KEYS.GEMINI_BATCH_SIZE,
+      String(s.geminiBatchSize ?? 20)
+    );
+    localStorage.setItem(
+      STORAGE_KEYS.GROQ_CHUNK_MINUTES,
+      String(s.groqChunkMinutes ?? 5)
+    );
+    localStorage.setItem(
+      STORAGE_KEYS.STT_ENGINE,
+      s.sttEngine === 'groq_only'
+        ? 'groq_only'
+        : s.sttEngine === 'balanced'
+        ? 'balanced'
+        : 'gemini_primary'
+    );
+    localStorage.setItem(
+      STORAGE_KEYS.ENABLE_VISION_OCR,
+      String(Boolean(s.enableVisionOcr))
+    );
+    localStorage.setItem(
+      STORAGE_KEYS.SUBTITLE_LEAD_IN_MS,
+      String(Math.max(0, Math.min(300, Math.round(s.subtitleLeadInMs ?? 50))))
+    );
+    localStorage.setItem(
+      STORAGE_KEYS.SUBTITLE_LINGER_MS,
+      String(Math.max(100, Math.min(1200, Math.round(s.subtitleLingerMs ?? 450))))
+    );
+  } catch {
+    // ignore storage quota or private browsing errors
+  }
+}
+
+function normalizeRestoredProgress(savedProgress?: PipelineProgress): PipelineProgress {
+  if (
+    savedProgress &&
+    (savedProgress.currentTask?.includes('gemini-2.5-') ||
+      savedProgress.currentTask?.includes('gemini-4-argon') ||
+      savedProgress.currentTask?.includes('gemini-4-carbon'))
+  ) {
+    return {
+      ...savedProgress,
+      stage: 'stage3_gemini',
+      currentTask:
+        'Gemini မော်ဒယ်ကို gemini-4-hydrogen (Quality-First) သို့ အဆင့်မြှင့်တင်ပြီးပါပြီ — "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်၍ ချက်ချင်း ပြန်ဆက်နိုင်ပါသည်။',
+    };
+  }
+  if (
+    savedProgress &&
+    (savedProgress.stage === 'stage1_ffmpeg' ||
+      savedProgress.stage === 'stage2_whisper' ||
+      savedProgress.stage === 'stage3_gemini')
+  ) {
+    return {
+      ...savedProgress,
+      stage: 'error',
+      errorDetail: 'PIPELINE_PAUSED_BY_USER',
+      currentTask:
+        'ယခင် လုပ်ငန်းစဉ် ခေတ္တရပ်တန့်သွားပါသည် — "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်၍ တန်းဆက်နိုင်ပါသည်။',
+    };
+  }
+  return (
+    savedProgress || {
+      stage: 'idle',
+      stageNumber: 0,
+      percent: 0,
+      currentTask:
+        'အသင့်ရှိနေပါသည် — ဗီဒီယို/အသံဖိုင် ရွေးချယ်ပါ သို့မဟုတ် အောက်ပါ စာတန်းထိုးများကို စမ်းသပ်ပြင်ဆင်ပါ။',
+    }
+  );
+}
+
 export function useWorkspacePersistence() {
   const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
   const initialPersisted = useMemo(() => loadWorkspaceFromLocalStorage(), []);
@@ -528,6 +633,7 @@ export function useWorkspacePersistence() {
   const [autoSaveStatus, setAutoSaveStatus] = useState<'saved' | 'saving'>('saved');
   const [hasHydratedProjects, setHasHydratedProjects] = useState<boolean>(false);
   const skipNextAutoSaveRef = useRef<boolean>(false);
+  const binaryLoadSeqRef = useRef<number>(0);
 
   const [platformLayout, setPlatformLayout] = useState<PlatformLayoutMode>(() => {
     const saved = localStorage.getItem(STORAGE_KEYS.PLATFORM_LAYOUT);
@@ -661,13 +767,144 @@ export function useWorkspacePersistence() {
     }
   }, [seriesProfiles, activeProfileId]);
 
-  // Hydrate Multi-Project list from IndexedDB v2 on mount & safely migrate existing single workspace
+  const restoreProjectBinaryFromIDB = useCallback(
+    async (projectId: string, expectedMediaName?: string | null) => {
+      const seq = ++binaryLoadSeqRef.current;
+      const [restoredFile, restoredChunks, restoredRecapFile] = await Promise.all([
+        loadMediaFileFromIDB(projectId),
+        loadAudioChunksFromIDB(projectId),
+        loadRenderedRecapFileFromIDB(expectedMediaName, projectId),
+      ]);
+      if (seq !== binaryLoadSeqRef.current) return;
+
+      const mediaMatchesProject =
+        !expectedMediaName || (restoredFile && restoredFile.name === expectedMediaName);
+
+      if (restoredFile && mediaMatchesProject) {
+        setSelectedFile(restoredFile);
+        const stripped = restoredFile.name.replace(/\.[^/.]+$/, '');
+        setBaseFileName((prev) =>
+          prev === 'subtitles' ||
+          prev === 'myanmar_subtitles' ||
+          prev === 'myanmar_slang_subtitles'
+            ? stripped || 'subtitles'
+            : prev
+        );
+      } else {
+        setSelectedFile((prevFile) =>
+          prevFile && expectedMediaName && prevFile.name === expectedMediaName
+            ? prevFile
+            : null
+        );
+      }
+
+      if (restoredRecapFile && mediaMatchesProject) {
+        setRenderedRecapFile(restoredRecapFile);
+      } else {
+        setRenderedRecapFile(null);
+      }
+
+      if (restoredChunks && restoredChunks.length > 0 && mediaMatchesProject) {
+        setCachedAudioChunks(restoredChunks);
+        setSegments((currentSegs) => {
+          if (currentSegs.length === 0) {
+            setCheckpoint((prev) => ({
+              ...prev,
+              totalAudioChunks: restoredChunks.length,
+              completedWhisperChunks: 0,
+              stage1Completed: true,
+              stage2Completed: false,
+              stage3Completed: false,
+            }));
+            setProgress({
+              stage: 'stage2_whisper',
+              stageNumber: 2,
+              percent: 25,
+              currentTask:
+                'နမူနာ စာကြောင်း ၅ ကြောင်းကို ဖယ်ရှားပြီးပါပြီ — အသံအပိုင်းများ သိမ်းဆည်းထားဆဲဖြစ်သဖြင့် "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်၍ စာသားပြန်ထုတ်ပြီး ဘာသာပြန်နိုင်ပါသည်။',
+            });
+          }
+          return currentSegs;
+        });
+      } else {
+        setCachedAudioChunks([]);
+      }
+    },
+    []
+  );
+
+  // Hydrate Multi-Project list + project-scoped workspace from IndexedDB on mount,
+  // migrating any legacy localStorage workspace safely without data loss.
   useEffect(() => {
     let mounted = true;
     async function hydrateProjectsFromIDB() {
-      const existing = await listProjects();
+      const [existing, idbWorkspace] = await Promise.all([
+        listProjects(),
+        loadWorkspaceFromIDB(activeProjectId),
+      ]);
       if (!mounted) return;
 
+      let resolvedExpectedMedia = initialPersisted?.checkpoint?.mediaFileName || null;
+
+      if (!idbWorkspace) {
+        // Zero-data-loss one-time migration from legacy localStorage workspace -> IndexedDB
+        const legacyBackup = !initialPersisted ? loadTranscriptBackupFromLocalStorage() : null;
+        if (initialPersisted) {
+          await saveWorkspaceToIDB(activeProjectId, initialPersisted);
+          clearWorkspaceFromLocalStorage();
+        } else if (legacyBackup && legacyBackup.segments.length > 0) {
+          const migrated: PersistedWorkspaceState = {
+            baseFileName: legacyBackup.baseFileName,
+            segments: legacyBackup.segments,
+            progress,
+            logs,
+            checkpoint: {
+              ...DEFAULT_CHECKPOINT,
+              stage1Completed: true,
+              stage2Completed: true,
+              lastUpdatedAt: new Date().toISOString(),
+            },
+          };
+          setBaseFileName(migrated.baseFileName);
+          setSegments(migrated.segments);
+          setCheckpoint(migrated.checkpoint);
+          await saveWorkspaceToIDB(activeProjectId, migrated);
+          clearWorkspaceFromLocalStorage();
+        } else {
+          // Fall back to SavedProject snapshot in `projects` store if present
+          const projSnap = await loadProjectSnapshot(activeProjectId);
+          if (!mounted) return;
+          if (projSnap && (projSnap.segments.length > 0 || projSnap.checkpoint?.mediaFileName)) {
+            setBaseFileName(projSnap.baseFileName || 'subtitles');
+            setSegments(projSnap.segments);
+            setRecapSyncedSegments(projSnap.recapSyncedSegments || []);
+            setRecapRemappedOriginalSegments(projSnap.recapRemappedOriginalSegments || []);
+            setRecapBurnedInSubtitles(Boolean(projSnap.recapBurnedInSubtitles));
+            setMasterAnalysisCache(projSnap.masterAnalysisCache ?? null);
+            setCheckpoint(projSnap.checkpoint);
+            resolvedExpectedMedia =
+              projSnap.mediaFileName || projSnap.checkpoint?.mediaFileName || null;
+          }
+        }
+      } else {
+        setBaseFileName(idbWorkspace.baseFileName || 'subtitles');
+        setSegments(idbWorkspace.segments || []);
+        setRecapSyncedSegments(idbWorkspace.recapSyncedSegments || []);
+        setRecapRemappedOriginalSegments(idbWorkspace.recapRemappedOriginalSegments || []);
+        setRecapBurnedInSubtitles(Boolean(idbWorkspace.recapBurnedInSubtitles));
+        setMasterAnalysisCache(idbWorkspace.masterAnalysisCache ?? null);
+        setCheckpoint(idbWorkspace.checkpoint || DEFAULT_CHECKPOINT);
+        setProgress(normalizeRestoredProgress(idbWorkspace.progress));
+        if (Array.isArray(idbWorkspace.logs) && idbWorkspace.logs.length > 0) {
+          setLogs(idbWorkspace.logs);
+        }
+        resolvedExpectedMedia = idbWorkspace.checkpoint?.mediaFileName || null;
+        if (initialPersisted) {
+          clearWorkspaceFromLocalStorage();
+        }
+      }
+
+      if (!mounted) return;
       const activeExists = existing.some((p) => p.id === activeProjectId);
       if (existing.length === 0 || !activeExists) {
         const initialSnapshot = buildCurrentProjectSnapshot({ updatedAt: Date.now() });
@@ -678,8 +915,10 @@ export function useWorkspacePersistence() {
       } else {
         setSavedProjects(existing);
       }
+
       skipNextAutoSaveRef.current = true;
       setHasHydratedProjects(true);
+      void restoreProjectBinaryFromIDB(activeProjectId, resolvedExpectedMedia);
     }
     void hydrateProjectsFromIDB();
     return () => {
@@ -711,64 +950,6 @@ export function useWorkspacePersistence() {
     return () => window.clearTimeout(timer);
   }, [hasHydratedProjects, buildCurrentProjectSnapshot]);
 
-  // Restore binary media file, rendered recap file, and extracted audio chunks from IndexedDB after page refresh
-  useEffect(() => {
-    let mounted = true;
-    async function restoreBinaryFromIDB() {
-      const expectedMediaName = initialPersisted?.checkpoint?.mediaFileName;
-      const [restoredFile, restoredChunks, restoredRecapFile] = await Promise.all([
-        loadMediaFileFromIDB(),
-        loadAudioChunksFromIDB(),
-        loadRenderedRecapFileFromIDB(expectedMediaName),
-      ]);
-      if (!mounted) return;
-      const mediaMatchesActiveProject =
-        !expectedMediaName || (restoredFile && restoredFile.name === expectedMediaName);
-
-      if (restoredFile && mediaMatchesActiveProject) {
-        setSelectedFile(restoredFile);
-        const stripped = restoredFile.name.replace(/\.[^/.]+$/, '');
-        setBaseFileName((prev) =>
-          prev === 'subtitles' ||
-          prev === 'myanmar_subtitles' ||
-          prev === 'myanmar_slang_subtitles'
-            ? stripped || 'subtitles'
-            : prev
-        );
-      }
-      if (restoredRecapFile && mediaMatchesActiveProject) {
-        setRenderedRecapFile(restoredRecapFile);
-      }
-      if (restoredChunks && restoredChunks.length > 0 && mediaMatchesActiveProject) {
-        setCachedAudioChunks(restoredChunks);
-        setSegments((currentSegs) => {
-          if (currentSegs.length === 0) {
-            setCheckpoint((prev) => ({
-              ...prev,
-              totalAudioChunks: restoredChunks.length,
-              completedWhisperChunks: 0,
-              stage1Completed: true,
-              stage2Completed: false,
-              stage3Completed: false,
-            }));
-            setProgress({
-              stage: 'stage2_whisper',
-              stageNumber: 2,
-              percent: 25,
-              currentTask:
-                'နမူနာ စာကြောင်း ၅ ကြောင်းကို ဖယ်ရှားပြီးပါပြီ — အသံအပိုင်းများ သိမ်းဆည်းထားဆဲဖြစ်သဖြင့် "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်၍ စာသားပြန်ထုတ်ပြီး ဘာသာပြန်နိုင်ပါသည်။',
-            });
-          }
-          return currentSegs;
-        });
-      }
-    }
-    restoreBinaryFromIDB();
-    return () => {
-      mounted = false;
-    };
-  }, [initialPersisted?.checkpoint?.mediaFileName]);
-
   // Strict runtime guard: if any legacy demo/sample segment ever enters `segments`, strip it immediately
   useEffect(() => {
     if (isSampleSubtitles(segments)) {
@@ -777,20 +958,27 @@ export function useWorkspacePersistence() {
     }
   }, [segments]);
 
-  // Automatically persist workspace state to localStorage on every update so refresh never loses data
+  // Debounced async persistence of heavy workspace state to IndexedDB `workspace_store` (650ms)
   useEffect(() => {
-    saveWorkspaceToLocalStorage({
-      baseFileName,
-      segments: filterOutDemoSegments(segments),
-      recapSyncedSegments: filterOutDemoSegments(recapSyncedSegments),
-      recapRemappedOriginalSegments: filterOutDemoSegments(recapRemappedOriginalSegments),
-      recapBurnedInSubtitles,
-      masterAnalysisCache: masterAnalysisCache ?? undefined,
-      progress,
-      logs,
-      checkpoint,
-    });
+    if (!hasHydratedProjects) return;
+    const timer = window.setTimeout(() => {
+      void saveWorkspaceToIDB(activeProjectId, {
+        baseFileName,
+        segments: filterOutDemoSegments(segments),
+        recapSyncedSegments: filterOutDemoSegments(recapSyncedSegments),
+        recapRemappedOriginalSegments: filterOutDemoSegments(recapRemappedOriginalSegments),
+        recapBurnedInSubtitles,
+        masterAnalysisCache: masterAnalysisCache ?? undefined,
+        progress,
+        logs,
+        checkpoint,
+      });
+    }, 650);
+
+    return () => window.clearTimeout(timer);
   }, [
+    hasHydratedProjects,
+    activeProjectId,
     baseFileName,
     segments,
     recapSyncedSegments,
@@ -802,65 +990,9 @@ export function useWorkspacePersistence() {
     checkpoint,
   ]);
 
-  // Sync settings to localStorage
+  // Sync lightweight settings to localStorage safely
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.GROQ_KEY, settings.groqApiKey || '');
-    localStorage.setItem(
-      STORAGE_KEYS.GROQ_KEY_POOL,
-      JSON.stringify(settings.groqApiKeyPool || [])
-    );
-    localStorage.setItem(STORAGE_KEYS.GEMINI_KEY, settings.geminiApiKey || '');
-    localStorage.setItem(
-      STORAGE_KEYS.GEMINI_KEY_POOL,
-      JSON.stringify(settings.geminiApiKeyPool || [])
-    );
-    localStorage.setItem(STORAGE_KEYS.GITHUB_KEY, settings.githubApiKey || '');
-    localStorage.setItem(
-      STORAGE_KEYS.GITHUB_KEY_POOL,
-      JSON.stringify(settings.githubApiKeyPool || [])
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.PROVIDER_ROUTING_MODE,
-      settings.providerRoutingMode || 'smart_balanced'
-    );
-    localStorage.setItem(STORAGE_KEYS.GENRE, settings.genre);
-    localStorage.setItem(STORAGE_KEYS.SLANG_MODE, String(settings.slangMode));
-    localStorage.setItem(STORAGE_KEYS.TARGET_LANG, settings.targetLanguage);
-    localStorage.setItem(STORAGE_KEYS.UI_LANG, settings.uiLanguage);
-    localStorage.setItem(STORAGE_KEYS.GEMINI_MODEL, settings.geminiModel);
-    localStorage.setItem(STORAGE_KEYS.WHISPER_MODEL, settings.whisperModel);
-    localStorage.setItem(
-      STORAGE_KEYS.CHUNK_COOLDOWN,
-      String(settings.chunkCooldownSeconds ?? 12)
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.GEMINI_BATCH_SIZE,
-      String(settings.geminiBatchSize ?? 20)
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.GROQ_CHUNK_MINUTES,
-      String(settings.groqChunkMinutes ?? 5)
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.STT_ENGINE,
-      settings.sttEngine === 'groq_only'
-        ? 'groq_only'
-        : settings.sttEngine === 'balanced'
-        ? 'balanced'
-        : 'gemini_primary'
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.ENABLE_VISION_OCR,
-      String(Boolean(settings.enableVisionOcr))
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.SUBTITLE_LEAD_IN_MS,
-      String(Math.max(0, Math.min(300, Math.round(settings.subtitleLeadInMs ?? 50))))
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.SUBTITLE_LINGER_MS,
-      String(Math.max(100, Math.min(1200, Math.round(settings.subtitleLingerMs ?? 450))))
-    );
+    persistAppSettingsToLocalStorage(settings);
   }, [settings]);
 
   // Series Profile & Glossary Handlers
@@ -1190,60 +1322,21 @@ export function useWorkspacePersistence() {
     };
 
     setSettings(normalized);
-    localStorage.setItem(STORAGE_KEYS.GROQ_KEY, normalized.groqApiKey);
-    localStorage.setItem(
-      STORAGE_KEYS.GROQ_KEY_POOL,
-      JSON.stringify(normalized.groqApiKeyPool || [])
-    );
-    localStorage.setItem(STORAGE_KEYS.GEMINI_KEY, normalized.geminiApiKey || '');
-    localStorage.setItem(
-      STORAGE_KEYS.GEMINI_KEY_POOL,
-      JSON.stringify(normalized.geminiApiKeyPool || [])
-    );
-    localStorage.setItem(STORAGE_KEYS.GITHUB_KEY, normalized.githubApiKey || '');
-    localStorage.setItem(
-      STORAGE_KEYS.GITHUB_KEY_POOL,
-      JSON.stringify(normalized.githubApiKeyPool || [])
-    );
-    localStorage.setItem(STORAGE_KEYS.PROVIDER_ROUTING_MODE, normalizedRoutingMode);
-    localStorage.setItem(STORAGE_KEYS.GENRE, normalized.genre);
-    localStorage.setItem(STORAGE_KEYS.SLANG_MODE, String(normalized.slangMode));
-    localStorage.setItem(STORAGE_KEYS.TARGET_LANG, normalized.targetLanguage);
-    localStorage.setItem(STORAGE_KEYS.UI_LANG, normalized.uiLanguage);
-    localStorage.setItem(STORAGE_KEYS.GEMINI_MODEL, normalized.geminiModel);
-    localStorage.setItem(STORAGE_KEYS.WHISPER_MODEL, normalized.whisperModel);
-    localStorage.setItem(
-      STORAGE_KEYS.CHUNK_COOLDOWN,
-      String(normalized.chunkCooldownSeconds ?? 12)
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.GEMINI_BATCH_SIZE,
-      String(normalized.geminiBatchSize ?? 20)
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.GROQ_CHUNK_MINUTES,
-      String(normalized.groqChunkMinutes ?? 5)
-    );
-    localStorage.setItem(STORAGE_KEYS.ENABLE_VISION_OCR, String(Boolean(normalized.enableVisionOcr)));
-    localStorage.setItem(STORAGE_KEYS.STT_ENGINE, normalizedSttEngine);
-    localStorage.setItem(
-      STORAGE_KEYS.SUBTITLE_LEAD_IN_MS,
-      String(normalized.subtitleLeadInMs ?? 50)
-    );
-    localStorage.setItem(
-      STORAGE_KEYS.SUBTITLE_LINGER_MS,
-      String(normalized.subtitleLingerMs ?? 450)
-    );
+    persistAppSettingsToLocalStorage(normalized);
     appendLog('Settings', 'Saved personal API keys and localization profile.', 'success');
   };
 
   const handleClearKeys = () => {
-    localStorage.removeItem(STORAGE_KEYS.GROQ_KEY);
-    localStorage.removeItem(STORAGE_KEYS.GROQ_KEY_POOL);
-    localStorage.removeItem(STORAGE_KEYS.GEMINI_KEY);
-    localStorage.removeItem(STORAGE_KEYS.GEMINI_KEY_POOL);
-    localStorage.removeItem(STORAGE_KEYS.GITHUB_KEY);
-    localStorage.removeItem(STORAGE_KEYS.GITHUB_KEY_POOL);
+    try {
+      localStorage.removeItem(STORAGE_KEYS.GROQ_KEY);
+      localStorage.removeItem(STORAGE_KEYS.GROQ_KEY_POOL);
+      localStorage.removeItem(STORAGE_KEYS.GEMINI_KEY);
+      localStorage.removeItem(STORAGE_KEYS.GEMINI_KEY_POOL);
+      localStorage.removeItem(STORAGE_KEYS.GITHUB_KEY);
+      localStorage.removeItem(STORAGE_KEYS.GITHUB_KEY_POOL);
+    } catch {
+      // ignore storage errors
+    }
     setSettings((prev) => ({
       ...prev,
       groqApiKey: '',
@@ -1280,8 +1373,8 @@ export function useWorkspacePersistence() {
     setRecapRemappedOriginalSegments([]);
     setRecapBurnedInSubtitles(false);
     setPreviewSourceMode('original');
-    await clearRenderedRecapFileFromIDB();
-  }, []);
+    await clearRenderedRecapFileFromIDB(activeProjectId);
+  }, [activeProjectId]);
 
   const handleUpdateMasterCache = useCallback(
     (patch: Partial<MasterAnalysisCache>, explicitFile?: File | null) => {
@@ -1341,15 +1434,15 @@ export function useWorkspacePersistence() {
       }
       setPreviewSourceMode('recap');
       const sourceName = selectedFile?.name || checkpoint.mediaFileName || null;
-      await saveRenderedRecapFileToIDB(recapFile, sourceName);
+      await saveRenderedRecapFileToIDB(recapFile, sourceName, activeProjectId);
     },
-    [selectedFile?.name, checkpoint.mediaFileName]
+    [activeProjectId, selectedFile?.name, checkpoint.mediaFileName]
   );
 
   const handleClearSavedSession = async () => {
     clearWorkspaceFromLocalStorage();
-    await clearAllIDBStorage();
-    await clearRenderedRecapFileFromIDB();
+    await clearProjectMediaAndChunksFromIDB(activeProjectId);
+    await clearRenderedRecapFileFromIDB(activeProjectId);
     setSelectedFile(null);
     setRenderedRecapFile(null);
     setRecapSyncedSegments([]);
@@ -1379,7 +1472,11 @@ export function useWorkspacePersistence() {
   // ============================================================================
 
   const applyLoadedProjectToWorkspace = useCallback(
-    (target: SavedProject, resolvedGlossaryId?: string) => {
+    (
+      target: SavedProject,
+      resolvedGlossaryId?: string,
+      workspaceState?: PersistedWorkspaceState | null
+    ) => {
       skipNextAutoSaveRef.current = true;
       setActiveProjectId(target.id);
       setActiveProjectName(target.name);
@@ -1393,16 +1490,8 @@ export function useWorkspacePersistence() {
       setCheckpoint(target.checkpoint);
       setTimingOffsetSeconds(target.timingOffsetSeconds || 0);
 
-      // Keep attached video only if it matches this project's mediaFileName
-      setSelectedFile((prevFile) =>
-        prevFile && target.mediaFileName && prevFile.name === target.mediaFileName
-          ? prevFile
-          : null
-      );
-      void loadRenderedRecapFileFromIDB(target.mediaFileName || null).then((matchedRecap) => {
-        setRenderedRecapFile(target.mediaFileName ? matchedRecap : null);
-      });
-      setCachedAudioChunks([]);
+      // Restore this project's isolated media, audio chunks, and rendered recap from IndexedDB
+      void restoreProjectBinaryFromIDB(target.id, target.mediaFileName || null);
 
       const nextBlur = { ...DEFAULT_OVERLAY_STYLE, ...(target.blurBand || {}) };
       setOverlayStyle(nextBlur);
@@ -1423,8 +1512,14 @@ export function useWorkspacePersistence() {
         slangMode: typeof target.slangMode === 'boolean' ? target.slangMode : prev.slangMode,
       }));
 
+      if (workspaceState?.logs && workspaceState.logs.length > 0) {
+        setLogs(workspaceState.logs);
+      }
+
       setProgress(
-        target.segments.length > 0
+        workspaceState?.progress
+          ? normalizeRestoredProgress(workspaceState.progress)
+          : target.segments.length > 0
           ? {
               stage: 'stage4_ready',
               stageNumber: 4,
@@ -1446,16 +1541,46 @@ export function useWorkspacePersistence() {
       );
       setAutoSaveStatus('saved');
     },
-    [seriesProfiles, settings.uiLanguage]
+    [restoreProjectBinaryFromIDB, seriesProfiles, settings.uiLanguage]
   );
+
+  const flushCurrentWorkspaceToIDB = useCallback(async () => {
+    const currentSnapshot = buildCurrentProjectSnapshot({ updatedAt: Date.now() });
+    await Promise.all([
+      saveProjectSnapshot(currentSnapshot),
+      saveWorkspaceToIDB(activeProjectId, {
+        baseFileName,
+        segments: filterOutDemoSegments(segments),
+        recapSyncedSegments: filterOutDemoSegments(recapSyncedSegments),
+        recapRemappedOriginalSegments: filterOutDemoSegments(recapRemappedOriginalSegments),
+        recapBurnedInSubtitles,
+        masterAnalysisCache: masterAnalysisCache ?? undefined,
+        progress,
+        logs,
+        checkpoint,
+      }),
+    ]);
+  }, [
+    activeProjectId,
+    baseFileName,
+    buildCurrentProjectSnapshot,
+    checkpoint,
+    logs,
+    masterAnalysisCache,
+    progress,
+    recapBurnedInSubtitles,
+    recapRemappedOriginalSegments,
+    recapSyncedSegments,
+    segments,
+  ]);
 
   const handleCreateNewProject = async (
     rawName: string,
     keepSeriesPresets = true
   ): Promise<SavedProject> => {
-    // 1. Flush-save the current active project before resetting
-    const currentSnapshot = buildCurrentProjectSnapshot({ updatedAt: Date.now() });
-    await saveProjectSnapshot(currentSnapshot);
+    // 1. Flush-save the current active project (snapshot + workspace) before creating a fresh one;
+    // NEVER wipe other projects' media/chunks in IndexedDB!
+    await flushCurrentWorkspaceToIDB();
 
     const defaultNextNum = String(savedProjects.length + 1).padStart(2, '0');
     const finalName = rawName.trim() || `Episode ${defaultNextNum}`;
@@ -1483,11 +1608,28 @@ export function useWorkspacePersistence() {
       timingOffsetSeconds: 0,
     });
 
-    await clearAllIDBStorage();
-    clearWorkspaceFromLocalStorage();
-    await saveProjectSnapshot(freshProject);
+    const freshWorkspace: PersistedWorkspaceState = {
+      baseFileName: freshProject.baseFileName,
+      segments: [],
+      progress: {
+        stage: 'idle',
+        stageNumber: 0,
+        percent: 0,
+        currentTask:
+          settings.uiLanguage === 'my'
+            ? `Project "${freshProject.name}" အသင့်ရှိနေပါသည် — ဗီဒီယိုဖိုင် သို့မဟုတ် SRT တင်သွင်းနိုင်ပါသည်။`
+            : `Project "${freshProject.name}" is ready — select a media file or import SRT.`,
+      },
+      logs: [],
+      checkpoint: freshProject.checkpoint,
+    };
 
-    applyLoadedProjectToWorkspace(freshProject, nextGlossaryId);
+    await Promise.all([
+      saveProjectSnapshot(freshProject),
+      saveWorkspaceToIDB(freshProject.id, freshWorkspace),
+    ]);
+
+    applyLoadedProjectToWorkspace(freshProject, nextGlossaryId, freshWorkspace);
     const updatedList = await listProjects();
     setSavedProjects(updatedList);
 
@@ -1503,14 +1645,16 @@ export function useWorkspacePersistence() {
 
   const handleSwitchProject = async (projectId: string): Promise<boolean> => {
     if (projectId === activeProjectId) return true;
-    // Flush-save current project first so no edits are ever lost
-    const currentSnapshot = buildCurrentProjectSnapshot({ updatedAt: Date.now() });
-    await saveProjectSnapshot(currentSnapshot);
+    // Flush-save current project & workspace first so no edits are ever lost
+    await flushCurrentWorkspaceToIDB();
 
-    const target = await loadProjectSnapshot(projectId);
+    const [target, targetWorkspace] = await Promise.all([
+      loadProjectSnapshot(projectId),
+      loadWorkspaceFromIDB(projectId),
+    ]);
     if (!target) return false;
 
-    applyLoadedProjectToWorkspace(target);
+    applyLoadedProjectToWorkspace(target, undefined, targetWorkspace);
     const updatedList = await listProjects();
     setSavedProjects(updatedList);
     appendLog(
@@ -1594,8 +1738,7 @@ export function useWorkspacePersistence() {
       const { project: parsedProject, glossaryProfile } = parseMmprojFile(rawText);
 
       // Flush-save current workspace before loading the imported project
-      const currentSnapshot = buildCurrentProjectSnapshot({ updatedAt: Date.now() });
-      await saveProjectSnapshot(currentSnapshot);
+      await flushCurrentWorkspaceToIDB();
 
       let resolvedGlossaryId = parsedProject.activeGlossaryId;
       if (glossaryProfile) {
@@ -1637,7 +1780,33 @@ export function useWorkspacePersistence() {
       };
 
       await saveProjectSnapshot(importedProject);
-      applyLoadedProjectToWorkspace(importedProject, resolvedGlossaryId);
+      const importedWorkspace: PersistedWorkspaceState = {
+        baseFileName: importedProject.baseFileName,
+        segments: importedProject.segments,
+        recapSyncedSegments: importedProject.recapSyncedSegments,
+        recapRemappedOriginalSegments: importedProject.recapRemappedOriginalSegments,
+        recapBurnedInSubtitles: importedProject.recapBurnedInSubtitles,
+        recapScriptSegments: importedProject.recapScriptSegments,
+        masterAnalysisCache: importedProject.masterAnalysisCache,
+        progress:
+          importedProject.segments.length > 0
+            ? {
+                stage: 'stage4_ready',
+                stageNumber: 4,
+                percent: 100,
+                currentTask: `Imported "${importedProject.name}" (${importedProject.segmentCount} lines).`,
+              }
+            : {
+                stage: 'idle',
+                stageNumber: 0,
+                percent: 0,
+                currentTask: `Imported "${importedProject.name}".`,
+              },
+        logs: [],
+        checkpoint: importedProject.checkpoint,
+      };
+      await saveWorkspaceToIDB(importedProject.id, importedWorkspace);
+      applyLoadedProjectToWorkspace(importedProject, resolvedGlossaryId, importedWorkspace);
       setSavedProjects(await listProjects());
 
       appendLog(

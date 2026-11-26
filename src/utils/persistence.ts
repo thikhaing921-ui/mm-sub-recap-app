@@ -36,12 +36,14 @@ import type {
 const LOCAL_STORAGE_WORKSPACE_KEY = 'myanmar_subtitle_studio_workspace_v1';
 const LOCAL_STORAGE_TRANSCRIPT_BACKUP_KEY = 'myanmar_subtitle_studio_transcript_backup_v1';
 const LOCAL_STORAGE_EPISODE_SESSION_PREFIX = 'mm_sub_episode_session_v1_';
+const LOCAL_STORAGE_RECAP_STUDIO_PREFIX = 'mm_sub_recap_studio_v2_';
 const IDB_NAME = 'MyanmarSubtitleStudioDB';
-const IDB_VERSION = 3;
+const IDB_VERSION = 4;
 const STORE_MEDIA = 'media_store';
 const STORE_CHUNKS = 'chunks_store';
 const STORE_PROJECTS = 'projects';
 const STORE_EPISODE_OUTPUTS = 'episode_part_outputs';
+const STORE_WORKSPACE = 'workspace_store';
 
 export const MMPROJ_APP_ID = 'mm-ai-subtitle-studio' as const;
 export const MMPROJ_SCHEMA_VERSION = 1 as const;
@@ -79,22 +81,15 @@ export function generateProjectId(): string {
 }
 
 /**
- * Saves a dedicated backup of real transcribed/imported subtitle segments so they can never be lost.
+ * Legacy no-op retained for backward-compatible imports.
+ * Heavy subtitle segments are now persisted asynchronously in IndexedDB (`workspace_store` & `projects`)
+ * rather than synchronously serializing megabytes into `localStorage`.
  */
 export function saveTranscriptBackupToLocalStorage(
-  segments: SubtitleSegment[],
-  baseFileName: string
+  _segments: SubtitleSegment[],
+  _baseFileName: string
 ): void {
-  try {
-    const clean = filterOutDemoSegments(segments);
-    if (clean.length === 0) return;
-    localStorage.setItem(
-      LOCAL_STORAGE_TRANSCRIPT_BACKUP_KEY,
-      JSON.stringify({ segments: clean, baseFileName, savedAt: new Date().toISOString() })
-    );
-  } catch {
-    // ignore quota errors
-  }
+  // Intentionally no-op to avoid blocking the UI thread or hitting the ~5 MB localStorage quota.
 }
 
 export function loadTranscriptBackupFromLocalStorage(): {
@@ -125,112 +120,115 @@ export function loadTranscriptBackupFromLocalStorage(): {
   }
 }
 
-/**
- * Saves the JSON-serializable workspace state (subtitles, timestamps, progress, logs, checkpoint)
- * synchronously to localStorage so page refreshes never lose a single line.
- */
-export function saveWorkspaceToLocalStorage(state: PersistedWorkspaceState): void {
-  try {
-    const trimmedLogs = state.logs.slice(-150);
-    const cleanSegments = filterOutDemoSegments(state.segments);
-    const cleanRecapSynced = Array.isArray(state.recapSyncedSegments)
-      ? filterOutDemoSegments(state.recapSyncedSegments)
-      : undefined;
-    const cleanRecapRemapped = Array.isArray(state.recapRemappedOriginalSegments)
-      ? filterOutDemoSegments(state.recapRemappedOriginalSegments)
-      : undefined;
-    const cleanMasterCache = sanitizeMasterAnalysisCache(state.masterAnalysisCache);
-    const payload: PersistedWorkspaceState = {
-      ...state,
-      segments: cleanSegments,
-      ...(cleanRecapSynced && cleanRecapSynced.length > 0
-        ? { recapSyncedSegments: cleanRecapSynced }
-        : { recapSyncedSegments: undefined }),
-      ...(cleanRecapRemapped && cleanRecapRemapped.length > 0
-        ? { recapRemappedOriginalSegments: cleanRecapRemapped }
-        : { recapRemappedOriginalSegments: undefined }),
-      ...(typeof state.recapBurnedInSubtitles === 'boolean'
-        ? { recapBurnedInSubtitles: state.recapBurnedInSubtitles }
-        : {}),
-      ...(cleanMasterCache ? { masterAnalysisCache: cleanMasterCache } : { masterAnalysisCache: undefined }),
-      logs: trimmedLogs,
-    };
-    localStorage.setItem(LOCAL_STORAGE_WORKSPACE_KEY, JSON.stringify(payload));
-    if (cleanSegments.length > 0 && state.checkpoint?.mediaFileName) {
-      saveTranscriptBackupToLocalStorage(cleanSegments, state.baseFileName);
+export function normalizeWorkspacePayload(
+  state: PersistedWorkspaceState
+): PersistedWorkspaceState {
+  const trimmedLogs = Array.isArray(state.logs) ? state.logs.slice(-150) : [];
+  const cleanSegments = filterOutDemoSegments(state.segments || []);
+  const cleanRecapSynced = Array.isArray(state.recapSyncedSegments)
+    ? filterOutDemoSegments(state.recapSyncedSegments)
+    : undefined;
+  const cleanRecapRemapped = Array.isArray(state.recapRemappedOriginalSegments)
+    ? filterOutDemoSegments(state.recapRemappedOriginalSegments)
+    : undefined;
+  const cleanMasterCache = sanitizeMasterAnalysisCache(state.masterAnalysisCache);
+  return {
+    ...state,
+    segments: cleanSegments,
+    ...(cleanRecapSynced && cleanRecapSynced.length > 0
+      ? { recapSyncedSegments: cleanRecapSynced }
+      : { recapSyncedSegments: undefined }),
+    ...(cleanRecapRemapped && cleanRecapRemapped.length > 0
+      ? { recapRemappedOriginalSegments: cleanRecapRemapped }
+      : { recapRemappedOriginalSegments: undefined }),
+    ...(typeof state.recapBurnedInSubtitles === 'boolean'
+      ? { recapBurnedInSubtitles: state.recapBurnedInSubtitles }
+      : {}),
+    ...(cleanMasterCache
+      ? { masterAnalysisCache: cleanMasterCache }
+      : { masterAnalysisCache: undefined }),
+    logs: trimmedLogs,
+  };
+}
+
+function sanitizeLoadedWorkspace(
+  parsed: PersistedWorkspaceState | null | undefined
+): PersistedWorkspaceState | null {
+  if (!parsed || !Array.isArray(parsed.segments)) return null;
+
+  const hadDemoSegments = isSampleSubtitles(parsed.segments);
+  let cleanSegments = filterOutDemoSegments(parsed.segments);
+
+  const hasUserSource = Boolean(
+    parsed.checkpoint?.mediaFileName ||
+      parsed.checkpoint?.stage1Completed ||
+      parsed.checkpoint?.stage2Completed
+  );
+
+  if (!hasUserSource) {
+    cleanSegments = [];
+  } else if (cleanSegments.length === 0) {
+    const backup = loadTranscriptBackupFromLocalStorage();
+    if (backup && backup.segments.length > 0) {
+      cleanSegments = backup.segments;
+    } else if (hadDemoSegments && parsed.checkpoint?.stage1Completed) {
+      parsed.checkpoint = {
+        ...parsed.checkpoint,
+        completedWhisperChunks: 0,
+        stage2Completed: false,
+        stage3Completed: false,
+      };
     }
-  } catch (err) {
-    console.warn('Failed to persist workspace to localStorage:', err);
   }
+
+  if (
+    parsed.baseFileName === 'myanmar_slang_subtitles' ||
+    parsed.baseFileName === 'myanmar_subtitles'
+  ) {
+    parsed.baseFileName =
+      parsed.checkpoint?.mediaFileName?.replace(/\.[^/.]+$/, '') || 'subtitles';
+  }
+
+  parsed.segments = cleanSegments.map((seg) => ({
+    ...seg,
+    isRetranslating: false,
+  }));
+  if (Array.isArray(parsed.recapSyncedSegments)) {
+    parsed.recapSyncedSegments = filterOutDemoSegments(parsed.recapSyncedSegments).map((seg) => ({
+      ...seg,
+      isRetranslating: false,
+    }));
+  }
+  if (Array.isArray(parsed.recapRemappedOriginalSegments)) {
+    parsed.recapRemappedOriginalSegments = filterOutDemoSegments(
+      parsed.recapRemappedOriginalSegments
+    ).map((seg) => ({
+      ...seg,
+      isRetranslating: false,
+    }));
+  }
+  parsed.recapBurnedInSubtitles = Boolean(parsed.recapBurnedInSubtitles);
+  parsed.masterAnalysisCache = sanitizeMasterAnalysisCache(parsed.masterAnalysisCache);
+  return parsed;
 }
 
 /**
- * Loads the persisted workspace state from localStorage on page load / refresh.
- * Strictly strips any legacy demo segments and ensures segments only exist when tied to a user-imported file or generated transcript.
+ * Legacy no-op retained for compatibility.
+ * Workspace state is now saved asynchronously per `projectId` into IndexedDB `workspace_store`.
+ */
+export function saveWorkspaceToLocalStorage(_state: PersistedWorkspaceState): void {
+  // Intentionally no-op: heavy workspace state is persisted in IndexedDB (`saveWorkspaceToIDB`).
+}
+
+/**
+ * Loads legacy workspace state from `localStorage` (used for one-time zero-data-loss migration to IndexedDB).
  */
 export function loadWorkspaceFromLocalStorage(): PersistedWorkspaceState | null {
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_WORKSPACE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PersistedWorkspaceState;
-    if (!parsed || !Array.isArray(parsed.segments)) return null;
-
-    const hadDemoSegments = isSampleSubtitles(parsed.segments);
-    let cleanSegments = filterOutDemoSegments(parsed.segments);
-
-    const hasUserSource = Boolean(
-      parsed.checkpoint?.mediaFileName ||
-        parsed.checkpoint?.stage1Completed ||
-        parsed.checkpoint?.stage2Completed
-    );
-
-    // If there is no user-imported file or transcript checkpoint, never allow orphaned segments on startup
-    if (!hasUserSource) {
-      cleanSegments = [];
-    } else if (cleanSegments.length === 0) {
-      // Attempt to recover real transcript from backup if demo segments had overwritten workspace
-      const backup = loadTranscriptBackupFromLocalStorage();
-      if (backup && backup.segments.length > 0) {
-        cleanSegments = backup.segments;
-      } else if (hadDemoSegments && parsed.checkpoint?.stage1Completed) {
-        parsed.checkpoint = {
-          ...parsed.checkpoint,
-          completedWhisperChunks: 0,
-          stage2Completed: false,
-          stage3Completed: false,
-        };
-      }
-    }
-
-    if (
-      parsed.baseFileName === 'myanmar_slang_subtitles' ||
-      parsed.baseFileName === 'myanmar_subtitles'
-    ) {
-      parsed.baseFileName =
-        parsed.checkpoint?.mediaFileName?.replace(/\.[^/.]+$/, '') || 'subtitles';
-    }
-
-    parsed.segments = cleanSegments.map((seg) => ({
-      ...seg,
-      isRetranslating: false,
-    }));
-    if (Array.isArray(parsed.recapSyncedSegments)) {
-      parsed.recapSyncedSegments = filterOutDemoSegments(parsed.recapSyncedSegments).map((seg) => ({
-        ...seg,
-        isRetranslating: false,
-      }));
-    }
-    if (Array.isArray(parsed.recapRemappedOriginalSegments)) {
-      parsed.recapRemappedOriginalSegments = filterOutDemoSegments(
-        parsed.recapRemappedOriginalSegments
-      ).map((seg) => ({
-        ...seg,
-        isRetranslating: false,
-      }));
-    }
-    parsed.recapBurnedInSubtitles = Boolean(parsed.recapBurnedInSubtitles);
-    parsed.masterAnalysisCache = sanitizeMasterAnalysisCache(parsed.masterAnalysisCache);
-    return parsed;
+    return sanitizeLoadedWorkspace(parsed);
   } catch {
     return null;
   }
@@ -247,7 +245,7 @@ export function clearWorkspaceFromLocalStorage(): void {
 
 /**
  * Opens IndexedDB for storing binary File blobs, ExtractedAudioChunk[] arrays,
- * and multi-project workspace snapshots (v2 adds the `projects` store non-destructively).
+ * project-scoped workspace states (`workspace_store`), and multi-project snapshots (`projects`).
  */
 function openStudioIndexedDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -268,10 +266,71 @@ function openStudioIndexedDB(): Promise<IDBDatabase> {
         const epStore = db.createObjectStore(STORE_EPISODE_OUTPUTS, { keyPath: 'key' });
         epStore.createIndex('sessionId', 'sessionId', { unique: false });
       }
+      if (!db.objectStoreNames.contains(STORE_WORKSPACE)) {
+        db.createObjectStore(STORE_WORKSPACE);
+      }
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
+}
+
+export async function saveWorkspaceToIDB(
+  projectId: string,
+  state: PersistedWorkspaceState
+): Promise<void> {
+  const cleanId = (projectId || '').trim();
+  if (!cleanId) return;
+  try {
+    const payload = normalizeWorkspacePayload(state);
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_WORKSPACE, 'readwrite');
+      tx.objectStore(STORE_WORKSPACE).put(payload, cleanId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('Could not persist workspace state to IndexedDB:', err);
+  }
+}
+
+export async function loadWorkspaceFromIDB(
+  projectId: string
+): Promise<PersistedWorkspaceState | null> {
+  const cleanId = (projectId || '').trim();
+  if (!cleanId) return null;
+  try {
+    const db = await openStudioIndexedDB();
+    const record = await new Promise<PersistedWorkspaceState | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_WORKSPACE, 'readonly');
+      const req = tx.objectStore(STORE_WORKSPACE).get(cleanId);
+      req.onsuccess = () => resolve((req.result as PersistedWorkspaceState) || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return sanitizeLoadedWorkspace(record);
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteWorkspaceFromIDB(projectId: string): Promise<void> {
+  const cleanId = (projectId || '').trim();
+  if (!cleanId) return;
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_WORKSPACE, 'readwrite');
+      tx.objectStore(STORE_WORKSPACE).delete(cleanId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore
+  }
 }
 
 // ============================================================================
@@ -391,12 +450,39 @@ export async function deleteEpisodeSessionOutputsFromIDB(
   }
 }
 
-export async function saveMediaFileToIDB(file: File): Promise<void> {
+const LEGACY_MEDIA_KEY = 'current_media_file';
+const LEGACY_RENDERED_RECAP_MEDIA_KEY = 'rendered_recap_media_file';
+const LEGACY_RENDERED_RECAP_SOURCE_META_KEY = 'myanmar_subtitle_studio_recap_source_meta_v1';
+const LEGACY_AUDIO_CHUNKS_KEY = 'extracted_audio_chunks';
+
+function makeProjectMediaKey(projectId?: string): string {
+  const clean = (projectId || '').trim();
+  return clean ? `media:${clean}` : LEGACY_MEDIA_KEY;
+}
+
+function makeProjectRecapMediaKey(projectId?: string): string {
+  const clean = (projectId || '').trim();
+  return clean ? `recap_media:${clean}` : LEGACY_RENDERED_RECAP_MEDIA_KEY;
+}
+
+function makeProjectRecapSourceMetaKey(projectId?: string): string {
+  const clean = (projectId || '').trim();
+  return clean
+    ? `${LEGACY_RENDERED_RECAP_SOURCE_META_KEY}_${clean}`
+    : LEGACY_RENDERED_RECAP_SOURCE_META_KEY;
+}
+
+function makeProjectChunksKey(projectId?: string): string {
+  const clean = (projectId || '').trim();
+  return clean ? `chunks:${clean}` : LEGACY_AUDIO_CHUNKS_KEY;
+}
+
+export async function saveMediaFileToIDB(file: File, projectId?: string): Promise<void> {
   try {
     const db = await openStudioIndexedDB();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_MEDIA, 'readwrite');
-      tx.objectStore(STORE_MEDIA).put(file, 'current_media_file');
+      tx.objectStore(STORE_MEDIA).put(file, makeProjectMediaKey(projectId));
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -406,13 +492,27 @@ export async function saveMediaFileToIDB(file: File): Promise<void> {
   }
 }
 
-export async function loadMediaFileFromIDB(): Promise<File | null> {
+export async function loadMediaFileFromIDB(projectId?: string): Promise<File | null> {
   try {
     const db = await openStudioIndexedDB();
+    const scopedKey = makeProjectMediaKey(projectId);
     const file = await new Promise<File | null>((resolve, reject) => {
       const tx = db.transaction(STORE_MEDIA, 'readonly');
-      const req = tx.objectStore(STORE_MEDIA).get('current_media_file');
-      req.onsuccess = () => resolve((req.result as File) || null);
+      const store = tx.objectStore(STORE_MEDIA);
+      const req = store.get(scopedKey);
+      req.onsuccess = () => {
+        if (req.result) {
+          resolve(req.result as File);
+          return;
+        }
+        if (scopedKey !== LEGACY_MEDIA_KEY) {
+          const fallbackReq = store.get(LEGACY_MEDIA_KEY);
+          fallbackReq.onsuccess = () => resolve((fallbackReq.result as File) || null);
+          fallbackReq.onerror = () => reject(fallbackReq.error);
+        } else {
+          resolve(null);
+        }
+      };
       req.onerror = () => reject(req.error);
     });
     db.close();
@@ -422,12 +522,12 @@ export async function loadMediaFileFromIDB(): Promise<File | null> {
   }
 }
 
-const RENDERED_RECAP_MEDIA_KEY = 'rendered_recap_media_file';
-const RENDERED_RECAP_SOURCE_META_KEY = 'myanmar_subtitle_studio_recap_source_meta_v1';
-
-export async function clearRenderedRecapFileFromIDB(): Promise<void> {
+export async function clearRenderedRecapFileFromIDB(projectId?: string): Promise<void> {
   try {
-    localStorage.removeItem(RENDERED_RECAP_SOURCE_META_KEY);
+    localStorage.removeItem(makeProjectRecapSourceMetaKey(projectId));
+    if (!projectId) {
+      localStorage.removeItem(LEGACY_RENDERED_RECAP_SOURCE_META_KEY);
+    }
   } catch {
     // ignore
   }
@@ -435,7 +535,11 @@ export async function clearRenderedRecapFileFromIDB(): Promise<void> {
     const db = await openStudioIndexedDB();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_MEDIA, 'readwrite');
-      tx.objectStore(STORE_MEDIA).delete(RENDERED_RECAP_MEDIA_KEY);
+      const store = tx.objectStore(STORE_MEDIA);
+      store.delete(makeProjectRecapMediaKey(projectId));
+      if (!projectId) {
+        store.delete(LEGACY_RENDERED_RECAP_MEDIA_KEY);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -447,15 +551,16 @@ export async function clearRenderedRecapFileFromIDB(): Promise<void> {
 
 export async function saveRenderedRecapFileToIDB(
   file: File | null,
-  sourceMediaName?: string | null
+  sourceMediaName?: string | null,
+  projectId?: string
 ): Promise<void> {
   if (!file) {
-    await clearRenderedRecapFileFromIDB();
+    await clearRenderedRecapFileFromIDB(projectId);
     return;
   }
   try {
     if (sourceMediaName) {
-      localStorage.setItem(RENDERED_RECAP_SOURCE_META_KEY, sourceMediaName);
+      localStorage.setItem(makeProjectRecapSourceMetaKey(projectId), sourceMediaName);
     }
   } catch {
     // ignore
@@ -464,7 +569,7 @@ export async function saveRenderedRecapFileToIDB(
     const db = await openStudioIndexedDB();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_MEDIA, 'readwrite');
-      tx.objectStore(STORE_MEDIA).put(file, RENDERED_RECAP_MEDIA_KEY);
+      tx.objectStore(STORE_MEDIA).put(file, makeProjectRecapMediaKey(projectId));
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -475,22 +580,40 @@ export async function saveRenderedRecapFileToIDB(
 }
 
 export async function loadRenderedRecapFileFromIDB(
-  expectedSourceMediaName?: string | null
+  expectedSourceMediaName?: string | null,
+  projectId?: string
 ): Promise<File | null> {
   try {
-    if (expectedSourceMediaName) {
-      const savedSource = localStorage.getItem(RENDERED_RECAP_SOURCE_META_KEY);
-      if (savedSource && savedSource !== expectedSourceMediaName) {
-        return null;
-      }
-    }
+    const scopedMetaKey = makeProjectRecapSourceMetaKey(projectId);
+    const scopedMediaKey = makeProjectRecapMediaKey(projectId);
     const db = await openStudioIndexedDB();
-    const file = await new Promise<File | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_MEDIA, 'readonly');
-      const req = tx.objectStore(STORE_MEDIA).get(RENDERED_RECAP_MEDIA_KEY);
-      req.onsuccess = () => resolve((req.result as File) || null);
-      req.onerror = () => reject(req.error);
-    });
+
+    const readByKey = (mediaKey: string, metaKey: string) =>
+      new Promise<File | null>((resolve, reject) => {
+        if (expectedSourceMediaName) {
+          try {
+            const savedSource = localStorage.getItem(metaKey);
+            if (savedSource && savedSource !== expectedSourceMediaName) {
+              resolve(null);
+              return;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        const tx = db.transaction(STORE_MEDIA, 'readonly');
+        const req = tx.objectStore(STORE_MEDIA).get(mediaKey);
+        req.onsuccess = () => resolve((req.result as File) || null);
+        req.onerror = () => reject(req.error);
+      });
+
+    let file = await readByKey(scopedMediaKey, scopedMetaKey);
+    if (!file && scopedMediaKey !== LEGACY_RENDERED_RECAP_MEDIA_KEY) {
+      file = await readByKey(
+        LEGACY_RENDERED_RECAP_MEDIA_KEY,
+        LEGACY_RENDERED_RECAP_SOURCE_META_KEY
+      );
+    }
     db.close();
     return file;
   } catch {
@@ -498,12 +621,15 @@ export async function loadRenderedRecapFileFromIDB(
   }
 }
 
-export async function saveAudioChunksToIDB(chunks: ExtractedAudioChunk[]): Promise<void> {
+export async function saveAudioChunksToIDB(
+  chunks: ExtractedAudioChunk[],
+  projectId?: string
+): Promise<void> {
   try {
     const db = await openStudioIndexedDB();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_CHUNKS, 'readwrite');
-      tx.objectStore(STORE_CHUNKS).put(chunks, 'extracted_audio_chunks');
+      tx.objectStore(STORE_CHUNKS).put(chunks, makeProjectChunksKey(projectId));
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -513,13 +639,30 @@ export async function saveAudioChunksToIDB(chunks: ExtractedAudioChunk[]): Promi
   }
 }
 
-export async function loadAudioChunksFromIDB(): Promise<ExtractedAudioChunk[]> {
+export async function loadAudioChunksFromIDB(
+  projectId?: string
+): Promise<ExtractedAudioChunk[]> {
   try {
     const db = await openStudioIndexedDB();
+    const scopedKey = makeProjectChunksKey(projectId);
     const chunks = await new Promise<ExtractedAudioChunk[]>((resolve, reject) => {
       const tx = db.transaction(STORE_CHUNKS, 'readonly');
-      const req = tx.objectStore(STORE_CHUNKS).get('extracted_audio_chunks');
-      req.onsuccess = () => resolve((req.result as ExtractedAudioChunk[]) || []);
+      const store = tx.objectStore(STORE_CHUNKS);
+      const req = store.get(scopedKey);
+      req.onsuccess = () => {
+        if (Array.isArray(req.result) && req.result.length > 0) {
+          resolve(req.result as ExtractedAudioChunk[]);
+          return;
+        }
+        if (scopedKey !== LEGACY_AUDIO_CHUNKS_KEY) {
+          const fallbackReq = store.get(LEGACY_AUDIO_CHUNKS_KEY);
+          fallbackReq.onsuccess = () =>
+            resolve((fallbackReq.result as ExtractedAudioChunk[]) || []);
+          fallbackReq.onerror = () => reject(fallbackReq.error);
+        } else {
+          resolve((req.result as ExtractedAudioChunk[]) || []);
+        }
+      };
       req.onerror = () => reject(req.error);
     });
     db.close();
@@ -529,17 +672,44 @@ export async function loadAudioChunksFromIDB(): Promise<ExtractedAudioChunk[]> {
   }
 }
 
+export async function clearProjectMediaAndChunksFromIDB(projectId: string): Promise<void> {
+  const cleanId = (projectId || '').trim();
+  if (!cleanId) return;
+  try {
+    localStorage.removeItem(makeProjectRecapSourceMetaKey(cleanId));
+  } catch {
+    // ignore
+  }
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_MEDIA, STORE_CHUNKS, STORE_WORKSPACE], 'readwrite');
+      const mediaStore = tx.objectStore(STORE_MEDIA);
+      mediaStore.delete(makeProjectMediaKey(cleanId));
+      mediaStore.delete(makeProjectRecapMediaKey(cleanId));
+      tx.objectStore(STORE_CHUNKS).delete(makeProjectChunksKey(cleanId));
+      tx.objectStore(STORE_WORKSPACE).delete(cleanId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore
+  }
+}
+
 /**
- * Clears only temporary binary session caches (media file & audio chunks).
- * Intentionally preserves all saved episodes inside the `projects` store.
+ * Clears temporary binary session caches and workspace store (explicit "Reset All" only).
+ * Intentionally preserves saved entries inside the `projects` store.
  */
 export async function clearAllIDBStorage(): Promise<void> {
   try {
     const db = await openStudioIndexedDB();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_MEDIA, STORE_CHUNKS], 'readwrite');
+      const tx = db.transaction([STORE_MEDIA, STORE_CHUNKS, STORE_WORKSPACE], 'readwrite');
       tx.objectStore(STORE_MEDIA).clear();
       tx.objectStore(STORE_CHUNKS).clear();
+      tx.objectStore(STORE_WORKSPACE).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -842,17 +1012,45 @@ export async function loadProjectSnapshot(id: string): Promise<SavedProject | nu
 }
 
 export async function deleteProject(id: string): Promise<void> {
+  const cleanId = (id || '').trim();
+  if (!cleanId) return;
+
+  // Clean up any Smart Part Mode episode outputs linked to this project's session
+  try {
+    const episodeSessionKey = `${LOCAL_STORAGE_EPISODE_SESSION_PREFIX}${cleanId}`;
+    const rawEpisode = localStorage.getItem(episodeSessionKey);
+    if (rawEpisode) {
+      const parsed = JSON.parse(rawEpisode) as { sessionId?: string };
+      if (parsed?.sessionId) {
+        await deleteEpisodeSessionOutputsFromIDB(parsed.sessionId);
+      }
+    }
+    localStorage.removeItem(episodeSessionKey);
+    localStorage.removeItem(`${LOCAL_STORAGE_RECAP_STUDIO_PREFIX}${cleanId}`);
+    localStorage.removeItem(makeProjectRecapSourceMetaKey(cleanId));
+  } catch {
+    // ignore localStorage cleanup errors
+  }
+
   try {
     const db = await openStudioIndexedDB();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_PROJECTS, 'readwrite');
-      tx.objectStore(STORE_PROJECTS).delete(id);
+      const tx = db.transaction(
+        [STORE_PROJECTS, STORE_WORKSPACE, STORE_MEDIA, STORE_CHUNKS],
+        'readwrite'
+      );
+      tx.objectStore(STORE_PROJECTS).delete(cleanId);
+      tx.objectStore(STORE_WORKSPACE).delete(cleanId);
+      const mediaStore = tx.objectStore(STORE_MEDIA);
+      mediaStore.delete(makeProjectMediaKey(cleanId));
+      mediaStore.delete(makeProjectRecapMediaKey(cleanId));
+      tx.objectStore(STORE_CHUNKS).delete(makeProjectChunksKey(cleanId));
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
     db.close();
   } catch (err) {
-    console.warn('Could not delete project from IndexedDB:', err);
+    console.warn('Could not delete project and orphan caches from IndexedDB:', err);
   }
 }
 
