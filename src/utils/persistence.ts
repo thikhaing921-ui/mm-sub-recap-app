@@ -1,0 +1,1115 @@
+import { ExtractedAudioChunk } from '../services/ffmpegService';
+import type { RecapSegment } from '../types/recap';
+import {
+  GlossaryEntry,
+  LogEntry,
+  MasterAnalysisCache,
+  MmprojFilePayload,
+  OverlayStyleConfig,
+  PipelineCheckpoint,
+  PipelineProgress,
+  ProjectSourceLanguage,
+  ProjectSummary,
+  SavedProject,
+  SeriesProfile,
+  SrtStylingConfig,
+  SubtitleSegment,
+  TargetLanguageMode,
+  TranslationGenre,
+} from '../types/subtitle';
+import {
+  DEFAULT_OVERLAY_STYLE,
+  loadSavedOverlayStyle,
+} from '../components/editor/overlayStyleConstants';
+import { DEFAULT_SRT_STYLING_CONFIG, loadSrtStylingConfig } from './srtStyling';
+import {
+  detectTranscriptSourceLanguage,
+  filterOutDemoSegments,
+  isSampleSubtitles,
+} from './srt';
+
+import type {
+  EpisodePartOutputRecord,
+  EpisodeSessionState,
+} from '../types/episode';
+
+const LOCAL_STORAGE_WORKSPACE_KEY = 'myanmar_subtitle_studio_workspace_v1';
+const LOCAL_STORAGE_TRANSCRIPT_BACKUP_KEY = 'myanmar_subtitle_studio_transcript_backup_v1';
+const LOCAL_STORAGE_EPISODE_SESSION_PREFIX = 'mm_sub_episode_session_v1_';
+const IDB_NAME = 'MyanmarSubtitleStudioDB';
+const IDB_VERSION = 3;
+const STORE_MEDIA = 'media_store';
+const STORE_CHUNKS = 'chunks_store';
+const STORE_PROJECTS = 'projects';
+const STORE_EPISODE_OUTPUTS = 'episode_part_outputs';
+
+export const MMPROJ_APP_ID = 'mm-ai-subtitle-studio' as const;
+export const MMPROJ_SCHEMA_VERSION = 1 as const;
+
+export interface PersistedWorkspaceState {
+  baseFileName: string;
+  segments: SubtitleSegment[];
+  recapSyncedSegments?: SubtitleSegment[];
+  recapRemappedOriginalSegments?: SubtitleSegment[];
+  recapBurnedInSubtitles?: boolean;
+  recapScriptSegments?: RecapSegment[];
+  masterAnalysisCache?: MasterAnalysisCache;
+  progress: PipelineProgress;
+  logs: LogEntry[];
+  checkpoint: PipelineCheckpoint;
+}
+
+export const DEFAULT_CHECKPOINT: PipelineCheckpoint = {
+  mediaFileName: null,
+  mediaFileSize: null,
+  totalAudioChunks: 0,
+  completedWhisperChunks: 0,
+  stage1Completed: false,
+  stage2Completed: false,
+  visualOcrCompleted: false,
+  stage3Completed: false,
+  lastUpdatedAt: new Date().toISOString(),
+};
+
+export function generateProjectId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `proj-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Saves a dedicated backup of real transcribed/imported subtitle segments so they can never be lost.
+ */
+export function saveTranscriptBackupToLocalStorage(
+  segments: SubtitleSegment[],
+  baseFileName: string
+): void {
+  try {
+    const clean = filterOutDemoSegments(segments);
+    if (clean.length === 0) return;
+    localStorage.setItem(
+      LOCAL_STORAGE_TRANSCRIPT_BACKUP_KEY,
+      JSON.stringify({ segments: clean, baseFileName, savedAt: new Date().toISOString() })
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function loadTranscriptBackupFromLocalStorage(): {
+  segments: SubtitleSegment[];
+  baseFileName: string;
+} | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_TRANSCRIPT_BACKUP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      segments?: SubtitleSegment[];
+      baseFileName?: string;
+    };
+    if (!parsed || !Array.isArray(parsed.segments)) {
+      return null;
+    }
+    const clean = filterOutDemoSegments(parsed.segments);
+    if (clean.length === 0) {
+      localStorage.removeItem(LOCAL_STORAGE_TRANSCRIPT_BACKUP_KEY);
+      return null;
+    }
+    return {
+      segments: clean,
+      baseFileName: parsed.baseFileName || 'subtitles',
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Saves the JSON-serializable workspace state (subtitles, timestamps, progress, logs, checkpoint)
+ * synchronously to localStorage so page refreshes never lose a single line.
+ */
+export function saveWorkspaceToLocalStorage(state: PersistedWorkspaceState): void {
+  try {
+    const trimmedLogs = state.logs.slice(-150);
+    const cleanSegments = filterOutDemoSegments(state.segments);
+    const cleanRecapSynced = Array.isArray(state.recapSyncedSegments)
+      ? filterOutDemoSegments(state.recapSyncedSegments)
+      : undefined;
+    const cleanRecapRemapped = Array.isArray(state.recapRemappedOriginalSegments)
+      ? filterOutDemoSegments(state.recapRemappedOriginalSegments)
+      : undefined;
+    const cleanMasterCache = sanitizeMasterAnalysisCache(state.masterAnalysisCache);
+    const payload: PersistedWorkspaceState = {
+      ...state,
+      segments: cleanSegments,
+      ...(cleanRecapSynced && cleanRecapSynced.length > 0
+        ? { recapSyncedSegments: cleanRecapSynced }
+        : { recapSyncedSegments: undefined }),
+      ...(cleanRecapRemapped && cleanRecapRemapped.length > 0
+        ? { recapRemappedOriginalSegments: cleanRecapRemapped }
+        : { recapRemappedOriginalSegments: undefined }),
+      ...(typeof state.recapBurnedInSubtitles === 'boolean'
+        ? { recapBurnedInSubtitles: state.recapBurnedInSubtitles }
+        : {}),
+      ...(cleanMasterCache ? { masterAnalysisCache: cleanMasterCache } : { masterAnalysisCache: undefined }),
+      logs: trimmedLogs,
+    };
+    localStorage.setItem(LOCAL_STORAGE_WORKSPACE_KEY, JSON.stringify(payload));
+    if (cleanSegments.length > 0 && state.checkpoint?.mediaFileName) {
+      saveTranscriptBackupToLocalStorage(cleanSegments, state.baseFileName);
+    }
+  } catch (err) {
+    console.warn('Failed to persist workspace to localStorage:', err);
+  }
+}
+
+/**
+ * Loads the persisted workspace state from localStorage on page load / refresh.
+ * Strictly strips any legacy demo segments and ensures segments only exist when tied to a user-imported file or generated transcript.
+ */
+export function loadWorkspaceFromLocalStorage(): PersistedWorkspaceState | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_WORKSPACE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedWorkspaceState;
+    if (!parsed || !Array.isArray(parsed.segments)) return null;
+
+    const hadDemoSegments = isSampleSubtitles(parsed.segments);
+    let cleanSegments = filterOutDemoSegments(parsed.segments);
+
+    const hasUserSource = Boolean(
+      parsed.checkpoint?.mediaFileName ||
+        parsed.checkpoint?.stage1Completed ||
+        parsed.checkpoint?.stage2Completed
+    );
+
+    // If there is no user-imported file or transcript checkpoint, never allow orphaned segments on startup
+    if (!hasUserSource) {
+      cleanSegments = [];
+    } else if (cleanSegments.length === 0) {
+      // Attempt to recover real transcript from backup if demo segments had overwritten workspace
+      const backup = loadTranscriptBackupFromLocalStorage();
+      if (backup && backup.segments.length > 0) {
+        cleanSegments = backup.segments;
+      } else if (hadDemoSegments && parsed.checkpoint?.stage1Completed) {
+        parsed.checkpoint = {
+          ...parsed.checkpoint,
+          completedWhisperChunks: 0,
+          stage2Completed: false,
+          stage3Completed: false,
+        };
+      }
+    }
+
+    if (
+      parsed.baseFileName === 'myanmar_slang_subtitles' ||
+      parsed.baseFileName === 'myanmar_subtitles'
+    ) {
+      parsed.baseFileName =
+        parsed.checkpoint?.mediaFileName?.replace(/\.[^/.]+$/, '') || 'subtitles';
+    }
+
+    parsed.segments = cleanSegments.map((seg) => ({
+      ...seg,
+      isRetranslating: false,
+    }));
+    if (Array.isArray(parsed.recapSyncedSegments)) {
+      parsed.recapSyncedSegments = filterOutDemoSegments(parsed.recapSyncedSegments).map((seg) => ({
+        ...seg,
+        isRetranslating: false,
+      }));
+    }
+    if (Array.isArray(parsed.recapRemappedOriginalSegments)) {
+      parsed.recapRemappedOriginalSegments = filterOutDemoSegments(
+        parsed.recapRemappedOriginalSegments
+      ).map((seg) => ({
+        ...seg,
+        isRetranslating: false,
+      }));
+    }
+    parsed.recapBurnedInSubtitles = Boolean(parsed.recapBurnedInSubtitles);
+    parsed.masterAnalysisCache = sanitizeMasterAnalysisCache(parsed.masterAnalysisCache);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearWorkspaceFromLocalStorage(): void {
+  try {
+    localStorage.removeItem(LOCAL_STORAGE_WORKSPACE_KEY);
+    localStorage.removeItem(LOCAL_STORAGE_TRANSCRIPT_BACKUP_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Opens IndexedDB for storing binary File blobs, ExtractedAudioChunk[] arrays,
+ * and multi-project workspace snapshots (v2 adds the `projects` store non-destructively).
+ */
+function openStudioIndexedDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(IDB_NAME, IDB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(STORE_MEDIA)) {
+        db.createObjectStore(STORE_MEDIA);
+      }
+      if (!db.objectStoreNames.contains(STORE_CHUNKS)) {
+        db.createObjectStore(STORE_CHUNKS);
+      }
+      if (!db.objectStoreNames.contains(STORE_PROJECTS)) {
+        const projectStore = db.createObjectStore(STORE_PROJECTS, { keyPath: 'id' });
+        projectStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_EPISODE_OUTPUTS)) {
+        const epStore = db.createObjectStore(STORE_EPISODE_OUTPUTS, { keyPath: 'key' });
+        epStore.createIndex('sessionId', 'sessionId', { unique: false });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// ============================================================================
+// SMART 10-MINUTE EPISODE PART-BY-PART PERSISTENCE (IndexedDB + localStorage)
+// ============================================================================
+
+export function saveEpisodeSessionToLocalStorage(
+  session: EpisodeSessionState | null,
+  projectId?: string
+): void {
+  try {
+    const key = `${LOCAL_STORAGE_EPISODE_SESSION_PREFIX}${projectId || 'default'}`;
+    if (!session) {
+      localStorage.removeItem(key);
+      return;
+    }
+    localStorage.setItem(key, JSON.stringify(session));
+  } catch (err) {
+    console.warn('Failed to persist episode session:', err);
+  }
+}
+
+export function loadEpisodeSessionFromLocalStorage(
+  projectId?: string
+): EpisodeSessionState | null {
+  try {
+    const key = `${LOCAL_STORAGE_EPISODE_SESSION_PREFIX}${projectId || 'default'}`;
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as EpisodeSessionState;
+    if (!parsed || !parsed.sessionId || !Array.isArray(parsed.parts)) {
+      return null;
+    }
+    // Reset transient running states cleanly to paused on page reload
+    return {
+      ...parsed,
+      runState: parsed.runState === 'running' ? 'paused' : parsed.runState,
+      parts: parsed.parts.map((p) =>
+        p.status === 'slicing' ||
+        p.status === 'subtitling' ||
+        p.status === 'scripting' ||
+        p.status === 'rendering'
+          ? {
+              ...p,
+              status: 'pending',
+              stageProgressPct: 0,
+              stageMessage: '',
+            }
+          : p
+      ),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveEpisodePartOutputToIDB(
+  record: EpisodePartOutputRecord
+): Promise<void> {
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_EPISODE_OUTPUTS, 'readwrite');
+      tx.objectStore(STORE_EPISODE_OUTPUTS).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('Could not save episode part output to IndexedDB:', err);
+  }
+}
+
+export async function loadEpisodePartOutputFromIDB(
+  key: string
+): Promise<EpisodePartOutputRecord | null> {
+  try {
+    const db = await openStudioIndexedDB();
+    const record = await new Promise<EpisodePartOutputRecord | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_EPISODE_OUTPUTS, 'readonly');
+      const req = tx.objectStore(STORE_EPISODE_OUTPUTS).get(key);
+      req.onsuccess = () =>
+        resolve((req.result as EpisodePartOutputRecord) || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteEpisodeSessionOutputsFromIDB(
+  sessionId: string
+): Promise<void> {
+  if (!sessionId) return;
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_EPISODE_OUTPUTS, 'readwrite');
+      const store = tx.objectStore(STORE_EPISODE_OUTPUTS);
+      const idx = store.index('sessionId');
+      const req = idx.openCursor(IDBKeyRange.only(sessionId));
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          cursor.delete();
+          cursor.continue();
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+export async function saveMediaFileToIDB(file: File): Promise<void> {
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_MEDIA, 'readwrite');
+      tx.objectStore(STORE_MEDIA).put(file, 'current_media_file');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('Could not save media file to IndexedDB:', err);
+  }
+}
+
+export async function loadMediaFileFromIDB(): Promise<File | null> {
+  try {
+    const db = await openStudioIndexedDB();
+    const file = await new Promise<File | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_MEDIA, 'readonly');
+      const req = tx.objectStore(STORE_MEDIA).get('current_media_file');
+      req.onsuccess = () => resolve((req.result as File) || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+const RENDERED_RECAP_MEDIA_KEY = 'rendered_recap_media_file';
+const RENDERED_RECAP_SOURCE_META_KEY = 'myanmar_subtitle_studio_recap_source_meta_v1';
+
+export async function clearRenderedRecapFileFromIDB(): Promise<void> {
+  try {
+    localStorage.removeItem(RENDERED_RECAP_SOURCE_META_KEY);
+  } catch {
+    // ignore
+  }
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_MEDIA, 'readwrite');
+      tx.objectStore(STORE_MEDIA).delete(RENDERED_RECAP_MEDIA_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore
+  }
+}
+
+export async function saveRenderedRecapFileToIDB(
+  file: File | null,
+  sourceMediaName?: string | null
+): Promise<void> {
+  if (!file) {
+    await clearRenderedRecapFileFromIDB();
+    return;
+  }
+  try {
+    if (sourceMediaName) {
+      localStorage.setItem(RENDERED_RECAP_SOURCE_META_KEY, sourceMediaName);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_MEDIA, 'readwrite');
+      tx.objectStore(STORE_MEDIA).put(file, RENDERED_RECAP_MEDIA_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('Could not save rendered recap media file to IndexedDB:', err);
+  }
+}
+
+export async function loadRenderedRecapFileFromIDB(
+  expectedSourceMediaName?: string | null
+): Promise<File | null> {
+  try {
+    if (expectedSourceMediaName) {
+      const savedSource = localStorage.getItem(RENDERED_RECAP_SOURCE_META_KEY);
+      if (savedSource && savedSource !== expectedSourceMediaName) {
+        return null;
+      }
+    }
+    const db = await openStudioIndexedDB();
+    const file = await new Promise<File | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_MEDIA, 'readonly');
+      const req = tx.objectStore(STORE_MEDIA).get(RENDERED_RECAP_MEDIA_KEY);
+      req.onsuccess = () => resolve((req.result as File) || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAudioChunksToIDB(chunks: ExtractedAudioChunk[]): Promise<void> {
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_CHUNKS, 'readwrite');
+      tx.objectStore(STORE_CHUNKS).put(chunks, 'extracted_audio_chunks');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('Could not save audio chunks to IndexedDB:', err);
+  }
+}
+
+export async function loadAudioChunksFromIDB(): Promise<ExtractedAudioChunk[]> {
+  try {
+    const db = await openStudioIndexedDB();
+    const chunks = await new Promise<ExtractedAudioChunk[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_CHUNKS, 'readonly');
+      const req = tx.objectStore(STORE_CHUNKS).get('extracted_audio_chunks');
+      req.onsuccess = () => resolve((req.result as ExtractedAudioChunk[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return chunks;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Clears only temporary binary session caches (media file & audio chunks).
+ * Intentionally preserves all saved episodes inside the `projects` store.
+ */
+export async function clearAllIDBStorage(): Promise<void> {
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_MEDIA, STORE_CHUNKS], 'readwrite');
+      tx.objectStore(STORE_MEDIA).clear();
+      tx.objectStore(STORE_CHUNKS).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore
+  }
+}
+
+// ============================================================================
+// Multi-Project / Episode Store (IndexedDB v2 `projects` Object Store)
+// ============================================================================
+
+function sanitizeSegmentsForProject(segments: SubtitleSegment[]): SubtitleSegment[] {
+  return filterOutDemoSegments(segments).map((seg, idx) => {
+    const validPosition =
+      seg.position &&
+      typeof seg.position.xPct === 'number' &&
+      Number.isFinite(seg.position.xPct) &&
+      typeof seg.position.yPct === 'number' &&
+      Number.isFinite(seg.position.yPct)
+        ? {
+            xPct: Number(Math.max(2, Math.min(98, seg.position.xPct)).toFixed(1)),
+            yPct: Number(Math.max(4, Math.min(96, seg.position.yPct)).toFixed(1)),
+          }
+        : undefined;
+
+    return {
+      id: typeof seg.id === 'number' && Number.isFinite(seg.id) ? seg.id : idx + 1,
+      startTime: typeof seg.startTime === 'number' && Number.isFinite(seg.startTime) ? Math.max(0, seg.startTime) : 0,
+      endTime: typeof seg.endTime === 'number' && Number.isFinite(seg.endTime) ? Math.max(0, seg.endTime) : 0,
+      originalText: typeof seg.originalText === 'string' ? seg.originalText : '',
+      burmeseText: typeof seg.burmeseText === 'string' ? seg.burmeseText : '',
+      ...(typeof seg.perfectBurmeseText === 'string' ? { perfectBurmeseText: seg.perfectBurmeseText } : {}),
+      ...(typeof seg.slangBurmeseText === 'string' ? { slangBurmeseText: seg.slangBurmeseText } : {}),
+      ...(typeof seg.englishText === 'string' ? { englishText: seg.englishText } : {}),
+      ...(typeof seg.chineseText === 'string' ? { chineseText: seg.chineseText } : {}),
+      ...(seg.source === 'audio' || seg.source === 'visual_ocr' ? { source: seg.source } : {}),
+      ...(typeof seg.isVisualOcr === 'boolean' ? { isVisualOcr: seg.isVisualOcr } : {}),
+      ...(validPosition ? { position: validPosition } : {}),
+      ...(typeof seg.speakerHint === 'string' && seg.speakerHint.trim()
+        ? { speakerHint: seg.speakerHint.trim() }
+        : {}),
+      ...(seg.speakerGender === 'female' ||
+      seg.speakerGender === 'male' ||
+      seg.speakerGender === 'child' ||
+      seg.speakerGender === 'unknown'
+        ? { speakerGender: seg.speakerGender }
+        : {}),
+      ...(typeof seg.sceneSpeakerHint === 'string' && seg.sceneSpeakerHint.trim()
+        ? { sceneSpeakerHint: seg.sceneSpeakerHint.trim() }
+        : {}),
+      isRetranslating: false,
+    };
+  });
+}
+
+export function sanitizeMasterAnalysisCache(
+  raw: unknown
+): MasterAnalysisCache | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const videoFingerprint =
+    typeof obj.videoFingerprint === 'string' ? obj.videoFingerprint.trim() : '';
+  if (!videoFingerprint) return undefined;
+
+  const videoName =
+    typeof obj.videoName === 'string' && obj.videoName.trim()
+      ? obj.videoName.trim()
+      : 'video';
+  const durationSec =
+    typeof obj.durationSec === 'number' && Number.isFinite(obj.durationSec) && obj.durationSec >= 0
+      ? Number(obj.durationSec.toFixed(2))
+      : 0;
+  const updatedAt =
+    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+      ? obj.updatedAt
+      : Date.now();
+
+  const audioSegments = Array.isArray(obj.audioSegments)
+    ? sanitizeSegmentsForProject(obj.audioSegments as SubtitleSegment[])
+    : undefined;
+  const visualOcrSegments = Array.isArray(obj.visualOcrSegments)
+    ? sanitizeSegmentsForProject(obj.visualOcrSegments as SubtitleSegment[]).map((seg) => ({
+        ...seg,
+        source: 'visual_ocr' as const,
+        isVisualOcr: true,
+      }))
+    : undefined;
+  const visualOcrScanned =
+    typeof obj.visualOcrScanned === 'boolean'
+      ? obj.visualOcrScanned
+      : Boolean(visualOcrSegments && visualOcrSegments.length > 0);
+  const visualSceneLog =
+    typeof obj.visualSceneLog === 'string' && obj.visualSceneLog.trim()
+      ? obj.visualSceneLog.trim()
+      : undefined;
+  const visualSceneLogMode =
+    typeof obj.visualSceneLogMode === 'string' && obj.visualSceneLogMode.trim()
+      ? obj.visualSceneLogMode.trim()
+      : undefined;
+
+  return {
+    videoFingerprint,
+    videoName,
+    durationSec,
+    updatedAt,
+    ...(audioSegments && audioSegments.length > 0 ? { audioSegments } : {}),
+    ...(visualOcrSegments ? { visualOcrSegments } : {}),
+    ...(visualOcrScanned ? { visualOcrScanned: true } : {}),
+    ...(visualSceneLog ? { visualSceneLog } : {}),
+    ...(visualSceneLogMode ? { visualSceneLogMode } : {}),
+  };
+}
+
+export function createNewProject(
+  name: string,
+  partialSnapshot?: Partial<SavedProject>
+): SavedProject {
+  const cleanName = name.trim() || 'Untitled Episode';
+  const cleanSegments = sanitizeSegmentsForProject(partialSnapshot?.segments || []);
+  const cleanRecapSyncedSegments = Array.isArray(partialSnapshot?.recapSyncedSegments)
+    ? sanitizeSegmentsForProject(partialSnapshot.recapSyncedSegments)
+    : undefined;
+  const cleanRecapRemappedOriginalSegments = Array.isArray(
+    partialSnapshot?.recapRemappedOriginalSegments
+  )
+    ? sanitizeSegmentsForProject(partialSnapshot.recapRemappedOriginalSegments)
+    : undefined;
+  const cleanRecapScriptSegments = Array.isArray(partialSnapshot?.recapScriptSegments)
+    ? partialSnapshot.recapScriptSegments
+    : undefined;
+  const cleanMasterAnalysisCache = sanitizeMasterAnalysisCache(
+    partialSnapshot?.masterAnalysisCache
+  );
+  const now = Date.now();
+  const inferredSourceLang: ProjectSourceLanguage =
+    partialSnapshot?.sourceLang ||
+    (cleanSegments.length > 0 ? detectTranscriptSourceLanguage(cleanSegments) : 'other');
+
+  return {
+    id: partialSnapshot?.id?.trim() || generateProjectId(),
+    name: cleanName,
+    updatedAt: typeof partialSnapshot?.updatedAt === 'number' ? partialSnapshot.updatedAt : now,
+    segmentCount: cleanSegments.length,
+    mediaFileName:
+      partialSnapshot?.mediaFileName ||
+      partialSnapshot?.checkpoint?.mediaFileName ||
+      undefined,
+    baseFileName:
+      partialSnapshot?.baseFileName?.trim() ||
+      cleanName
+        .replace(/[\\/:*?"<>|]+/g, '_')
+        .replace(/\s+/g, '_')
+        .slice(0, 64) ||
+      'subtitles',
+    segments: cleanSegments,
+    ...(cleanRecapSyncedSegments && cleanRecapSyncedSegments.length > 0
+      ? { recapSyncedSegments: cleanRecapSyncedSegments }
+      : {}),
+    ...(cleanRecapRemappedOriginalSegments && cleanRecapRemappedOriginalSegments.length > 0
+      ? { recapRemappedOriginalSegments: cleanRecapRemappedOriginalSegments }
+      : {}),
+    ...(typeof partialSnapshot?.recapBurnedInSubtitles === 'boolean'
+      ? { recapBurnedInSubtitles: partialSnapshot.recapBurnedInSubtitles }
+      : {}),
+    ...(cleanRecapScriptSegments && cleanRecapScriptSegments.length > 0
+      ? { recapScriptSegments: cleanRecapScriptSegments }
+      : {}),
+    ...(cleanMasterAnalysisCache ? { masterAnalysisCache: cleanMasterAnalysisCache } : {}),
+    checkpoint: partialSnapshot?.checkpoint
+      ? {
+          ...DEFAULT_CHECKPOINT,
+          ...partialSnapshot.checkpoint,
+        }
+      : {
+          ...DEFAULT_CHECKPOINT,
+          lastUpdatedAt: new Date(now).toISOString(),
+        },
+    activeGlossaryId: partialSnapshot?.activeGlossaryId || 'profile-default',
+    blurBand: partialSnapshot?.blurBand
+      ? { ...DEFAULT_OVERLAY_STYLE, ...partialSnapshot.blurBand }
+      : loadSavedOverlayStyle(),
+    stylingRules: partialSnapshot?.stylingRules
+      ? { ...DEFAULT_SRT_STYLING_CONFIG, ...partialSnapshot.stylingRules }
+      : loadSrtStylingConfig(),
+    sourceLang: inferredSourceLang,
+    targetGenre: partialSnapshot?.targetGenre || 'Movie / Drama (Natural Spoken)',
+    targetLanguage: partialSnapshot?.targetLanguage || 'myanmar',
+    slangMode: Boolean(partialSnapshot?.slangMode),
+    timingOffsetSeconds:
+      typeof partialSnapshot?.timingOffsetSeconds === 'number' &&
+      Number.isFinite(partialSnapshot.timingOffsetSeconds)
+        ? Number(partialSnapshot.timingOffsetSeconds.toFixed(3))
+        : 0,
+  };
+}
+
+export async function listProjects(): Promise<ProjectSummary[]> {
+  try {
+    const db = await openStudioIndexedDB();
+    const rawProjects = await new Promise<SavedProject[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_PROJECTS, 'readonly');
+      const req = tx.objectStore(STORE_PROJECTS).getAll();
+      req.onsuccess = () => resolve((req.result as SavedProject[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+
+    return rawProjects
+      .filter((p): p is SavedProject => Boolean(p && typeof p.id === 'string'))
+      .map((p) => ({
+        id: p.id,
+        name: p.name || 'Untitled Episode',
+        updatedAt: typeof p.updatedAt === 'number' ? p.updatedAt : Date.now(),
+        segmentCount:
+          typeof p.segmentCount === 'number'
+            ? p.segmentCount
+            : Array.isArray(p.segments)
+            ? p.segments.length
+            : 0,
+        mediaFileName: p.mediaFileName || p.checkpoint?.mediaFileName || undefined,
+        targetGenre: p.targetGenre || 'Movie / Drama (Natural Spoken)',
+        activeGlossaryId: p.activeGlossaryId || 'profile-default',
+      }))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  } catch (err) {
+    console.warn('Could not list projects from IndexedDB:', err);
+    return [];
+  }
+}
+
+export async function saveProjectSnapshot(project: SavedProject): Promise<void> {
+  try {
+    const cleanSegments = sanitizeSegmentsForProject(project.segments || []);
+    const cleanRecapSyncedSegments = Array.isArray(project.recapSyncedSegments)
+      ? sanitizeSegmentsForProject(project.recapSyncedSegments)
+      : undefined;
+    const cleanRecapRemappedOriginalSegments = Array.isArray(
+      project.recapRemappedOriginalSegments
+    )
+      ? sanitizeSegmentsForProject(project.recapRemappedOriginalSegments)
+      : undefined;
+    const cleanMasterAnalysisCache = sanitizeMasterAnalysisCache(project.masterAnalysisCache);
+    const normalized: SavedProject = {
+      ...project,
+      name: project.name.trim() || 'Untitled Episode',
+      segments: cleanSegments,
+      ...(cleanRecapSyncedSegments && cleanRecapSyncedSegments.length > 0
+        ? { recapSyncedSegments: cleanRecapSyncedSegments }
+        : { recapSyncedSegments: undefined }),
+      ...(cleanRecapRemappedOriginalSegments && cleanRecapRemappedOriginalSegments.length > 0
+        ? { recapRemappedOriginalSegments: cleanRecapRemappedOriginalSegments }
+        : { recapRemappedOriginalSegments: undefined }),
+      ...(typeof project.recapBurnedInSubtitles === 'boolean'
+        ? { recapBurnedInSubtitles: project.recapBurnedInSubtitles }
+        : {}),
+      ...(cleanMasterAnalysisCache
+        ? { masterAnalysisCache: cleanMasterAnalysisCache }
+        : { masterAnalysisCache: undefined }),
+      segmentCount: cleanSegments.length,
+      updatedAt: typeof project.updatedAt === 'number' ? project.updatedAt : Date.now(),
+      mediaFileName: project.mediaFileName || project.checkpoint?.mediaFileName || undefined,
+      blurBand: { ...DEFAULT_OVERLAY_STYLE, ...(project.blurBand || {}) },
+      stylingRules: { ...DEFAULT_SRT_STYLING_CONFIG, ...(project.stylingRules || {}) },
+      timingOffsetSeconds: Number.isFinite(project.timingOffsetSeconds)
+        ? Number(project.timingOffsetSeconds.toFixed(3))
+        : 0,
+    };
+
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+      tx.objectStore(STORE_PROJECTS).put(normalized);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('Could not save project snapshot to IndexedDB:', err);
+  }
+}
+
+export async function loadProjectSnapshot(id: string): Promise<SavedProject | null> {
+  try {
+    const db = await openStudioIndexedDB();
+    const record = await new Promise<SavedProject | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_PROJECTS, 'readonly');
+      const req = tx.objectStore(STORE_PROJECTS).get(id);
+      req.onsuccess = () => resolve((req.result as SavedProject) || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    if (!record) return null;
+    return createNewProject(record.name, record);
+  } catch (err) {
+    console.warn('Could not load project snapshot from IndexedDB:', err);
+    return null;
+  }
+}
+
+export async function deleteProject(id: string): Promise<void> {
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+      tx.objectStore(STORE_PROJECTS).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('Could not delete project from IndexedDB:', err);
+  }
+}
+
+// ============================================================================
+// Portable `.mmproj` JSON Export & Import
+// ============================================================================
+
+const VALID_GENRES: TranslationGenre[] = [
+  'Movie / Drama (Natural Spoken)',
+  'Myanmar Slang / Street & Youth (မြန်မာဗန်းစကား)',
+  'Anime / Donghua',
+  'Documentary / Formal',
+];
+
+const VALID_TARGET_LANGS: TargetLanguageMode[] = ['myanmar', 'english', 'bilingual'];
+
+export function buildMmprojPayload(
+  project: SavedProject,
+  glossaryProfile?: SeriesProfile
+): MmprojFilePayload {
+  const cleanSegments = sanitizeSegmentsForProject(project.segments || []);
+  const cleanRecapSyncedSegments = Array.isArray(project.recapSyncedSegments)
+    ? sanitizeSegmentsForProject(project.recapSyncedSegments)
+    : undefined;
+  const cleanRecapRemappedOriginalSegments = Array.isArray(
+    project.recapRemappedOriginalSegments
+  )
+    ? sanitizeSegmentsForProject(project.recapRemappedOriginalSegments)
+    : undefined;
+  const cleanMasterAnalysisCache = sanitizeMasterAnalysisCache(project.masterAnalysisCache);
+  const normalizedProject: SavedProject = {
+    ...project,
+    segments: cleanSegments,
+    ...(cleanRecapSyncedSegments && cleanRecapSyncedSegments.length > 0
+      ? { recapSyncedSegments: cleanRecapSyncedSegments }
+      : { recapSyncedSegments: undefined }),
+    ...(cleanRecapRemappedOriginalSegments && cleanRecapRemappedOriginalSegments.length > 0
+      ? { recapRemappedOriginalSegments: cleanRecapRemappedOriginalSegments }
+      : { recapRemappedOriginalSegments: undefined }),
+    ...(typeof project.recapBurnedInSubtitles === 'boolean'
+      ? { recapBurnedInSubtitles: project.recapBurnedInSubtitles }
+      : {}),
+    ...(cleanMasterAnalysisCache
+      ? { masterAnalysisCache: cleanMasterAnalysisCache }
+      : { masterAnalysisCache: undefined }),
+    segmentCount: cleanSegments.length,
+    updatedAt: Date.now(),
+  };
+
+  return {
+    version: MMPROJ_SCHEMA_VERSION,
+    app: MMPROJ_APP_ID,
+    exportedAt: new Date().toISOString(),
+    project: normalizedProject,
+    ...(glossaryProfile ? { glossaryProfile } : {}),
+  };
+}
+
+export function downloadMmprojFile(
+  project: SavedProject,
+  glossaryProfile?: SeriesProfile
+): string {
+  const payload = buildMmprojPayload(project, glossaryProfile);
+  const safeBase =
+    (project.name || project.baseFileName || 'episode')
+      .trim()
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .replace(/\s+/g, '_')
+      .slice(0, 72) || 'episode';
+  const filename = `${safeBase}.mmproj`;
+
+  const jsonString = JSON.stringify(payload, null, 2);
+  const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  return filename;
+}
+
+export function parseMmprojFile(rawText: string): {
+  project: SavedProject;
+  glossaryProfile?: SeriesProfile;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error('Invalid .mmproj file: JSON syntax could not be parsed.');
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Invalid .mmproj file: expected a JSON object.');
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (obj.app !== MMPROJ_APP_ID) {
+    throw new Error(
+      `Unsupported project file: expected app "${MMPROJ_APP_ID}".`
+    );
+  }
+
+  if (obj.version !== MMPROJ_SCHEMA_VERSION) {
+    throw new Error(
+      `Unsupported .mmproj schema version (${String(obj.version)}). Expected version ${MMPROJ_SCHEMA_VERSION}.`
+    );
+  }
+
+  const rawProj = obj.project;
+  if (!rawProj || typeof rawProj !== 'object') {
+    throw new Error('Invalid .mmproj file: missing "project" payload.');
+  }
+
+  const p = rawProj as Record<string, unknown>;
+  if (!Array.isArray(p.segments)) {
+    throw new Error('Invalid .mmproj file: "project.segments" must be an array.');
+  }
+
+  const sanitizedSegments = sanitizeSegmentsForProject(p.segments as SubtitleSegment[]);
+
+  const rawGenre = p.targetGenre as TranslationGenre;
+  const targetGenre: TranslationGenre = VALID_GENRES.includes(rawGenre)
+    ? rawGenre
+    : 'Movie / Drama (Natural Spoken)';
+
+  const rawTargetLang = p.targetLanguage as TargetLanguageMode;
+  const targetLanguage: TargetLanguageMode = VALID_TARGET_LANGS.includes(rawTargetLang)
+    ? rawTargetLang
+    : 'myanmar';
+
+  const rawSourceLang = p.sourceLang as ProjectSourceLanguage;
+  const sourceLang: ProjectSourceLanguage =
+    rawSourceLang === 'zh' || rawSourceLang === 'en' || rawSourceLang === 'other'
+      ? rawSourceLang
+      : sanitizedSegments.length > 0
+      ? detectTranscriptSourceLanguage(sanitizedSegments)
+      : 'other';
+
+  const rawBlur =
+    p.blurBand && typeof p.blurBand === 'object'
+      ? ({ ...DEFAULT_OVERLAY_STYLE, ...(p.blurBand as Partial<OverlayStyleConfig>) } as OverlayStyleConfig)
+      : { ...DEFAULT_OVERLAY_STYLE };
+
+  const rawStyling =
+    p.stylingRules && typeof p.stylingRules === 'object'
+      ? ({
+          ...DEFAULT_SRT_STYLING_CONFIG,
+          ...(p.stylingRules as Partial<SrtStylingConfig>),
+          rules: Array.isArray((p.stylingRules as Partial<SrtStylingConfig>).rules)
+            ? (p.stylingRules as SrtStylingConfig).rules
+            : DEFAULT_SRT_STYLING_CONFIG.rules,
+        } as SrtStylingConfig)
+      : { ...DEFAULT_SRT_STYLING_CONFIG };
+
+  const rawCheckpoint =
+    p.checkpoint && typeof p.checkpoint === 'object'
+      ? ({
+          ...DEFAULT_CHECKPOINT,
+          ...(p.checkpoint as Partial<PipelineCheckpoint>),
+        } as PipelineCheckpoint)
+      : {
+          ...DEFAULT_CHECKPOINT,
+          mediaFileName: typeof p.mediaFileName === 'string' ? p.mediaFileName : null,
+          stage1Completed: sanitizedSegments.length > 0,
+          stage2Completed: sanitizedSegments.length > 0,
+          stage3Completed:
+            sanitizedSegments.length > 0 &&
+            sanitizedSegments.every((s) => Boolean(s.burmeseText.trim())),
+          lastUpdatedAt: new Date().toISOString(),
+        };
+
+  const projectName =
+    typeof p.name === 'string' && p.name.trim() ? p.name.trim() : 'Imported Episode';
+
+  const sanitizedRecapSyncedSegments = Array.isArray(p.recapSyncedSegments)
+    ? sanitizeSegmentsForProject(p.recapSyncedSegments as SubtitleSegment[])
+    : undefined;
+  const sanitizedRecapRemappedOriginalSegments = Array.isArray(
+    p.recapRemappedOriginalSegments
+  )
+    ? sanitizeSegmentsForProject(p.recapRemappedOriginalSegments as SubtitleSegment[])
+    : undefined;
+  const sanitizedRecapScriptSegments = Array.isArray(p.recapScriptSegments)
+    ? (p.recapScriptSegments as RecapSegment[])
+    : undefined;
+  const sanitizedMasterAnalysisCache = sanitizeMasterAnalysisCache(p.masterAnalysisCache);
+
+  const project: SavedProject = createNewProject(projectName, {
+    id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : generateProjectId(),
+    name: projectName,
+    updatedAt: typeof p.updatedAt === 'number' ? p.updatedAt : Date.now(),
+    mediaFileName:
+      typeof p.mediaFileName === 'string' && p.mediaFileName.trim()
+        ? p.mediaFileName.trim()
+        : rawCheckpoint.mediaFileName || undefined,
+    baseFileName:
+      typeof p.baseFileName === 'string' && p.baseFileName.trim()
+        ? p.baseFileName.trim()
+        : projectName.replace(/[\\/:*?"<>|]+/g, '_'),
+    segments: sanitizedSegments,
+    recapSyncedSegments: sanitizedRecapSyncedSegments,
+    recapRemappedOriginalSegments: sanitizedRecapRemappedOriginalSegments,
+    recapBurnedInSubtitles: Boolean(p.recapBurnedInSubtitles),
+    recapScriptSegments: sanitizedRecapScriptSegments,
+    masterAnalysisCache: sanitizedMasterAnalysisCache,
+    checkpoint: rawCheckpoint,
+    activeGlossaryId:
+      typeof p.activeGlossaryId === 'string' && p.activeGlossaryId.trim()
+        ? p.activeGlossaryId.trim()
+        : 'profile-default',
+    blurBand: rawBlur,
+    stylingRules: rawStyling,
+    sourceLang,
+    targetGenre,
+    targetLanguage,
+    slangMode: Boolean(p.slangMode),
+    timingOffsetSeconds:
+      typeof p.timingOffsetSeconds === 'number' && Number.isFinite(p.timingOffsetSeconds)
+        ? Number(p.timingOffsetSeconds.toFixed(3))
+        : 0,
+  });
+
+  let glossaryProfile: SeriesProfile | undefined;
+  if (obj.glossaryProfile && typeof obj.glossaryProfile === 'object') {
+    const gp = obj.glossaryProfile as Record<string, unknown>;
+    if (typeof gp.name === 'string' && gp.name.trim() && Array.isArray(gp.entries)) {
+      const validEntries: GlossaryEntry[] = (gp.entries as unknown[])
+        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+        .map((e, i) => ({
+          id:
+            typeof e.id === 'string' && e.id.trim()
+              ? e.id.trim()
+              : `imp-term-${Date.now()}-${i}`,
+          originalTerm: typeof e.originalTerm === 'string' ? e.originalTerm.trim() : '',
+          myanmarTranslation:
+            typeof e.myanmarTranslation === 'string' ? e.myanmarTranslation.trim() : '',
+          pronounNote: typeof e.pronounNote === 'string' ? e.pronounNote.trim() : '',
+        }))
+        .filter((e) => Boolean(e.originalTerm));
+
+      glossaryProfile = {
+        id:
+          typeof gp.id === 'string' && gp.id.trim()
+            ? gp.id.trim()
+            : `profile-imp-${Date.now()}`,
+        name: gp.name.trim(),
+        entries: validEntries,
+        updatedAt:
+          typeof gp.updatedAt === 'string' ? gp.updatedAt : new Date().toISOString(),
+      };
+    }
+  }
+
+  return { project, glossaryProfile };
+}
+

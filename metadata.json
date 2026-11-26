@@ -1,0 +1,8 @@
+{
+  "name": "Remix Myanmar AI Subtitle Studio",
+  "description": "Client-side BYOK Myanmar (Burmese) AI Subtitle Generator powered by FFmpeg WebAssembly, Groq Whisper, and Google Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

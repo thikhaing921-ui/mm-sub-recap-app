@@ -1,0 +1,988 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import {
+  detectNativeFfmpegCapabilities,
+  ensurePadaukFontDir,
+} from '../companion-template.ts';
+
+export { detectNativeFfmpegCapabilities, ensurePadaukFontDir };
+
+export const execFileAsync = promisify(execFile);
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+// ============================================================================
+// Temporary Media Directory & Automatic TTL Garbage Collector (Phase 1)
+// ============================================================================
+
+export const TEMP_MEDIA_ROOT = path.join(os.tmpdir(), 'mm-subtitle-ytdlp');
+fs.mkdirSync(TEMP_MEDIA_ROOT, { recursive: true });
+
+export const TEMP_MEDIA_CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
+export const TEMP_MEDIA_MAX_AGE_MS = 60 * 60 * 1000; // 60 minutes (1 hour)
+const TEMP_MEDIA_PRESERVED_ENTRIES = new Set(['fonts']);
+
+export function createTempJobDir(prefix: string): { jobId: string; jobDir: string } {
+  const jobId = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const jobDir = path.join(TEMP_MEDIA_ROOT, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  return { jobId, jobDir };
+}
+
+/**
+ * Safely deletes temporary job folders and media files older than `maxAgeMs` inside `TEMP_MEDIA_ROOT`,
+ * preserving persistent shared caches such as `fonts`.
+ */
+export function cleanupExpiredTempMedia(
+  rootDir: string = TEMP_MEDIA_ROOT,
+  maxAgeMs: number = TEMP_MEDIA_MAX_AGE_MS,
+  isStartupRun: boolean = false
+): number {
+  let cleanedCount = 0;
+  try {
+    if (!fs.existsSync(rootDir)) {
+      return 0;
+    }
+    const now = Date.now();
+    const entries = fs.readdirSync(rootDir);
+    for (const entry of entries) {
+      if (TEMP_MEDIA_PRESERVED_ENTRIES.has(entry)) {
+        continue;
+      }
+      const entryPath = path.join(rootDir, entry);
+      try {
+        const stat = fs.statSync(entryPath);
+        if (now - stat.mtimeMs > maxAgeMs) {
+          fs.rmSync(entryPath, { recursive: true, force: true });
+          cleanedCount++;
+        }
+      } catch {
+        // Ignore locked, active, or concurrently deleted temp entries
+      }
+    }
+    if (cleanedCount > 0 || isStartupRun) {
+      console.log(
+        `[TempGC] Cleaned ${cleanedCount} expired temp item(s) older than ${Math.round(
+          maxAgeMs / 60000
+        )}m from ${rootDir}.`
+      );
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[TempGC] Temp cleanup skipped due to error: ${msg}`);
+  }
+  return cleanedCount;
+}
+
+export function startTempMediaGarbageCollector(): void {
+  cleanupExpiredTempMedia(TEMP_MEDIA_ROOT, TEMP_MEDIA_MAX_AGE_MS, true);
+  const cleanupTimer = setInterval(() => {
+    cleanupExpiredTempMedia(TEMP_MEDIA_ROOT, TEMP_MEDIA_MAX_AGE_MS, false);
+  }, TEMP_MEDIA_CLEANUP_INTERVAL_MS);
+  cleanupTimer.unref();
+}
+
+// ============================================================================
+// Binary Resolvers (`yt-dlp` & `ffmpeg`)
+// ============================================================================
+
+let cachedYtDlpPath: string | null = null;
+
+/**
+ * Ensures a working standalone `yt-dlp` binary is available on the server.
+ * Checks `.bin/yt-dlp`, `/tmp/yt-dlp`, system PATH, or automatically downloads `yt-dlp_linux`.
+ */
+export async function ensureYtDlpBinary(): Promise<string> {
+  if (cachedYtDlpPath && fs.existsSync(cachedYtDlpPath)) {
+    return cachedYtDlpPath;
+  }
+
+  const localCandidates = [
+    path.join(PROJECT_ROOT, '.bin', 'yt-dlp'),
+    path.join(os.tmpdir(), 'yt-dlp-standalone'),
+    '/usr/local/bin/yt-dlp',
+    '/usr/bin/yt-dlp',
+  ];
+
+  for (const candidate of localCandidates) {
+    if (fs.existsSync(candidate)) {
+      try {
+        await execFileAsync(candidate, ['--version'], { timeout: 8000 });
+        cachedYtDlpPath = candidate;
+        return candidate;
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+
+  // Download self-contained standalone binary from official GitHub release
+  const targetPath = path.join(os.tmpdir(), 'yt-dlp-standalone');
+  const platform = os.platform();
+  const binaryAsset =
+    platform === 'darwin'
+      ? 'yt-dlp_macos'
+      : platform === 'win32'
+      ? 'yt-dlp.exe'
+      : 'yt-dlp_linux';
+  const downloadUrl = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${binaryAsset}`;
+
+  await execFileAsync('curl', ['-L', '--fail', '-sS', downloadUrl, '-o', targetPath], {
+    timeout: 60000,
+  });
+  fs.chmodSync(targetPath, 0o755);
+  cachedYtDlpPath = targetPath;
+  return targetPath;
+}
+
+// ============================================================================
+// Gemini Client Builder, Smart Model Routing Cache & JSON Fallback Runner
+// ============================================================================
+
+export function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+const UNSUPPORTED_MODEL_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const unsupportedModelCache = new Map<string, number>();
+
+export interface GeminiCandidateClient {
+  client: GoogleGenAI;
+  keyFingerprint: string;
+}
+
+export function getGeminiKeyFingerprint(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
+}
+
+export function isModelUnsupportedForKey(keyFingerprint: string, modelName: string): boolean {
+  const cacheKey = `${keyFingerprint}:${modelName}`;
+  const expiresAt = unsupportedModelCache.get(cacheKey);
+  if (expiresAt === undefined) {
+    return false;
+  }
+  if (Date.now() >= expiresAt) {
+    unsupportedModelCache.delete(cacheKey);
+    return false;
+  }
+  return true;
+}
+
+export function markModelUnsupportedForKey(keyFingerprint: string, modelName: string): void {
+  const cacheKey = `${keyFingerprint}:${modelName}`;
+  unsupportedModelCache.set(cacheKey, Date.now() + UNSUPPORTED_MODEL_TTL_MS);
+}
+
+export function isGeminiQuotaError(msg: string): boolean {
+  const lower = (msg || '').toLowerCase();
+  const isNegatedQuota =
+    lower.includes('quota ပြည့်ခြင်းမဟုတ်') ||
+    lower.includes('not quota') ||
+    lower.includes('not a quota');
+  if (isGeminiServerOverloadError(msg) && !msg.includes('429') && !msg.includes('RESOURCE_EXHAUSTED')) {
+    return false;
+  }
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    (!isNegatedQuota && lower.includes('quota')) ||
+    lower.includes('rate limit') ||
+    lower.includes('rate_limit') ||
+    lower.includes('too many requests')
+  );
+}
+
+export function isGeminiServerOverloadError(msg: string): boolean {
+  const lower = (msg || '').toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('service unavailable') ||
+    lower.includes('quota ပြည့်ခြင်းမဟုတ်')
+  );
+}
+
+export function isRateLimitOrTransientGeminiError(msg: string): boolean {
+  return isGeminiQuotaError(msg) || isGeminiServerOverloadError(msg);
+}
+
+export function isZeroQuotaModelError(msg: string): boolean {
+  const lower = (msg || '').toLowerCase();
+  return (
+    (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || lower.includes('quota')) &&
+    (lower.includes('limit: 0') ||
+      lower.includes('limit:0') ||
+      /"quotaValue"\s*:\s*"0"/.test(msg) ||
+      lower.includes('free_tier_requests, limit: 0'))
+  );
+}
+
+export function isExplicitDailyRpdError(msg: string, retryAfterSec?: number): boolean {
+  const lower = (msg || '').toLowerCase();
+  if (typeof retryAfterSec === 'number' && retryAfterSec > 180) {
+    return true;
+  }
+  return (
+    lower.includes('per day') ||
+    lower.includes('per-day') ||
+    lower.includes('per_day') ||
+    lower.includes('perday') ||
+    lower.includes('daily') ||
+    lower.includes('requestsperday') ||
+    isZeroQuotaModelError(msg)
+  );
+}
+
+export function isPermanentModelNotFoundError(msg: string): boolean {
+  // Paid-only models with limit: 0 on free-tier keys should be cached unsupported per key immediately
+  if (isZeroQuotaModelError(msg)) {
+    return true;
+  }
+  // Never mark a model as unsupported on transient 429 rate-limit or 503 errors
+  if (isRateLimitOrTransientGeminiError(msg)) {
+    return false;
+  }
+  const lower = msg.toLowerCase();
+  // Do not blacklist the model itself for optional config incompatibilities (e.g. thinking/schema)
+  if (
+    lower.includes('thinking') ||
+    lower.includes('response_schema') ||
+    lower.includes('responsemimetype')
+  ) {
+    return false;
+  }
+  return (
+    msg.includes('404') ||
+    msg.includes('NOT_FOUND') ||
+    lower.includes('is not found') ||
+    lower.includes('not supported')
+  );
+}
+
+// ============================================================================
+// Server-Side Zero-RPM-Hit Scheduler (Round-Robin + 60s Sliding Window + RPD/Dead Cache)
+// ============================================================================
+
+export type ServerQuotaProvider = 'gemini' | 'github' | 'groq';
+
+const SERVER_RPM_WINDOW_MS = 60_000;
+const SERVER_DEAD_KEY_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const SERVER_RPD_EXHAUSTED_TTL_MS = 30 * 60 * 1000; // 30 minutes per (key, model)
+
+const serverRrCursor: Record<ServerQuotaProvider, number> = {
+  gemini: 0,
+  github: 0,
+  groq: 0,
+};
+
+const serverKeyModelCallTimestamps = new Map<string, number[]>();
+const serverDeadKeys = new Map<string, number>();
+const serverKeyModelRpdUntil = new Map<string, number>();
+
+export function getServerRpmPolicy(
+  provider: ServerQuotaProvider,
+  modelName: string
+): { maxRpm: number; minIntervalMs: number; bucket: string } {
+  const m = (modelName || '').toLowerCase();
+  if (provider === 'gemini') {
+    if (m.includes('hydrogen') || m.includes('pro')) {
+      // Official Free Tier: 5 RPM -> Safe Cap: 4 RPM, min 15s same-key spacing
+      return { maxRpm: 4, minIntervalMs: 15_000, bucket: 'gemini-flagship' };
+    }
+    // Flash Free Tier: 10-15 RPM -> Safe Cap: 8 RPM, min 7.5s same-key spacing
+    return { maxRpm: 8, minIntervalMs: 7_500, bucket: 'gemini-flash' };
+  }
+  if (provider === 'github') {
+    if (m.includes('mini')) {
+      // GitHub Models Low-tier (gpt-4.1-mini): 15 RPM / 150 RPD -> Safe Cap: 10 RPM, min 6s same-key spacing
+      return { maxRpm: 10, minIntervalMs: 6_000, bucket: 'github-low' };
+    }
+    // GitHub Models High-tier (gpt-4.1): 10 RPM / 50 RPD -> Safe Cap: 6 RPM, min 10s same-key spacing
+    return { maxRpm: 6, minIntervalMs: 10_000, bucket: 'github-high' };
+  }
+  // Groq Whisper Free Tier: 20 RPM -> Safe Cap: 12 RPM, min 5s same-key spacing
+  return { maxRpm: 12, minIntervalMs: 5_000, bucket: 'groq-free' };
+}
+
+function makeServerRpmKey(
+  provider: ServerQuotaProvider,
+  keyFp: string,
+  modelName: string
+): string {
+  const { bucket } = getServerRpmPolicy(provider, modelName);
+  return `${provider}:${keyFp}:${bucket}`;
+}
+
+function pruneServerTimestamps(cacheKey: string, now: number = Date.now()): number[] {
+  const cutoff = now - SERVER_RPM_WINDOW_MS;
+  const existing = serverKeyModelCallTimestamps.get(cacheKey) ?? [];
+  const active = existing.filter((ts) => ts > cutoff);
+  if (active.length !== existing.length) {
+    serverKeyModelCallTimestamps.set(cacheKey, active);
+  }
+  return active;
+}
+
+export function nextServerRrStartIndex(provider: ServerQuotaProvider, keyCount: number): number {
+  if (keyCount <= 1) return 0;
+  const start = serverRrCursor[provider] % keyCount;
+  serverRrCursor[provider] = (start + 1) % keyCount;
+  return start;
+}
+
+export function getServerKeyRpmWaitMs(
+  provider: ServerQuotaProvider,
+  keyFp: string,
+  modelName: string,
+  now: number = Date.now()
+): number {
+  const policy = getServerRpmPolicy(provider, modelName);
+  const cacheKey = makeServerRpmKey(provider, keyFp, modelName);
+  const active = pruneServerTimestamps(cacheKey, now);
+  if (active.length === 0) return 0;
+
+  let waitMs = 0;
+  const lastCallAt = active[active.length - 1];
+  const spacingRemaining = lastCallAt + policy.minIntervalMs - now;
+  if (spacingRemaining > waitMs) {
+    waitMs = spacingRemaining;
+  }
+  if (active.length >= policy.maxRpm) {
+    const oldest = active[0];
+    const windowRemaining = oldest + SERVER_RPM_WINDOW_MS - now + 250;
+    if (windowRemaining > waitMs) {
+      waitMs = windowRemaining;
+    }
+  }
+  return Math.max(0, Math.ceil(waitMs));
+}
+
+export function recordServerKeyCall(
+  provider: ServerQuotaProvider,
+  keyFp: string,
+  modelName: string,
+  now: number = Date.now()
+): void {
+  const cacheKey = makeServerRpmKey(provider, keyFp, modelName);
+  const active = pruneServerTimestamps(cacheKey, now);
+  active.push(now);
+  serverKeyModelCallTimestamps.set(cacheKey, active);
+}
+
+export function getRecentServerKeyCallCount(
+  provider: ServerQuotaProvider,
+  keyFp: string,
+  modelName: string,
+  now: number = Date.now()
+): number {
+  const cacheKey = makeServerRpmKey(provider, keyFp, modelName);
+  return pruneServerTimestamps(cacheKey, now).length;
+}
+
+export function markServerKeyDead(provider: ServerQuotaProvider, keyFp: string): void {
+  serverDeadKeys.set(`${provider}:${keyFp}`, Date.now() + SERVER_DEAD_KEY_TTL_MS);
+}
+
+export function isServerKeyDead(provider: ServerQuotaProvider, keyFp: string): boolean {
+  const id = `${provider}:${keyFp}`;
+  const exp = serverDeadKeys.get(id);
+  if (exp === undefined) return false;
+  if (Date.now() >= exp) {
+    serverDeadKeys.delete(id);
+    return false;
+  }
+  return true;
+}
+
+export function markServerKeyModelDailyExhausted(
+  provider: ServerQuotaProvider,
+  keyFp: string,
+  modelName: string,
+  ttlMs: number = SERVER_RPD_EXHAUSTED_TTL_MS
+): void {
+  serverKeyModelRpdUntil.set(`${provider}:${keyFp}:${modelName}`, Date.now() + ttlMs);
+}
+
+export function isServerKeyModelDailyExhausted(
+  provider: ServerQuotaProvider,
+  keyFp: string,
+  modelName: string
+): boolean {
+  const id = `${provider}:${keyFp}:${modelName}`;
+  const exp = serverKeyModelRpdUntil.get(id);
+  if (exp === undefined) return false;
+  if (Date.now() >= exp) {
+    serverKeyModelRpdUntil.delete(id);
+    return false;
+  }
+  return true;
+}
+
+export function clearServerKeyHealth(provider: ServerQuotaProvider, keyFp: string): void {
+  serverDeadKeys.delete(`${provider}:${keyFp}`);
+  for (const k of Array.from(serverKeyModelRpdUntil.keys())) {
+    if (k.startsWith(`${provider}:${keyFp}:`)) {
+      serverKeyModelRpdUntil.delete(k);
+    }
+  }
+}
+
+export function clearAllServerKeyHealth(): void {
+  serverDeadKeys.clear();
+  serverKeyModelRpdUntil.clear();
+  unsupportedModelCache.clear();
+}
+
+export async function sleepServerAbortable(
+  ms: number,
+  isAborted?: () => boolean
+): Promise<void> {
+  if (ms <= 0) return;
+  const endAt = Date.now() + ms;
+  while (Date.now() < endAt) {
+    if (isAborted?.()) return;
+    await new Promise((r) => setTimeout(r, Math.min(250, Math.max(40, endAt - Date.now()))));
+  }
+}
+
+export const GEMINI_QUALITY_TRANSLATE_MODELS: readonly string[] = [
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+];
+
+export const GEMINI_FAST_FREE_MODELS: readonly string[] = [
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+];
+
+export const GROQ_VISION_FREE_MODELS: readonly string[] = [
+  'qwen/qwen3.8-27b',
+];
+
+export const GROQ_TEXT_FREE_MODELS: readonly string[] = [
+  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+];
+
+export const GITHUB_VISION_MODELS: readonly string[] = [
+  'openai/gpt-4.1-mini',
+  'openai/gpt-4.1',
+];
+
+export const GITHUB_TEXT_MODELS: readonly string[] = [
+  'openai/gpt-4.1-mini',
+  'openai/gpt-4.1',
+];
+
+export const DEFAULT_SERVER_AI_TIMEOUT_MS = 45_000;
+export const DEFAULT_SERVER_STT_TIMEOUT_MS = 45_000;
+
+export function isTimeoutErrorMessage(msg: string): boolean {
+  const lower = (msg || '').toLowerCase();
+  return (
+    msg.includes('SERVER_TIMEOUT') ||
+    msg.includes('GEMINI_VISION_TIMEOUT') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('aborterror')
+  );
+}
+
+/**
+ * Enforces a hard upper bound on any async SDK call (such as Gemini `generateContent` / `sendMessage`)
+ * and always clears its timer handle in `finally` to prevent timer leaks.
+ */
+export async function withHardTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  const safeTimeoutMs = Math.max(3000, Math.min(90_000, Math.round(timeoutMs)));
+  let timerHandle: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timerHandle = setTimeout(() => {
+      reject(
+        new Error(
+          `SERVER_TIMEOUT: ${label} timed out after ${Math.round(safeTimeoutMs / 1000)}s.`
+        )
+      );
+    }, safeTimeoutMs);
+  });
+
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timerHandle !== null) {
+      clearTimeout(timerHandle);
+    }
+  }
+}
+
+export function buildGeminiCandidateClients(
+  customApiKey?: string,
+  customPool?: string[],
+  pinnedApiKey?: string
+): GeminiCandidateClient[] {
+  const cleanPinned = (pinnedApiKey || '').trim();
+  if (cleanPinned) {
+    return [
+      {
+        client: createGeminiClient(cleanPinned),
+        keyFingerprint: getGeminiKeyFingerprint(cleanPinned),
+      },
+    ];
+  }
+
+  const orderedKeys: string[] = [];
+  const addKey = (k?: string) => {
+    const trimmed = (k || '').trim();
+    if (trimmed && !orderedKeys.includes(trimmed)) {
+      orderedKeys.push(trimmed);
+    }
+  };
+
+  addKey(customApiKey);
+  if (Array.isArray(customPool)) {
+    for (const k of customPool) {
+      addKey(k);
+    }
+  }
+
+  if (orderedKeys.length === 0) {
+    throw new Error(
+      'မိမိကိုယ်ပိုင် Gemini API Key ထည့်သွင်းရန် လိုအပ်ပါသည် — Settings (AI Key & စနစ်) သို့မဟုတ် Link/ဖိုင် ကဏ္ဍတွင် သင့်ကိုယ်ပိုင် Gemini API Key (AIza...) ကို ထည့်သွင်းပေးပါ။'
+    );
+  }
+  return orderedKeys.map((k) => ({
+    client: createGeminiClient(k),
+    keyFingerprint: getGeminiKeyFingerprint(k),
+  }));
+}
+
+export interface TranslateRequestBody {
+  model?: string;
+  systemInstruction?: string;
+  promptContent?: string;
+  sourceLang?: 'zh' | 'en';
+  singleLanguageOnly?: boolean;
+  geminiApiKey?: string;
+  geminiApiKeyPool?: string[];
+  pinnedApiKey?: string;
+  timeoutMs?: number;
+  maxModelAttempts?: number;
+}
+
+export function resolveSupportedModel(requestedModel?: string): string {
+  const clean = (requestedModel || '').trim();
+  if (GEMINI_FAST_FREE_MODELS.includes(clean)) {
+    return clean;
+  }
+  // Default Quality-First flagship with automatic fallback down the quality chain
+  return 'gemini-4-hydrogen';
+}
+
+export function buildOrderedGeminiFastModels(
+  preferredModel?: string,
+  maxModelAttempts = GEMINI_FAST_FREE_MODELS.length,
+  modelChain: readonly string[] = GEMINI_FAST_FREE_MODELS
+): string[] {
+  const resolved = resolveSupportedModel(preferredModel);
+  const ordered = Array.from(new Set([resolved, ...modelChain]));
+  const safeCap = Math.max(1, Math.min(ordered.length, Math.round(maxModelAttempts)));
+  return ordered.slice(0, safeCap);
+}
+
+export function cleanAndParseJsonArray<T = unknown>(rawText: string): T[] {
+  const trimmed = (rawText || '[]')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) return parsed as T[];
+  } catch {
+    // Attempt to extract the JSON array substring if surrounding text or truncation occurred
+    const firstBracket = trimmed.indexOf('[');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBracket !== -1 && lastBrace > firstBracket) {
+      const candidateSlice = trimmed.slice(firstBracket, lastBrace + 1) + ']';
+      try {
+        const recovered = JSON.parse(candidateSlice);
+        if (Array.isArray(recovered)) return recovered as T[];
+      } catch {
+        // fall through
+      }
+    }
+  }
+  throw new Error('Gemini returned malformed JSON output.');
+}
+
+export interface GeminiJsonFallbackOptions {
+  timeoutMs?: number;
+  maxModelAttempts?: number;
+  pinnedApiKey?: string;
+  disableThinking?: boolean;
+  /** 'light' = fast 512-token/LOW budget for Burmese translation nuance; 'none' = 0-budget for fast JSON/OCR */
+  thinkingMode?: 'light' | 'none' | 'default';
+}
+
+export async function generateJsonWithModelFallback(
+  preferredModel: string,
+  contents: string,
+  systemInstruction: string | undefined,
+  responseSchema: Record<string, unknown>,
+  customApiKey?: string,
+  customPool?: string[],
+  options: GeminiJsonFallbackOptions = {}
+) {
+  const clients = buildGeminiCandidateClients(
+    customApiKey,
+    customPool,
+    options.pinnedApiKey
+  );
+  const safeTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+      ? Math.max(5000, Math.min(55_000, Math.round(options.timeoutMs)))
+      : DEFAULT_SERVER_AI_TIMEOUT_MS;
+  const fullChain = Array.from(
+    new Set([
+      resolveSupportedModel(preferredModel),
+      ...(options.thinkingMode === 'light' ? GEMINI_QUALITY_TRANSLATE_MODELS : GEMINI_FAST_FREE_MODELS),
+    ])
+  );
+  // Allow traversing the full Gemini quality chain (up to all 5 models) so unavailable/404 preview models
+  // never prevent reaching working Flash / Flash-Lite models on the same Gemini key.
+  const maxAttemptsCap = Math.max(
+    1,
+    Math.min(fullChain.length, Math.round(options.maxModelAttempts ?? fullChain.length))
+  );
+  const resolvedThinkingMode: 'light' | 'none' | 'default' =
+    options.thinkingMode ?? (options.disableThinking !== false ? 'none' : 'default');
+
+  let lastError: unknown = null;
+  let lastRateLimitError: unknown = null;
+  let sawServerOverload = false;
+  const deadKeyIndices = new Set<number>();
+  let attemptedLiveModelsCount = 0;
+  const rrStartIdx = nextServerRrStartIndex('gemini', clients.length);
+
+  for (const candidateModel of fullChain) {
+    if (attemptedLiveModelsCount >= maxAttemptsCap) {
+      break;
+    }
+    // Strictly per-model scope: a 429 on candidateModel #1 must NEVER skip candidateModel #2 across the key pool
+    const rateLimitedKeyIndices = new Set<number>();
+    let countedAsLiveAttempt = false;
+
+    // Order keys starting at Round-Robin cursor, prioritizing keys with an immediately open RPM slot (waitMs === 0)
+    const orderedIndices: number[] = [];
+    for (let offset = 0; offset < clients.length; offset++) {
+      orderedIndices.push((rrStartIdx + offset) % clients.length);
+    }
+    orderedIndices.sort((a, b) => {
+      const waitA = getServerKeyRpmWaitMs('gemini', clients[a].keyFingerprint, candidateModel);
+      const waitB = getServerKeyRpmWaitMs('gemini', clients[b].keyFingerprint, candidateModel);
+      return waitA - waitB;
+    });
+
+    for (const clientIdx of orderedIndices) {
+      if (deadKeyIndices.has(clientIdx) || rateLimitedKeyIndices.has(clientIdx)) {
+        continue;
+      }
+      const { client, keyFingerprint } = clients[clientIdx];
+      if (isServerKeyDead('gemini', keyFingerprint)) {
+        deadKeyIndices.add(clientIdx);
+        continue;
+      }
+      if (
+        isModelUnsupportedForKey(keyFingerprint, candidateModel) ||
+        isServerKeyModelDailyExhausted('gemini', keyFingerprint, candidateModel)
+      ) {
+        continue;
+      }
+
+      // Zero-RPM-Hit Pre-Flight Guard: wait if this key is still inside its 60s RPM spacing window
+      const rpmWaitMs = getServerKeyRpmWaitMs('gemini', keyFingerprint, candidateModel);
+      if (rpmWaitMs > 0) {
+        if (rpmWaitMs <= 18_000) {
+          await sleepServerAbortable(rpmWaitMs);
+        } else {
+          // Too long to wait when another model/key may be ready
+          rateLimitedKeyIndices.add(clientIdx);
+          continue;
+        }
+      }
+
+      const isGemini4Model = candidateModel.startsWith('gemini-4-');
+      // Gemini 4 models use ThinkingLevel (LOW/MEDIUM/HIGH), NOT thinkingBudget.
+      const configVariants: Array<{
+        thinking: 'budget_light' | 'level_low' | 'budget_zero' | 'minimal' | 'omitted';
+        useSchema: boolean;
+      }> =
+        resolvedThinkingMode === 'light'
+          ? isGemini4Model
+            ? [
+                { thinking: 'level_low', useSchema: true },
+                { thinking: 'omitted', useSchema: true },
+                { thinking: 'omitted', useSchema: false },
+              ]
+            : [
+                { thinking: 'level_low', useSchema: true },
+                { thinking: 'budget_light', useSchema: true },
+                { thinking: 'budget_zero', useSchema: true },
+                { thinking: 'minimal', useSchema: true },
+                { thinking: 'omitted', useSchema: true },
+                { thinking: 'omitted', useSchema: false },
+              ]
+          : resolvedThinkingMode === 'none'
+          ? isGemini4Model
+            ? [
+                { thinking: 'level_low', useSchema: true },
+                { thinking: 'omitted', useSchema: true },
+                { thinking: 'omitted', useSchema: false },
+              ]
+            : [
+                { thinking: 'budget_zero', useSchema: true },
+                { thinking: 'minimal', useSchema: true },
+                { thinking: 'omitted', useSchema: true },
+                { thinking: 'omitted', useSchema: false },
+              ]
+          : [
+              { thinking: 'omitted', useSchema: true },
+              { thinking: 'omitted', useSchema: false },
+            ];
+
+      for (let vIdx = 0; vIdx < configVariants.length; vIdx++) {
+        const variant = configVariants[vIdx];
+        try {
+          const thinkingPatch =
+            variant.thinking === 'budget_light'
+              ? { thinkingConfig: { thinkingBudget: 512 } }
+              : variant.thinking === 'level_low'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : variant.thinking === 'budget_zero'
+              ? { thinkingConfig: { thinkingBudget: 0 } }
+              : variant.thinking === 'minimal'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+              : {};
+
+          const recentCallsBefore = getRecentServerKeyCallCount(
+            'gemini',
+            keyFingerprint,
+            candidateModel
+          );
+          recordServerKeyCall('gemini', keyFingerprint, candidateModel);
+
+          const response = await withHardTimeout(
+            client.models.generateContent({
+              model: candidateModel,
+              contents,
+              config: {
+                systemInstruction: systemInstruction || undefined,
+                ...(variant.useSchema
+                  ? { responseMimeType: 'application/json', responseSchema }
+                  : { responseMimeType: 'application/json' }),
+                ...thinkingPatch,
+              },
+            }),
+            safeTimeoutMs,
+            `Gemini JSON (${candidateModel})`
+          );
+
+          void recentCallsBefore;
+          return {
+            response,
+            modelUsed: candidateModel,
+            keyIndexUsed: clientIdx,
+          };
+        } catch (err: unknown) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : String(err);
+
+          const isKeyInvalid =
+            msg.includes('API_KEY_INVALID') ||
+            msg.includes('API key not valid') ||
+            msg.includes('403') ||
+            msg.includes('PERMISSION_DENIED') ||
+            msg.toLowerCase().includes('free tier is not available');
+
+          if (isKeyInvalid) {
+            deadKeyIndices.add(clientIdx);
+            markServerKeyDead('gemini', keyFingerprint);
+            if (deadKeyIndices.size >= clients.length) {
+              throw err;
+            }
+            break; // try next client key
+          }
+
+          if (isPermanentModelNotFoundError(msg)) {
+            // Do NOT count permanent 404/limit:0 models against live attempt cap
+            markModelUnsupportedForKey(keyFingerprint, candidateModel);
+            break; // try next key/model immediately
+          }
+
+          const isConfigRejected =
+            msg.toLowerCase().includes('thinking') ||
+            msg.includes('INVALID_ARGUMENT') ||
+            msg.toLowerCase().includes('response_schema') ||
+            msg.toLowerCase().includes('responsemimetype');
+
+          if (isConfigRejected && vIdx < configVariants.length - 1) {
+            continue; // try next thinking/schema variant on this same model
+          }
+
+          if (!countedAsLiveAttempt) {
+            countedAsLiveAttempt = true;
+            attemptedLiveModelsCount++;
+          }
+
+          if (isGeminiServerOverloadError(msg)) {
+            sawServerOverload = true;
+            rateLimitedKeyIndices.add(clientIdx);
+            // Transient 503 High Demand — brief 2.5s backoff before trying next key, never mark RPD exhausted
+            await sleepServerAbortable(2_500);
+            break;
+          }
+
+          if (isGeminiQuotaError(msg)) {
+            rateLimitedKeyIndices.add(clientIdx);
+            lastRateLimitError = err;
+            // Only mark 30-minute daily RPD exhaustion when error explicitly indicates daily/RPD limit,
+            // NEVER on transient per-minute RPM/TPM 429s after a restart or fresh window.
+            if (isExplicitDailyRpdError(msg)) {
+              markServerKeyModelDailyExhausted('gemini', keyFingerprint, candidateModel);
+            }
+            break; // rotate to next key on this model first; once all keys tried, outer loop advances to next model
+          }
+
+          if (isTimeoutErrorMessage(msg)) {
+            rateLimitedKeyIndices.add(clientIdx);
+            await sleepServerAbortable(1_500);
+            break;
+          }
+
+          throw err;
+        }
+      }
+    }
+  }
+  if (lastRateLimitError) {
+    const rawDetail =
+      lastRateLimitError instanceof Error ? lastRateLimitError.message : String(lastRateLimitError);
+    throw new Error(
+      `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${fullChain.join(' -> ')})]: Gemini API Key အားလုံး (${fullChain.join(' နှင့် ')}) တွင် နေ့စဉ် RPD/Quota ပြည့်သွားပါပြီ။ API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး Resume နှိပ်ပါ။ (All Gemini API keys exhausted across ${fullChain.join(' -> ')}. Add a new API key or wait briefly and click Resume.) [${rawDetail.slice(0, 180)}]`
+    );
+  }
+  if (sawServerOverload) {
+    throw new Error(
+      `Google Gemini Server ခေတ္တဝန်အားများနေပါသည် (HTTP 503 High Demand — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ စက္ကန့်အနည်းငယ်စောင့်ပြီး Resume ပြန်နှိပ်ပါ။`
+    );
+  }
+  throw (
+    lastError ||
+    new Error('No supported Gemini model succeeded for the provided API key(s).')
+  );
+}
+
+// ============================================================================
+// Multi-Provider Free Model Chains & Shared OpenAI-Compatible Helpers
+// (OpenRouter & Groq Text/Vision Proxy Utilities)
+// ============================================================================
+
+export function buildOrderedApiKeys(
+  primaryKey?: string,
+  pool?: string[],
+  maxKeys = 20,
+  pinnedApiKey?: string
+): string[] {
+  const cleanPinned = (pinnedApiKey || '').trim();
+  if (cleanPinned) {
+    return [cleanPinned];
+  }
+  const ordered: string[] = [];
+  const add = (k?: unknown) => {
+    if (typeof k !== 'string') return;
+    const trimmed = k.trim();
+    if (trimmed && !ordered.includes(trimmed) && ordered.length < maxKeys) {
+      ordered.push(trimmed);
+    }
+  };
+  add(primaryKey);
+  if (Array.isArray(pool)) {
+    for (const k of pool) {
+      add(k);
+    }
+  }
+  return ordered;
+}
+
+export function getProviderKeyFingerprint(provider: string, apiKey: string): string {
+  return `${provider}:${getGeminiKeyFingerprint(apiKey)}`;
+}
+
+export function extractOpenAiCompatibleContent(data: unknown): {
+  content: string;
+  usageMetadata?: {
+    promptTokenCount: number;
+    candidatesTokenCount: number;
+    totalTokenCount: number;
+  };
+} {
+  const obj = (data && typeof data === 'object' ? data : {}) as {
+    choices?: Array<{
+      message?: {
+        content?: string | Array<{ type?: string; text?: string }>;
+      };
+    }>;
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      total_tokens?: number;
+    };
+  };
+
+  const rawContent = obj.choices?.[0]?.message?.content;
+  let content = '';
+  if (typeof rawContent === 'string') {
+    content = rawContent.trim();
+  } else if (Array.isArray(rawContent)) {
+    content = rawContent
+      .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+      .join('')
+      .trim();
+  }
+
+  const usageMetadata = obj.usage
+    ? {
+        promptTokenCount: Number(obj.usage.prompt_tokens) || 0,
+        candidatesTokenCount: Number(obj.usage.completion_tokens) || 0,
+        totalTokenCount:
+          Number(obj.usage.total_tokens) ||
+          (Number(obj.usage.prompt_tokens) || 0) + (Number(obj.usage.completion_tokens) || 0),
+      }
+    : undefined;
+
+  return { content, usageMetadata };
+}
+

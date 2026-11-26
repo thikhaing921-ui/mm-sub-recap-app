@@ -1,0 +1,389 @@
+export type PipelineStopCategory =
+  | 'gemini_quota_exhausted'
+  | 'groq_quota_exhausted'
+  | 'missing_or_invalid_gemini_key'
+  | 'missing_or_invalid_groq_key'
+  | 'paused_by_user'
+  | 'paused_rate_limit_checkpoint'
+  | 'url_fetch_blocked'
+  | 'empty_speech_or_media_error'
+  | 'network_or_server_timeout'
+  | 'general_error';
+
+export interface PipelineStopDiagnosis {
+  category: PipelineStopCategory;
+  severity: 'error' | 'warning' | 'info';
+  badgeMy: string;
+  badgeEn: string;
+  stageLabelMy: string;
+  stageLabelEn: string;
+  titleMy: string;
+  titleEn: string;
+  reasonMy: string;
+  reasonEn: string;
+  solutionMy: string;
+  solutionEn: string;
+  needsKeyAction: 'gemini' | 'groq' | null;
+  canResumeDirectly: boolean;
+  rawError: string;
+}
+
+/**
+ * Analyzes any pipeline error message or stop event and returns a detailed,
+ * human-friendly Burmese & English diagnosis explaining the exact cause and solution.
+ */
+export function classifyPipelineStopReason(
+  rawMessage: string,
+  stageNumber = 0
+): PipelineStopDiagnosis {
+  const msg = (rawMessage || '').trim();
+  const lower = msg.toLowerCase();
+
+  const stageLabelMy =
+    stageNumber === 1
+      ? 'အဆင့် ၁/၄ (FFmpeg အသံထုတ်ယူခြင်း)'
+      : stageNumber === 2
+      ? 'အဆင့် ၂/၄ (Gemini Audio STT / Groq Fallback အသံမှ စာသားဖမ်းခြင်း)'
+      : stageNumber === 3
+      ? 'အဆင့် ၃/၄ (Gemini မြန်မာစာတန်းထိုး ဘာသာပြန်ခြင်း)'
+      : 'လုပ်ငန်းစဉ် (Pipeline)';
+
+  const stageLabelEn =
+    stageNumber === 1
+      ? 'Stage 1/4 (FFmpeg Audio Extraction)'
+      : stageNumber === 2
+      ? 'Stage 2/4 (Gemini Audio STT / Groq Fallback)'
+      : stageNumber === 3
+      ? 'Stage 3/4 (Gemini Translation)'
+      : 'Pipeline';
+
+  // 1. User manually paused the pipeline
+  if (
+    msg === 'PIPELINE_PAUSED_BY_USER' ||
+    lower.includes('paused by user') ||
+    msg.includes('ခေတ္တရပ်နားထားပါသည်')
+  ) {
+    return {
+      category: 'paused_by_user',
+      severity: 'info',
+      badgeMy: 'ခေတ္တရပ်နားထားသည် (Paused)',
+      badgeEn: 'Paused by User',
+      stageLabelMy,
+      stageLabelEn,
+      titleMy: 'သုံးစွဲသူမှ လုပ်ငန်းစဉ်ကို ခေတ္တရပ်နား (Pause) လိုက်ပါသည်',
+      titleEn: 'Pipeline Paused by User',
+      reasonMy:
+        'သင်ကိုယ်တိုင် "ခေတ္တရပ်ရန် (Pause)" ခလုတ်ကို နှိပ်လိုက်သဖြင့် လက်ရှိရောက်နေသော အဆင့်တွင် ဘေးကင်းစွာ ရပ်တန့်ပေးထားပါသည်။',
+      reasonEn:
+        'You clicked the Pause button, so the pipeline safely stopped at the current checkpoint.',
+      solutionMy:
+        'ပြီးစီးသလောက် စာကြောင်းများနှင့် အသံအပိုင်းများကို အလိုအလျောက် သိမ်းဆည်းထားပြီး ဖြစ်ပါသည်။ အချိန်မရွေး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကို နှိပ်၍ ဆက်လုပ်နိုင်ပါသည်။',
+      solutionEn:
+        'All completed chunks and translated lines are saved. Click "Resume from Stopped Point" whenever you are ready.',
+      needsKeyAction: null,
+      canResumeDirectly: true,
+      rawError: msg,
+    };
+  }
+
+  // 1b. Dynamic Fallback Intelligence graceful pause after all API keys hit 429 or STAGE_POOL_EXHAUSTED
+  if (msg.startsWith('PIPELINE_PAUSED_RATE_LIMIT') || msg.includes('STAGE_POOL_EXHAUSTED')) {
+    const isGroqExhausted =
+      msg.includes('[Groq') || lower.includes('whisper-large-v3');
+    const isGitHubExhausted =
+      msg.includes('[GitHub') || lower.includes('gpt-4.1') || lower.includes('models.github.ai');
+    const providerNameMy = isGroqExhausted
+      ? 'Groq Audio STT (whisper-large-v3 / whisper-large-v3-turbo)'
+      : isGitHubExhausted
+      ? 'GitHub Models Vision OCR (openai/gpt-4.1-mini / openai/gpt-4.1)'
+      : 'Gemini Burmese Writer (gemini-4-hydrogen / gemini-3.1-flash-lite)';
+    const providerNameEn = isGroqExhausted
+      ? 'Groq Audio STT (whisper-large-v3 -> whisper-large-v3-turbo)'
+      : isGitHubExhausted
+      ? 'GitHub Models Vision OCR (openai/gpt-4.1-mini -> openai/gpt-4.1)'
+      : 'Gemini Burmese Writer (gemini-4-hydrogen -> gemini-3.1-flash-lite)';
+
+    return {
+      category: 'paused_rate_limit_checkpoint',
+      severity: 'warning',
+      badgeMy: 'Checkpoint သိမ်းပြီး ခေတ္တရပ်နားထားသည် (Resume Ready)',
+      badgeEn: 'Gracefully Paused · Checkpoint Saved',
+      stageLabelMy,
+      stageLabelEn,
+      titleMy: `${providerNameMy} Token/Key Pool ပြည့်ခြင်း သို့မဟုတ် Auth အခက်အခဲကြောင့် Checkpoint သိမ်းပြီး ခေတ္တရပ်နားထားပါသည်`,
+      titleEn: `${providerNameEn} Key Pool Paused Safely at Checkpoint`,
+      reasonMy: `${providerNameMy} အတွက် သိမ်းထားသော Key Pool နှင့် Locked 2-Model Chain နှစ်ခုလုံးကို အစဉ်လိုက် စမ်းသပ်ပြီးနောက် လက်ရှိရောက်နေသော Checkpoint တွင် ဘေးကင်းစွာ ခေတ္တရပ်နားပေးထားပါသည်။`,
+      reasonEn: `All configured keys for ${providerNameEn} were tried across both models in the locked 2-model chain. Paused cleanly at the current checkpoint without silent cross-provider downgrade.`,
+      solutionMy: isGitHubExhausted
+        ? 'GitHub Token (PAT — Account Permissions → Models: Read-only ပါဝင်သော github_pat_...) အသစ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန် (Resume)" ကို နှိပ်ပါ။'
+        : `${
+            isGroqExhausted ? 'Groq' : 'Gemini'
+          } API Key အသစ်တစ်ခု ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန် (Resume)" ကို နှိပ်ပါ။`,
+      solutionEn: isGitHubExhausted
+        ? 'Add a valid GitHub Models PAT (github_pat_... with Account Permission: Models = Read-only) or wait briefly and click Resume.'
+        : `Add a new ${
+            isGroqExhausted ? 'Groq' : 'Gemini'
+          } API key or wait briefly and click Resume.`,
+      needsKeyAction: isGroqExhausted ? 'groq' : 'gemini',
+      canResumeDirectly: true,
+      rawError: msg,
+    };
+  }
+
+  // 2. Quota / Rate Limit Exhausted (HTTP 429 / RESOURCE_EXHAUSTED / Quota exceeded)
+  const isQuotaError =
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit') ||
+    lower.includes('rate_limit') ||
+    lower.includes('too many requests');
+
+  if (isQuotaError) {
+    const isExplicitGemini = lower.includes('gemini') || lower.includes('resource_exhausted');
+    const isGroqStage =
+      !isExplicitGemini && (lower.includes('groq') || lower.includes('whisper'));
+
+    if (isGroqStage) {
+      return {
+        category: 'groq_quota_exhausted',
+        severity: 'error',
+        badgeMy: 'Groq Quota ကုန်သွားသည် (HTTP 429)',
+        badgeEn: 'Groq Quota Exhausted (429)',
+        stageLabelMy: 'အဆင့် ၂/၄ (Groq Whisper အသံမှ စာသားဖမ်းခြင်း)',
+        stageLabelEn: 'Stage 2/4 (Groq Whisper STT)',
+        titleMy:
+          'Groq Whisper API Quota (အခမဲ့ အသံမှစာသားထုတ်ခွင့် ပမာဏ) ကုန်သွားသဖြင့် ရပ်တန့်သွားပါသည်',
+        titleEn: 'Groq Whisper API Quota / Rate Limit Reached',
+        reasonMy:
+          'လက်ရှိ အသုံးပြုနေသော Groq API Key (gsk_...) ၏ တစ်နာရီအတွင်း သို့မဟုတ် တစ်နေ့တာ အခမဲ့ အသံဖိုင် စာသားထုတ်ခွင့်ပမာဏ (Audio Transcription Quota / HTTP 429) ပြည့်သွားသောကြောင့် ဖြစ်ပါသည်။',
+        reasonEn:
+          'Your current Groq API Key hit its hourly or daily Whisper audio transcription limit (HTTP 429).',
+        solutionMy:
+          'အပေါ်ရှိ "မိမိကိုယ်ပိုင် API Key (BYOK)" တွင် Groq API Key အသစ်တစ်ခု လဲလှယ်ထည့်သွင်းပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်ပါ။ (ပြီးစီးပြီးသား အသံအပိုင်းများ မပျက်ဘဲ ကျန်သည့်အပိုင်းမှ တန်းဆက်သွားပါမည်။)',
+        solutionEn:
+          'Enter or switch to a new Groq API Key (gsk_...) and click "Resume from Stopped Point".',
+        needsKeyAction: 'groq',
+        canResumeDirectly: true,
+        rawError: msg,
+      };
+    }
+
+    return {
+      category: 'gemini_quota_exhausted',
+      severity: 'error',
+      badgeMy: 'Gemini Quota ကုန်သွားသည် (HTTP 429)',
+      badgeEn: 'Gemini Quota Exhausted (429)',
+      stageLabelMy: 'အဆင့် ၃/၄ (Gemini မြန်မာစာတန်းထိုး ဘာသာပြန်ခြင်း)',
+      stageLabelEn: 'Stage 3/4 (Gemini Translation)',
+      titleMy:
+        'Gemini API Quota (အခမဲ့ ဘာသာပြန်ခွင့် ပမာဏ) ကုန်သွားသဖြင့် လုပ်ငန်းစဉ် ရပ်တန့်သွားပါသည်',
+      titleEn: 'Gemini API Quota / Rate Limit Exhausted (HTTP 429)',
+      reasonMy:
+        'လက်ရှိ အသုံးပြုနေသော Gemini API Key (AIza...) ၏ တစ်မိနစ်အတွင်း သို့မဟုတ် တစ်နေ့တာ အခမဲ့ သုံးစွဲခွင့်ပမာဏ (RESOURCE_EXHAUSTED / HTTP 429 Quota) ပြည့်သွားသောကြောင့် ရပ်တန့်သွားခြင်း ဖြစ်ပါသည်။',
+      reasonEn:
+        'Your current Gemini API Key reached its per-minute or daily free quota (HTTP 429 / RESOURCE_EXHAUSTED).',
+      solutionMy:
+        'နည်းလမ်း (၁) — Gemini API Key အသစ်တစ်ခု လဲလှယ်ထည့်သွင်းပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်ပါ။\nနည်းလမ်း (၂) — သို့မဟုတ် ၁ မိနစ်ခန့် စောင့်ဆိုင်းပြီး (Settings တွင် gemini-3.1-flash-lite သို့ပြောင်း၍) "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်ပါ။ ပြန်ပြီးသား စာကြောင်းများ လုံးဝ မပျက်ပါ။',
+      solutionEn:
+        'Switch to another Gemini API Key (AIza...) or wait ~1 minute and click "Resume from Stopped Point". All previously translated lines are preserved.',
+      needsKeyAction: 'gemini',
+      canResumeDirectly: true,
+      rawError: msg,
+    };
+  }
+
+  // 3. Missing or Invalid Gemini API Key
+  const isGeminiKeyIssue =
+    (lower.includes('gemini') &&
+      (lower.includes('key') ||
+        lower.includes('400') ||
+        lower.includes('401') ||
+        lower.includes('403') ||
+        lower.includes('permission_denied') ||
+        lower.includes('api_key_invalid'))) ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    msg.includes('Gemini API Key ထည့်သွင်းရန် လိုအပ်ပါသည်');
+
+  if (isGeminiKeyIssue) {
+    return {
+      category: 'missing_or_invalid_gemini_key',
+      severity: 'error',
+      badgeMy: 'Gemini API Key လိုအပ်သည် / မှားနေသည်',
+      badgeEn: 'Gemini API Key Missing / Invalid',
+      stageLabelMy: 'အဆင့် ၃/၄ (Gemini မြန်မာစာတန်းထိုး ဘာသာပြန်ခြင်း)',
+      stageLabelEn: 'Stage 3/4 (Gemini Translation)',
+      titleMy: 'မိမိကိုယ်ပိုင် Gemini API Key မထည့်ရသေးပါ သို့မဟုတ် Key မှားယွင်းနေပါသည်',
+      titleEn: 'Personal Gemini API Key is Missing or Invalid',
+      reasonMy:
+        'အဆင့် (၃) မြန်မာစာတန်းထိုး ဘာသာပြန်ရန်အတွက် မိမိကိုယ်ပိုင် Gemini API Key (AIza...) မထည့်ရသေးခြင်း သို့မဟုတ် ထည့်ထားသော Key မှားယွင်း/ပိတ်သိမ်းခံထားရခြင်း (API_KEY_INVALID / HTTP 403) ကြောင့် ရပ်တန့်သွားပါသည်။',
+      reasonEn:
+        'No personal Gemini API key was provided, or the key was rejected as invalid (HTTP 403 / API_KEY_INVALID).',
+      solutionMy:
+        'Google AI Studio (aistudio.google.com/apikey) မှ ရယူထားသော မှန်ကန်သည့် Gemini API Key (AIza...) ကို ထည့်သွင်းသိမ်းဆည်းပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကို နှိပ်ပါ။',
+      solutionEn:
+        'Enter a valid Gemini API Key (AIza...) in the API Key box and click "Resume from Stopped Point".',
+      needsKeyAction: 'gemini',
+      canResumeDirectly: true,
+      rawError: msg,
+    };
+  }
+
+  // 4. Missing or Invalid Groq API Key
+  const isGroqKeyIssue =
+    (lower.includes('groq') &&
+      (lower.includes('key') ||
+        lower.includes('401') ||
+        lower.includes('403') ||
+        lower.includes('invalid_api_key'))) ||
+    msg.includes('Groq API Key ထည့်သွင်းရန် လိုအပ်ပါသည်') ||
+    msg.includes('Groq API Key လိုအပ်ပါသည်');
+
+  if (isGroqKeyIssue) {
+    return {
+      category: 'missing_or_invalid_groq_key',
+      severity: 'error',
+      badgeMy: 'Groq API Key လိုအပ်သည် / မှားနေသည်',
+      badgeEn: 'Groq API Key Missing / Invalid',
+      stageLabelMy: 'အဆင့် ၂/၄ (Groq Whisper အသံမှ စာသားဖမ်းခြင်း)',
+      stageLabelEn: 'Stage 2/4 (Groq Whisper STT)',
+      titleMy: 'မိမိကိုယ်ပိုင် Groq API Key မထည့်ရသေးပါ သို့မဟုတ် Key မှားယွင်းနေပါသည်',
+      titleEn: 'Personal Groq API Key is Missing or Invalid',
+      reasonMy:
+        'အဆင့် (၂) ဗီဒီယို/အသံဖိုင်မှ စာသားထုတ်ယူရန် (Whisper STT) အတွက် မိမိကိုယ်ပိုင် Groq API Key (gsk_...) မထည့်ရသေးခြင်း သို့မဟုတ် Key မှားယွင်းနေခြင်း (HTTP 401) ကြောင့် ရပ်တန့်သွားပါသည်။',
+      reasonEn:
+        'No personal Groq API key was provided for Whisper audio transcription, or the key was rejected (HTTP 401).',
+      solutionMy:
+        'Groq Console (console.groq.com/keys) မှ ရယူထားသော မှန်ကန်သည့် Groq API Key (gsk_...) ကို ထည့်သွင်းသိမ်းဆည်းပြီး ပြန်လည်စတင်ပါ။',
+      solutionEn:
+        'Enter a valid Groq API Key (gsk_...) in the API Key box and start or resume the pipeline.',
+      needsKeyAction: 'groq',
+      canResumeDirectly: true,
+      rawError: msg,
+    };
+  }
+
+  // 5. YouTube / Bilibili URL Bot Check or Format / Cookie Block
+  if (
+    lower.includes('youtube') ||
+    lower.includes('bilibili') ||
+    lower.includes('yt-dlp') ||
+    lower.includes('567') ||
+    lower.includes('bot') ||
+    lower.includes('requested format is not available') ||
+    lower.includes('sign in to confirm')
+  ) {
+    return {
+      category: 'url_fetch_blocked',
+      severity: 'error',
+      badgeMy: 'Video Link ဆွဲချမှု ပိတ်ဆို့ခံရသည်',
+      badgeEn: 'Video URL Blocked / Auth Needed',
+      stageLabelMy: 'Video Link ဆွဲထုတ်သည့်အဆင့်',
+      stageLabelEn: 'URL Media Extraction',
+      titleMy:
+        'YouTube / Bilibili မှ Cloud IP ပိတ်ဆို့ထားခြင်း သို့မဟုတ် Cookie လိုအပ်ခြင်းကြောင့် ရပ်တန့်သွားပါသည်',
+      titleEn: 'Video Link Download Blocked by Platform Protection',
+      reasonMy:
+        'YouTube/Bilibili သည် Cloud Server IP များကို ကန့်သတ်ထားခြင်း သို့မဟုတ် အကောင့် Cookie မပါဝင်ခြင်းကြောင့် Video Link မှ တိုက်ရိုက်ဆွဲထုတ်မှု ရပ်တန့်သွားပါသည်။',
+      reasonEn:
+        'The video platform blocked the cloud server IP or required authenticated browser cookies.',
+      solutionMy:
+        'Link အောက်ရှိ "💻 Local Mode (localhost) / Companion" ကို အသုံးပြုပါ သို့မဟုတ် "⚡ မိမိစက်/ဖုန်း IP Hybrid စနစ်" မှတစ်ဆင့် မိမိဖုန်း/ကွန်ပျူတာဖြင့် MP4/.srt ဆွဲချပြီး တင်သွင်းပါ။',
+      solutionEn:
+        'Use the Local Companion Mode (--cookies-from-browser) or the Hybrid Device-IP workflow to upload the MP4/.srt file.',
+      needsKeyAction: null,
+      canResumeDirectly: false,
+      rawError: msg,
+    };
+  }
+
+  // 6. Empty Speech / FFmpeg / Media Decode Issue
+  if (
+    lower.includes('0 speech segments') ||
+    lower.includes('ffmpeg') ||
+    lower.includes('audio') ||
+    lower.includes('media') ||
+    msg.includes('ဗီဒီယို သို့မဟုတ် အသံဖိုင်')
+  ) {
+    return {
+      category: 'empty_speech_or_media_error',
+      severity: 'error',
+      badgeMy: 'ဗီဒီယို/အသံဖိုင် အခက်အခဲ',
+      badgeEn: 'Media / Audio Track Issue',
+      stageLabelMy,
+      stageLabelEn,
+      titleMy: 'ဗီဒီယို/အသံဖိုင်တွင် စကားပြောသံ မတွေ့ရှိပါ သို့မဟုတ် ဖိုင်ဖတ်မရပါ',
+      titleEn: 'Media File Could Not Be Processed or Contains No Speech',
+      reasonMy:
+        'ရွေးချယ်ထားသော ဗီဒီယို/အသံဖိုင်တွင် စကားပြောသံ လုံးဝမပါဝင်ခြင်း၊ ဖိုင်ပုံစံ ပျက်စီးနေခြင်း သို့မဟုတ် သိမ်းဆည်းထားသော အသံအပိုင်း ပျောက်ဆုံးနေခြင်းကြောင့် ရပ်တန့်သွားပါသည်။',
+      reasonEn:
+        'The selected media file had no detectable speech segments or the audio track could not be extracted.',
+      solutionMy:
+        'စကားပြောသံ ပါဝင်သော ဗီဒီယို (.mp4, .mkv) သို့မဟုတ် အသံဖိုင် (.mp3, .wav) ကို ပြန်လည်ရွေးချယ်ပြီး "အစမှ စတင်ထုတ်လုပ်မည်" ကို နှိပ်ပါ။',
+      solutionEn:
+        'Re-select a valid video or audio file with clear spoken dialogue and restart the pipeline.',
+      needsKeyAction: null,
+      canResumeDirectly: false,
+      rawError: msg,
+    };
+  }
+
+  // 7. Network / Timeout / Server 502-504 / Gateway HTML Error
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('network') ||
+    lower.includes('timeout') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504') ||
+    lower.includes('gateway_html_error') ||
+    lower.includes('<html>') ||
+    lower.includes("unexpected token '<'") ||
+    lower.includes('not valid json') ||
+    lower.includes('econnreset')
+  ) {
+    return {
+      category: 'network_or_server_timeout',
+      severity: 'error',
+      badgeMy: 'အင်တာနက် / Server ချိတ်ဆက်မှု ပြတ်တောက်သည်',
+      badgeEn: 'Network / Server Timeout',
+      stageLabelMy,
+      stageLabelEn,
+      titleMy: 'အင်တာနက်လိုင်း သို့မဟုတ် AI Server ချိတ်ဆက်မှု ခေတ္တပြတ်တောက်သွားသဖြင့် ရပ်တန့်သွားပါသည်',
+      titleEn: 'Network Connection or AI Server Timed Out',
+      reasonMy:
+        'အသံဖိုင် သို့မဟုတ် စာတန်းထိုးများကို AI သို့ ပေးပို့နေစဉ် အင်တာနက်လိုင်း ခေတ္တပြတ်တောက်သွားခြင်း သို့မဟုတ် AI Server ဝန်ပိနေခြင်း (HTTP 502/503/504 / Network Error) ကြောင့် ဖြစ်ပါသည်။',
+      reasonEn:
+        'A temporary network drop or upstream AI server timeout interrupted the request.',
+      solutionMy:
+        'အင်တာနက်လိုင်း ပြန်လည်ကောင်းမွန်ချိန်တွင် "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ခလုတ်ကို နှိပ်ပါ။ ပြီးစီးပြီးသား စာကြောင်းများ အားလုံး အသင့်ရှိနေပါသည်။',
+      solutionEn:
+        'Check your internet connection and click "Resume from Stopped Point" to continue from where it stopped.',
+      needsKeyAction: null,
+      canResumeDirectly: true,
+      rawError: msg,
+    };
+  }
+
+  // 8. General / Fallback Diagnosis
+  return {
+    category: 'general_error',
+    severity: 'error',
+    badgeMy: 'လုပ်ငန်းစဉ် ချို့ယွင်းချက်ကြောင့် ရပ်တန့်သွားသည်',
+    badgeEn: 'Pipeline Stopped with Error',
+    stageLabelMy,
+    stageLabelEn,
+    titleMy: `${stageLabelMy} တွင် အခက်အခဲတစ်ခုကြောင့် လုပ်ငန်းစဉ် ရပ်တန့်သွားပါသည်`,
+    titleEn: `Pipeline Stopped During ${stageLabelEn}`,
+    reasonMy: `အသေးစိတ် အကြောင်းအရင်း — ${msg}`,
+    reasonEn: `Error details — ${msg}`,
+    solutionMy:
+      'မိမိ၏ Gemini / Groq API Key များနှင့် အင်တာနက်လိုင်းကို စစ်ဆေးပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကို နှိပ်၍ ပြန်လည်စမ်းသပ်ပါ။',
+    solutionEn:
+      'Verify your API keys and network connection, then click "Resume from Stopped Point".',
+    needsKeyAction: null,
+    canResumeDirectly: true,
+    rawError: msg,
+  };
+}
