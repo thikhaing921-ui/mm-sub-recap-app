@@ -400,9 +400,9 @@ export function useSubtitlePipeline({
 
         const rawChunkMins = settings.groqChunkMinutes;
         const audioChunkMinutes =
-          typeof rawChunkMins === 'number' && Number.isFinite(rawChunkMins) && rawChunkMins > 5
-            ? Math.min(10, Math.round(rawChunkMins))
-            : 8;
+          typeof rawChunkMins === 'number' && Number.isFinite(rawChunkMins) && rawChunkMins >= 1
+            ? Math.max(1, Math.min(15, Math.round(rawChunkMins)))
+            : 5;
         chunks = await extractAndChunkAudio(
           mediaSource,
           (msg, lvl) => appendLog('Stage 1', msg, lvl),

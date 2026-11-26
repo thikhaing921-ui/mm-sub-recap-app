@@ -147,16 +147,17 @@ export const PreFlightQuotaBar: React.FC<PreFlightQuotaBarProps> = ({
     }
 
     const effectiveGroqMins =
-      typeof settings.groqChunkMinutes === 'number' && settings.groqChunkMinutes > 5
-        ? Math.min(10, Math.round(settings.groqChunkMinutes))
-        : 8;
+      typeof settings.groqChunkMinutes === 'number' &&
+      Number.isFinite(settings.groqChunkMinutes) &&
+      settings.groqChunkMinutes >= 1
+        ? Math.max(1, Math.min(15, Math.round(settings.groqChunkMinutes)))
+        : 5;
     const effectiveGeminiBatch =
       typeof settings.geminiBatchSize === 'number' &&
-      (settings.geminiBatchSize < 18 || settings.geminiBatchSize > 25)
+      Number.isFinite(settings.geminiBatchSize) &&
+      settings.geminiBatchSize >= 10
         ? Math.max(10, Math.min(50, Math.round(settings.geminiBatchSize)))
-        : settings.targetLanguage === 'myanmar'
-        ? 35
-        : 28;
+        : 20;
 
     const estGroqChunks =
       !hasAudioCache && estDurationMin > 0

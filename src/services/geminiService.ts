@@ -313,12 +313,8 @@ export async function translateSubtitlesInBatches(
     typeof options.batchSize === 'number' && Number.isFinite(options.batchSize)
       ? Math.round(options.batchSize)
       : undefined;
-  // Auto-upgrade legacy 20-25 line defaults to Quota-Saving 35 (Myanmar-only) / 28 (Bilingual)
   const resolvedBatchSize =
-    requestedBatchSize === undefined ||
-    (requestedBatchSize >= 18 && requestedBatchSize <= 25)
-      ? smartDefaultBatchSize
-      : requestedBatchSize;
+    requestedBatchSize !== undefined ? requestedBatchSize : smartDefaultBatchSize;
   const effectiveBatchSize = Math.max(10, Math.min(50, resolvedBatchSize));
   const interChunkDelaySec = Math.max(
     0,

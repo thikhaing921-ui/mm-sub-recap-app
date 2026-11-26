@@ -55,12 +55,19 @@ import {
 } from '../services/edgeTtsService';
 
 const CHUNK_DURATION_SEC = 120; // 2-minute chunks
+const RECAP_DEBUG_LOG_PATH = path.join(os.tmpdir(), 'mm-subtitle-recap-debug.log');
 
 function appendRecapDebugLog(line: string): void {
   try {
+    fs.mkdirSync(path.dirname(RECAP_DEBUG_LOG_PATH), { recursive: true });
+    const sanitizedLine = String(line || '')
+      .replace(/AIza[0-9A-Za-z_-]{20,}/g, 'AIza***')
+      .replace(/gsk_[0-9A-Za-z_-]{16,}/g, 'gsk_***')
+      .replace(/github_pat_[0-9A-Za-z_]{16,}/g, 'github_pat_***')
+      .replace(/(SESSDATA|cookiesText|bilibiliSessdata)\s*[=:]\s*[^\s;,&]+/gi, '$1=***');
     fs.appendFileSync(
-      '/tmp/recap-debug.log',
-      `[${new Date().toISOString()}] ${line}\n`
+      RECAP_DEBUG_LOG_PATH,
+      `[${new Date().toISOString()}] ${sanitizedLine}\n`
     );
   } catch {
     // Ignore file logging errors

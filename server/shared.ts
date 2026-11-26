@@ -26,8 +26,15 @@ export const PROJECT_ROOT = path.resolve(__dirname, '..');
 export const TEMP_MEDIA_ROOT = path.join(os.tmpdir(), 'mm-subtitle-ytdlp');
 fs.mkdirSync(TEMP_MEDIA_ROOT, { recursive: true });
 
+export const RECAP_TEMP_ROOTS: readonly string[] = [
+  path.join(os.tmpdir(), 'recap_uploads'),
+  path.join(os.tmpdir(), 'recap_pre_tts'),
+  path.join(os.tmpdir(), 'recap_jobs'),
+];
+
 export const TEMP_MEDIA_CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 export const TEMP_MEDIA_MAX_AGE_MS = 60 * 60 * 1000; // 60 minutes (1 hour)
+export const RECAP_TEMP_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours for recap upload/render jobs
 const TEMP_MEDIA_PRESERVED_ENTRIES = new Set(['fonts']);
 
 export function createTempJobDir(prefix: string): { jobId: string; jobDir: string } {
@@ -38,8 +45,35 @@ export function createTempJobDir(prefix: string): { jobId: string; jobDir: strin
 }
 
 /**
- * Safely deletes temporary job folders and media files older than `maxAgeMs` inside `TEMP_MEDIA_ROOT`,
- * preserving persistent shared caches such as `fonts`.
+ * Computes the newest modification time of a directory or file (checking immediate children
+ * so active uploads/renders modifying nested files on Windows are never mistaken for stale folders).
+ */
+function getLatestEntryMtimeMs(entryPath: string, stat: fs.Stats): number {
+  let latestMtime = stat.mtimeMs;
+  if (!stat.isDirectory()) {
+    return latestMtime;
+  }
+  try {
+    const children = fs.readdirSync(entryPath);
+    for (const child of children) {
+      try {
+        const childStat = fs.statSync(path.join(entryPath, child));
+        if (childStat.mtimeMs > latestMtime) {
+          latestMtime = childStat.mtimeMs;
+        }
+      } catch {
+        // Ignore transient or locked child entry
+      }
+    }
+  } catch {
+    // Ignore unreadable directory
+  }
+  return latestMtime;
+}
+
+/**
+ * Safely deletes temporary job folders and media files older than `maxAgeMs` inside `rootDir`,
+ * preserving persistent shared caches such as `fonts` and skipping Windows locked (`EBUSY`/`EPERM`) entries.
  */
 export function cleanupExpiredTempMedia(
   rootDir: string = TEMP_MEDIA_ROOT,
@@ -60,12 +94,13 @@ export function cleanupExpiredTempMedia(
       const entryPath = path.join(rootDir, entry);
       try {
         const stat = fs.statSync(entryPath);
-        if (now - stat.mtimeMs > maxAgeMs) {
+        const latestMtimeMs = getLatestEntryMtimeMs(entryPath, stat);
+        if (now - latestMtimeMs > maxAgeMs) {
           fs.rmSync(entryPath, { recursive: true, force: true });
           cleanedCount++;
         }
       } catch {
-        // Ignore locked, active, or concurrently deleted temp entries
+        // Ignore locked (EBUSY/EPERM), active, or concurrently deleted temp entries
       }
     }
     if (cleanedCount > 0 || isStartupRun) {
@@ -83,9 +118,16 @@ export function cleanupExpiredTempMedia(
 }
 
 export function startTempMediaGarbageCollector(): void {
-  cleanupExpiredTempMedia(TEMP_MEDIA_ROOT, TEMP_MEDIA_MAX_AGE_MS, true);
+  const runSweep = (isStartupRun: boolean) => {
+    cleanupExpiredTempMedia(TEMP_MEDIA_ROOT, TEMP_MEDIA_MAX_AGE_MS, isStartupRun);
+    for (const recapDir of RECAP_TEMP_ROOTS) {
+      cleanupExpiredTempMedia(recapDir, RECAP_TEMP_MAX_AGE_MS, isStartupRun);
+    }
+  };
+
+  runSweep(true);
   const cleanupTimer = setInterval(() => {
-    cleanupExpiredTempMedia(TEMP_MEDIA_ROOT, TEMP_MEDIA_MAX_AGE_MS, false);
+    runSweep(false);
   }, TEMP_MEDIA_CLEANUP_INTERVAL_MS);
   cleanupTimer.unref();
 }
