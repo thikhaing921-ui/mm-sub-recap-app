@@ -713,6 +713,15 @@ export function expandSegmentsForPagedDisplay(
   const expanded: SubtitleSegment[] = [];
 
   for (const seg of segments) {
+    // Preserve Floating Visual OCR captions intact at their original screen coordinates & 2-line wrap
+    if (seg.source === 'visual_ocr' || Boolean(seg.isVisualOcr)) {
+      expanded.push({
+        ...seg,
+        id: expanded.length + 1,
+      });
+      continue;
+    }
+
     const resolved = resolveSegmentLanguages(seg, undefined, srcLang);
     const primaryLen = Math.max(
       (resolved.myanmar || '').trim().length,

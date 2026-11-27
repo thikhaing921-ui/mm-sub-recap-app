@@ -113,10 +113,10 @@ export function segmentsToVisualOcrCaptions(
     }));
 }
 
-const DEFAULT_GRID_COLS = 3;
+const DEFAULT_GRID_COLS = 2;
 const DEFAULT_GRID_ROWS = 2;
 const DEFAULT_INTERVAL_SEC = 1.75;
-const DEFAULT_SHEET_QUALITY = 0.80;
+const DEFAULT_SHEET_QUALITY = 0.85;
 
 function buildContactSheetVisionPrompt(sheet: VisionContactSheet, _intervalSec: number): string {
   const panelLegend = sheet.cells
@@ -126,8 +126,8 @@ function buildContactSheetVisionPrompt(sheet: VisionContactSheet, _intervalSec: 
 
   return [
     'You are a precision Video Subtitle & Speech-Bubble Spatial Vision OCR + Cinematic Visual Scene Engine.',
-    `The attached image is a sharp ${sheet.gridCols}x${sheet.gridRows} ${sheet.aspectMode} CONTACT SHEET GRID (${sheet.width}x${sheet.height}) containing ${sheet.cells.length} sequential video frames.`,
-    `Read the panels strictly LEFT-TO-RIGHT, TOP-TO-BOTTOM (${panelOrderList}).`,
+    `The attached image is a high-resolution ${sheet.gridCols}x${sheet.gridRows} (${sheet.cells.length}-panel) ${sheet.aspectMode} CONTACT SHEET GRID (${sheet.width}x${sheet.height}) containing ${sheet.cells.length} sequential video frames.`,
+    `Read the 4-panel (2x2) grid strictly LEFT-TO-RIGHT, TOP-TO-BOTTOM (${panelOrderList}).`,
     `Each panel has a dark header strip ABOVE the video image displaying its exact number & timestamp: ${panelLegend}.`,
     '',
     'PRIMARY TASK (1 — SPATIAL ON-SCREEN OCR FIRST):',
@@ -371,7 +371,7 @@ export async function extractOnScreenDialogue(
   options.onProgress?.(
     3,
     auto6PanelGrid
-      ? `Stitching ${frames.length} adaptive keyframes into crisp 6-panel Contact Sheets...`
+      ? `Stitching ${frames.length} adaptive keyframes into crisp 4-panel (2x2) Contact Sheets...`
       : `Stitching ${frames.length} keyframes into aspect-matched ${gridCols}x${gridRows} Contact Sheets...`
   );
   const contactSheets = await buildVisionContactSheets(frames, gridCols, gridRows, {
@@ -406,7 +406,7 @@ export async function extractOnScreenDialogue(
 
   const firstSheet = contactSheets[0];
   options.onLog?.(
-    `[1-Pass Unified Master Vision] Packed ${frames.length} keyframes into ${contactSheets.length} sharp ${firstSheet.gridCols}×${firstSheet.gridRows} ${firstSheet.aspectMode} 6-Panel Contact Sheet(s) (${firstSheet.width}×${firstSheet.height}, ${firstSheet.cellWidth}×${firstSheet.cellHeight}/cell + ${firstSheet.headerHeight}px header, JPEG 0.80 · GitHub Models Tokens=${githubTokenCount} [openai/gpt-4.1-mini -> openai/gpt-4.1] · concurrency=${resolvedConcurrency}${
+    `[1-Pass Unified Master Vision] Packed ${frames.length} keyframes into ${contactSheets.length} crisp ${firstSheet.gridCols}×${firstSheet.gridRows} ${firstSheet.aspectMode} 4-Panel Contact Sheet(s) (${firstSheet.width}×${firstSheet.height}, ${firstSheet.cellWidth}×${firstSheet.cellHeight}/cell + ${firstSheet.headerHeight}px header, JPEG 0.85 · GitHub Models Tokens=${githubTokenCount} [openai/gpt-4.1-mini -> openai/gpt-4.1] · concurrency=${resolvedConcurrency}${
       existingSceneLogLines.length > 0 || existingCaptions.length > 0
         ? ` · Resuming from ${existingSceneLogLines.length} cached beat(s)`
         : ''
@@ -514,7 +514,7 @@ export async function extractOnScreenDialogue(
         // Incremental checkpoint save immediately after each succeeded sheet!
         if (options.onSheetCompleted) {
           const snap = buildCumulativeSnapshot();
-          if (snap.lastScannedSec > 0) {
+          if (succeededSheets > 0) {
             options.onSheetCompleted({
               captions: snap.captions,
               visualOcrSegments: snap.visualOcrSegments,
@@ -742,7 +742,7 @@ export async function streamExtractOnScreenDialogueFromVideo(
               sheetEndSecs[i] = 0;
             }
             options.onLog?.(
-              `[1-Pass Streaming Vision Turbo] Streaming ${meta.totalFrames} adaptive keyframes into ${meta.totalSheets} sharp ${meta.gridCols}×${meta.gridRows} ${meta.aspectMode} 6-Panel Contact Sheet(s) (${meta.cellWidth}×${meta.cellHeight}/cell, JPEG 0.80 · GitHub Tokens=${githubTokenCount} · parallel=${Math.min(
+              `[1-Pass Streaming Vision Turbo] Streaming ${meta.totalFrames} adaptive keyframes into ${meta.totalSheets} crisp ${meta.gridCols}×${meta.gridRows} ${meta.aspectMode} 4-Panel Contact Sheet(s) (${meta.cellWidth}×${meta.cellHeight}/cell, JPEG 0.85 · GitHub Tokens=${githubTokenCount} · parallel=${Math.min(
                 targetConcurrency,
                 meta.totalSheets
               )}x${
@@ -864,7 +864,7 @@ export async function streamExtractOnScreenDialogueFromVideo(
 
         if (options.onSheetCompleted) {
           const snap = buildCumulativeSnapshot();
-          if (snap.lastScannedSec > 0) {
+          if (succeededSheets > 0) {
             options.onSheetCompleted({
               captions: snap.captions,
               visualOcrSegments: snap.visualOcrSegments,

@@ -917,13 +917,24 @@ export function useEpisodeOrchestrator({
               );
               visualOcrSegments = visionRes.visualOcrSegments;
               visualSceneLog = visionRes.visualSceneLog || '';
+              const visionTooManyFailed =
+                visionRes.contactSheetsCount > 0 &&
+                (visionRes.succeededSheets === 0 ||
+                  visionRes.failedSheets / visionRes.contactSheetsCount > 0.3);
               await persistPartialCheckpoint(
                 {
                   visualOcrSegments,
                   visualSceneLog,
-                  visualCompleted: true,
+                  visualCompleted: !visionTooManyFailed,
                 },
-                `✓ STT · ✓ Vision`
+                visionTooManyFailed ? `✓ STT · ⚠ Vision Partial` : `✓ STT · ✓ Vision`
+              );
+              appendLog(
+                `Part ${partNumber} · Vision`,
+                visionTooManyFailed
+                  ? `Vision OCR ပြီးစီး (မပြည့်စုံပါ): ${visionRes.succeededSheets}/${visionRes.contactSheetsCount} sheets အောင်မြင်, Floating captions ${visionRes.captions.length} ခု တွေ့ရှိ (Failed: ${visionRes.failedSheets} > 30% — Resume ဖြင့် ဆက်ဖတ်နိုင်ပါသည်)`
+                  : `Vision OCR ပြီးစီး: ${visionRes.succeededSheets}/${visionRes.contactSheetsCount} sheets အောင်မြင်, Floating captions ${visionRes.captions.length} ခု တွေ့ရှိ (Failed: ${visionRes.failedSheets})`,
+                visionTooManyFailed ? 'warn' : visionRes.captions.length > 0 ? 'success' : 'info'
               );
             } catch (visionErr) {
               if (isUserAbortError(visionErr) || isQuotaExhaustedError(visionErr)) {
@@ -931,9 +942,9 @@ export function useEpisodeOrchestrator({
               }
               appendLog(
                 `Part ${partNumber} · Vision`,
-                `Vision pass skipped cleanly (${
+                `Vision OCR အမှားကြောင့် ကျော်လွန်ခဲ့သည် (${
                   visionErr instanceof Error ? visionErr.message : String(visionErr)
-                }) — continuing with Audio STT.`,
+                }) — Audio STT ဖြင့် ဆက်လက်လုပ်ဆောင်ပါမည်။`,
                 'warn'
               );
             }

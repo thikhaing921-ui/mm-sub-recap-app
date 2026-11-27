@@ -78,23 +78,64 @@ export interface BuildContactSheetsOptions {
   signal?: AbortSignal;
 }
 
-export function resolveUnified6PanelGrid(
-  aspectMode: 'portrait' | 'landscape' | 'square'
+export function resolveUnified4PanelGrid(
+  _aspectMode: 'portrait' | 'landscape' | 'square'
 ): { gridCols: number; gridRows: number } {
-  if (aspectMode === 'portrait') {
-    // Portrait (9:16 TikTok / Douyin / Shorts): 2 cols × 3 rows -> 720×1998px (6 crisp 360×640 cells)
-    return { gridCols: 2, gridRows: 3 };
-  }
-  // Landscape (16:9) or Square (1:1): 3 cols × 2 rows -> 1920×772px (6 crisp 640×360 cells)
-  return { gridCols: 3, gridRows: 2 };
+  // 4-panel 2x2 grid:
+  // - Portrait (9:16): 2 cols × 2 rows @ 540×960/cell -> sharp vertical text & bubbles
+  // - Landscape (16:9): 2 cols × 2 rows @ 960×540/cell -> sharp small signs & speech bubbles
+  // - Square (1:1): 2 cols × 2 rows @ 640×640/cell
+  return { gridCols: 2, gridRows: 2 };
 }
+
+/** @deprecated Alias kept for backward compatibility; returns crisp 2x2 4-panel grid. */
+export const resolveUnified6PanelGrid = resolveUnified4PanelGrid;
 
 const DEFAULT_INTERVAL_SEC = 1.25;
 const DEFAULT_MAX_WIDTH = 640;
-const DEFAULT_SHEET_QUALITY = 0.80;
+const DEFAULT_SHEET_QUALITY = 0.85;
 const DEFAULT_HEADER_HEIGHT = 26;
+const MAX_CONTACT_SHEET_B64_CHARS = 2_600_000; // safely below server MAX_SINGLE_FRAME_B64_CHARS (2,800,000)
 const METADATA_TIMEOUT_MS = 15000;
 const SEEK_TIMEOUT_MS = 6000;
+
+function encodeCanvasToJpegUnderLimit(
+  canvas: HTMLCanvasElement,
+  preferredQuality: number
+): string {
+  const candidates = Array.from(
+    new Set([
+      Math.max(0.6, Math.min(0.95, preferredQuality)),
+      0.8,
+      0.74,
+      0.66,
+    ])
+  );
+  let dataUrl = '';
+  for (const q of candidates) {
+    dataUrl = canvas.toDataURL('image/jpeg', q);
+    const b64Part = dataUrl.includes(',') ? dataUrl.split(',')[1] || '' : dataUrl;
+    if (b64Part.length <= MAX_CONTACT_SHEET_B64_CHARS) {
+      return dataUrl;
+    }
+  }
+  return dataUrl;
+}
+
+async function seekVideoWithRetry(
+  video: HTMLVideoElement,
+  ts: number,
+  signal?: AbortSignal
+): Promise<boolean> {
+  const firstOk = await seekVideoToTimestamp(video, ts, signal);
+  if (firstOk && video.readyState >= 2) {
+    return true;
+  }
+  checkAborted(signal);
+  const retryTs = ts > 0.05 ? Number((ts - 0.03).toFixed(3)) : Number((ts + 0.03).toFixed(3));
+  const retryOk = await seekVideoToTimestamp(video, retryTs, signal);
+  return retryOk && video.readyState >= 2;
+}
 
 function checkAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -152,38 +193,38 @@ function resolveAspectAwareCellSize(
   let defaultH: number;
 
   if (ratio < 0.85) {
-    // Portrait video (e.g. 9:16 TikTok / Douyin / Shorts): 360x640 per cell -> 720x1280+headers (zero pillarbox!)
+    // Portrait video (e.g. 9:16 TikTok / Douyin / Shorts): 540x960 per cell (crisp 4-panel 2x2)
     aspectMode = 'portrait';
-    defaultW = 360;
-    defaultH = Math.max(420, Math.min(640, Math.round(360 / ratio)));
-    // Snap standard 9:16 cleanly to 360x640
+    defaultW = 540;
+    defaultH = Math.max(640, Math.min(960, Math.round(540 / ratio)));
+    // Snap standard 9:16 cleanly to 540x960
     if (Math.abs(ratio - 9 / 16) < 0.04) {
-      defaultW = 360;
-      defaultH = 640;
+      defaultW = 540;
+      defaultH = 960;
     }
   } else if (ratio <= 1.15) {
-    // Square / near-square video: 512x512 per cell
+    // Square / near-square video: 640x640 per cell
     aspectMode = 'square';
-    defaultW = 512;
-    defaultH = 512;
-  } else {
-    // Landscape video (e.g. 16:9): 640x360 per cell
-    aspectMode = 'landscape';
     defaultW = 640;
-    defaultH = Math.max(240, Math.min(480, Math.round(640 / ratio)));
+    defaultH = 640;
+  } else {
+    // Landscape video (e.g. 16:9): 960x540 per cell (crisp 4-panel 2x2)
+    aspectMode = 'landscape';
+    defaultW = 960;
+    defaultH = Math.max(360, Math.min(720, Math.round(960 / ratio)));
     if (Math.abs(ratio - 16 / 9) < 0.04) {
-      defaultW = 640;
-      defaultH = 360;
+      defaultW = 960;
+      defaultH = 540;
     }
   }
 
   const cellW =
     typeof explicitCellW === 'number' && Number.isFinite(explicitCellW)
-      ? Math.max(240, Math.min(800, Math.round(explicitCellW)))
+      ? Math.max(240, Math.min(1280, Math.round(explicitCellW)))
       : defaultW;
   const cellH =
     typeof explicitCellH === 'number' && Number.isFinite(explicitCellH)
-      ? Math.max(200, Math.min(800, Math.round(explicitCellH)))
+      ? Math.max(200, Math.min(1280, Math.round(explicitCellH)))
       : defaultH;
 
   return { cellW, cellH, aspectMode };
@@ -436,7 +477,7 @@ export async function extractVideoKeyframes(
           checkAborted(signal);
 
           const ts = timestamps[i];
-          const seekOk = await seekVideoToTimestamp(video, ts, signal);
+          const seekOk = await seekVideoWithRetry(video, ts, signal);
           checkAborted(signal);
 
           if (seekOk && video.readyState >= 2) {
@@ -509,7 +550,7 @@ export async function extractVideoKeyframes(
         for (let i = 0; i < tsSlice.length; i++) {
           checkAborted(signal);
           const ts = tsSlice[i];
-          const seekOk = await seekVideoToTimestamp(vidEl, ts, signal);
+          const seekOk = await seekVideoWithRetry(vidEl, ts, signal);
           checkAborted(signal);
 
           if (seekOk && vidEl.readyState >= 2) {
@@ -727,8 +768,8 @@ export async function buildVisionContactSheets(
         });
       }
 
-      // Single-pass high-clarity JPEG encoding at 0.88 quality
-      const dataUrl = canvas.toDataURL('image/jpeg', quality);
+      // Single-pass high-clarity JPEG encoding (capped under server MAX_SINGLE_FRAME_B64_CHARS)
+      const dataUrl = encodeCanvasToJpegUnderLimit(canvas, quality);
       if (dataUrl.startsWith('data:image/jpeg;base64,')) {
         sheets.push({
           sheetIndex: sheets.length,
@@ -948,34 +989,35 @@ export async function streamExtractVisionContactSheets(
       for (let i = 0; i < tsSlice.length; i++) {
         checkAborted(signal);
         const ts = tsSlice[i];
-        const seekOk = await seekVideoToTimestamp(video, ts, signal);
+        const seekOk = await seekVideoWithRetry(video, ts, signal);
         checkAborted(signal);
 
-        const row = Math.floor(i / cols);
-        const col = i % cols;
-        const cellX = col * cellW;
-        const tileY = row * tileH;
-        const videoY = tileY + headerH;
-        const panelNumber = i + 1;
-        const timestampLabel = formatContactSheetTimestamp(ts);
-
-        ctx.fillStyle = '#0f172a';
-        ctx.fillRect(cellX, tileY, cellW, headerH);
-
-        const badgeText = `#${panelNumber}  ${timestampLabel}`;
-        ctx.font = 'bold 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-        ctx.fillStyle = '#f8fafc';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(badgeText, cellX + 10, tileY + headerH / 2 + 0.5);
-
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(cellX, videoY - 0.5);
-        ctx.lineTo(cellX + cellW, videoY - 0.5);
-        ctx.stroke();
-
         if (seekOk && video.readyState >= 2) {
+          const panelIdx = cells.length;
+          const row = Math.floor(panelIdx / cols);
+          const col = panelIdx % cols;
+          const cellX = col * cellW;
+          const tileY = row * tileH;
+          const videoY = tileY + headerH;
+          const panelNumber = panelIdx + 1;
+          const timestampLabel = formatContactSheetTimestamp(ts);
+
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(cellX, tileY, cellW, headerH);
+
+          const badgeText = `#${panelNumber}  ${timestampLabel}`;
+          ctx.font = 'bold 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+          ctx.fillStyle = '#f8fafc';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(badgeText, cellX + 10, tileY + headerH / 2 + 0.5);
+
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(cellX, videoY - 0.5);
+          ctx.lineTo(cellX + cellW, videoY - 0.5);
+          ctx.stroke();
+
           const scale = Math.min(cellW / rawW, cellH / rawH);
           const drawW = Math.round(rawW * scale);
           const drawH = Math.round(rawH * scale);
@@ -983,26 +1025,31 @@ export async function streamExtractVisionContactSheets(
           const drawY = videoY + Math.floor((cellH - drawH) / 2);
           ctx.drawImage(video, drawX, drawY, drawW, drawH);
           scannedFrames++;
+
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.48)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(cellX + 0.5, tileY + 0.5, cellW - 1, tileH - 1);
+
+          cells.push({
+            panelNumber,
+            timestampSec: ts,
+            timestampLabel,
+            row,
+            col,
+          });
         }
-
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.48)';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(cellX + 0.5, tileY + 0.5, cellW - 1, tileH - 1);
-
-        cells.push({
-          panelNumber,
-          timestampSec: ts,
-          timestampLabel,
-          row,
-          col,
-        });
 
         frameOptions.onProgress?.(
           Math.round(((sheetIdx * cellsPerSheet + i + 1) / timestamps.length) * 100)
         );
       }
 
-      const dataUrl = canvas.toDataURL('image/jpeg', quality);
+      if (cells.length === 0) {
+        continue;
+      }
+
+      const actualUsedRows = Math.max(1, Math.min(rows, Math.ceil(cells.length / cols)));
+      const dataUrl = encodeCanvasToJpegUnderLimit(canvas, quality);
       if (dataUrl.startsWith('data:image/jpeg;base64,')) {
         const sheet: VisionContactSheet = {
           sheetIndex: sheetIdx,
@@ -1010,13 +1057,13 @@ export async function streamExtractVisionContactSheets(
           width: sheetW,
           height: sheetH,
           gridCols: cols,
-          gridRows: usedRows,
+          gridRows: actualUsedRows,
           cellWidth: cellW,
           cellHeight: cellH,
           headerHeight: headerH,
           aspectMode,
-          startSec: tsSlice[0],
-          endSec: tsSlice[tsSlice.length - 1],
+          startSec: cells[0].timestampSec,
+          endSec: cells[cells.length - 1].timestampSec,
           cells,
         };
         producedSheets++;

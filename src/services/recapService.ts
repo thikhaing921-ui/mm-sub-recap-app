@@ -1345,14 +1345,19 @@ export async function generateRecapScriptStream(
       }
     );
 
+    const ocrTooManyFailed =
+      ocrResult.contactSheetsCount > 0 &&
+      (ocrResult.succeededSheets === 0 ||
+        ocrResult.failedSheets / ocrResult.contactSheetsCount > 0.3);
+
     effectiveVisualOcrSegments = ocrResult.visualOcrSegments;
-    masterUnifiedVisionDone = true;
+    masterUnifiedVisionDone = !ocrTooManyFailed;
 
     options.onUpdateMasterCache?.(
       {
         visualOcrSegments: ocrResult.visualOcrSegments,
-        visualOcrScanned: true,
-        visualLastScannedSec: undefined,
+        visualOcrScanned: !ocrTooManyFailed,
+        ...(!ocrTooManyFailed ? { visualLastScannedSec: undefined } : {}),
         ...(ocrResult.visualSceneLog
           ? {
               visualSceneLog: ocrResult.visualSceneLog,

@@ -468,10 +468,10 @@ export function useSubtitlePipeline({
         typeof masterAnalysisCache.visualLastScannedSec === 'number' &&
         masterAnalysisCache.visualLastScannedSec > 0;
       const alreadyCompletedVisualOcr =
+        resumeMode &&
         !hasPartialMasterVisionResume &&
         (Boolean(checkpoint.visualOcrCompleted) ||
-          (resumeMode &&
-            currentSegments.some((s) => s.source === 'visual_ocr' || Boolean(s.isVisualOcr))));
+          currentSegments.some((s) => s.source === 'visual_ocr' || Boolean(s.isVisualOcr)));
       const needsStage2B = Boolean(settings.enableVisionOcr) && !alreadyCompletedVisualOcr;
 
       if (needsStage2A || needsStage2B) {
@@ -806,6 +806,8 @@ export function useSubtitlePipeline({
           fromMasterCache?: boolean;
         }
 
+        let latestPartialVisionCaptions: VisualOcrCaption[] = [];
+
         const runStage2BVisionOcr = async (
           audioGuideSegments: SubtitleSegment[]
         ): Promise<Stage2BVisionOutcome> => {
@@ -814,12 +816,15 @@ export function useSubtitlePipeline({
           }
 
           // SLICE 3 MASTER CACHE HIT — STAGE 2B (UNIFIED VISION OCR & SCENE LOG):
+          // On a fresh Generate run (`!resumeMode`), only reuse cache if it actually contains >0 OCR segments
+          // (prevents an old empty scan from permanently locking out GitHub Vision OCR).
+          const cachedOcrSegs = masterAnalysisCache?.visualOcrSegments || [];
           if (
             currentFingerprint &&
             masterAnalysisCache?.videoFingerprint === currentFingerprint &&
-            masterAnalysisCache.visualOcrScanned
+            masterAnalysisCache.visualOcrScanned &&
+            (resumeMode || cachedOcrSegs.length > 0)
           ) {
-            const cachedOcrSegs = masterAnalysisCache.visualOcrSegments || [];
             const cachedCaptions = segmentsToVisualOcrCaptions(cachedOcrSegs);
             if (masterAnalysisCache.visualSceneLog) {
               activeVisualSceneLog = masterAnalysisCache.visualSceneLog;
@@ -916,6 +921,7 @@ export function useSubtitlePipeline({
                 existingCaptions: resumeExistingCaptions,
                 existingSceneLog: resumeExistingSceneLog,
                 onSheetCompleted: (partial) => {
+                  latestPartialVisionCaptions = partial.captions;
                   if (partial.visualSceneLog) {
                     activeVisualSceneLog = partial.visualSceneLog;
                   }
@@ -993,26 +999,32 @@ export function useSubtitlePipeline({
               activeVisualSceneLog = ocrResult.visualSceneLog;
             }
 
+            const failedRatio =
+              ocrResult.contactSheetsCount > 0
+                ? ocrResult.failedSheets / ocrResult.contactSheetsCount
+                : 0;
             const allSheetsFailed =
               ocrResult.contactSheetsCount > 0 && ocrResult.succeededSheets === 0;
+            const tooManySheetsFailed =
+              ocrResult.contactSheetsCount > 0 && (allSheetsFailed || failedRatio > 0.3);
 
             stage2BPct = 100;
-            stage2BSubText = allSheetsFailed
-              ? `0/${ocrResult.contactSheetsCount} Vision sheets succeeded`
+            stage2BSubText = tooManySheetsFailed
+              ? `${ocrResult.succeededSheets}/${ocrResult.contactSheetsCount} Vision sheets succeeded (Failed: ${ocrResult.failedSheets})`
               : `${ocrResult.captions.length} visual captions + scene log`;
             emitStage2Progress();
 
-            if (allSheetsFailed) {
+            if (tooManySheetsFailed) {
               appendLog(
                 'Vision OCR',
                 settings.uiLanguage === 'my'
-                  ? `[Vision OCR] ဖန်သားပြင်စာတန်းဖတ်ခြင်း (OCR) sheet ${ocrResult.contactSheetsCount} ခုစလုံး မအောင်မြင်ပါ — API Key/Quota ကို စစ်ဆေးပြီး Resume ဖြင့် ပြန်ဖတ်နိုင်ပါသည်။`
-                  : `[Vision OCR] All ${ocrResult.contactSheetsCount} contact sheet(s) failed across Vision providers — keeping visualOcrCompleted=false so Resume can retry.`,
+                  ? `Vision OCR ပြီးစီး (မပြည့်စုံပါ): ${ocrResult.succeededSheets}/${ocrResult.contactSheetsCount} sheets အောင်မြင်, Floating captions ${ocrResult.captions.length} ခု တွေ့ရှိ (Failed: ${ocrResult.failedSheets} > 30%) — visualOcrCompleted=false ထားရှိထားသဖြင့် Resume ဖြင့် ဆက်ဖတ်နိုင်ပါသည်။`
+                  : `[Vision OCR] Incomplete (${ocrResult.succeededSheets}/${ocrResult.contactSheetsCount} sheets succeeded, Failed: ${ocrResult.failedSheets} > 30%) — found ${ocrResult.captions.length} caption(s); keeping visualOcrCompleted=false so Resume can finish remaining sheets.`,
                 'warn'
               );
               return {
                 completed: false,
-                captions: [],
+                captions: ocrResult.captions,
                 ocrResult,
               };
             }
@@ -1033,7 +1045,7 @@ export function useSubtitlePipeline({
             }
             appendLog(
               'Vision OCR',
-              `[Vision OCR] Stage 2B skipped due to error (${vMsg}) — proceeding to Stage 3 with spoken transcript.`,
+              `[Vision OCR] အမှားကြောင့် Stage 2B ကျော်လွန်ခဲ့သည် (${vMsg}) — Audio transcript ဖြင့် Stage 3 ဆက်လက်လုပ်ဆောင်ပါမည်။`,
               'warn'
             );
             stage2BPct = 100;
@@ -1043,7 +1055,7 @@ export function useSubtitlePipeline({
 
         try {
           // Run Stage 2A Audio STT first (fast ~3-6s via Groq Whisper), then feed audioSegments
-          // into Stage 2B Audio-Guided 6-Panel Unified Master Vision (1.5s silent / 2.0s dialogue).
+          // into Stage 2B Audio-Guided 4-Panel Unified Master Vision (1.5s silent / 2.0s dialogue).
           const [audioSettled] = await Promise.allSettled([runStage2AAudioStt()]);
           if (audioSettled.status === 'rejected') {
             throw audioSettled.reason;
@@ -1072,11 +1084,15 @@ export function useSubtitlePipeline({
               vErrMsg.includes('STAGE_POOL_EXHAUSTED') ||
               vErrMsg.includes('GATEWAY_HTML_ERROR')
             ) {
-              // Preserve completed Stage 2A audio segments in checkpoint before pausing for Stage 2B Vision pause/exhaustion
-              // (Partial Stage 2B sheets are already persisted incrementally in masterAnalysisCache!)
+              // Preserve completed Stage 2A audio segments + any partial Vision OCR captions read before pause/exhaustion
               if (completedAudioSegs.length > 0) {
-                setSegments(completedAudioSegs);
-                saveTranscriptBackupToLocalStorage(completedAudioSegs, activeBaseName);
+                const savedSegmentsOnPause =
+                  latestPartialVisionCaptions.length > 0
+                    ? mergeAudioAndVisualDialogue(completedAudioSegs, latestPartialVisionCaptions)
+                        .mergedSegments
+                    : completedAudioSegs;
+                setSegments(savedSegmentsOnPause);
+                saveTranscriptBackupToLocalStorage(savedSegmentsOnPause, activeBaseName);
               }
               setCheckpoint((prev) => ({
                 ...prev,
@@ -1100,34 +1116,34 @@ export function useSubtitlePipeline({
               ? visionSettled.value
               : { completed: false, captions: [], ocrResult: null };
 
-          if (visionStageResult.completed) {
-            if (visionStageResult.ocrResult) {
-              if (visionStageResult.ocrResult.visualSceneLog) {
-                activeVisualSceneLog = visionStageResult.ocrResult.visualSceneLog;
-              }
-              if (
-                !visionStageResult.fromMasterCache &&
-                currentFingerprint &&
-                onUpdateMasterCache
-              ) {
-                onUpdateMasterCache(
-                  {
-                    videoFingerprint: currentFingerprint,
-                    videoName: targetMediaForCache?.name || activeBaseName,
-                    visualOcrSegments: visionStageResult.ocrResult.visualOcrSegments,
-                    visualOcrScanned: true,
-                    visualLastScannedSec: undefined,
-                    ...(visionStageResult.ocrResult.visualSceneLog
-                      ? {
-                          visualSceneLog: visionStageResult.ocrResult.visualSceneLog,
-                          visualSceneLogMode: 'unified_ocr_6panel',
-                        }
-                      : {}),
-                  },
-                  targetMediaForCache
-                );
-              }
+          if (visionStageResult.ocrResult) {
+            if (visionStageResult.ocrResult.visualSceneLog) {
+              activeVisualSceneLog = visionStageResult.ocrResult.visualSceneLog;
+            }
+            if (
+              !visionStageResult.fromMasterCache &&
+              currentFingerprint &&
+              onUpdateMasterCache
+            ) {
+              onUpdateMasterCache(
+                {
+                  videoFingerprint: currentFingerprint,
+                  videoName: targetMediaForCache?.name || activeBaseName,
+                  visualOcrSegments: visionStageResult.ocrResult.visualOcrSegments,
+                  visualOcrScanned: visionStageResult.completed,
+                  ...(visionStageResult.completed ? { visualLastScannedSec: undefined } : {}),
+                  ...(visionStageResult.ocrResult.visualSceneLog
+                    ? {
+                        visualSceneLog: visionStageResult.ocrResult.visualSceneLog,
+                        visualSceneLogMode: 'unified_ocr_6panel',
+                      }
+                    : {}),
+                },
+                targetMediaForCache
+              );
+            }
 
+            if (visionStageResult.captions.length > 0 || visionStageResult.completed) {
               const mergeRes = mergeAudioAndVisualDialogue(
                 currentSegments,
                 visionStageResult.captions
@@ -1137,7 +1153,7 @@ export function useSubtitlePipeline({
               saveTranscriptBackupToLocalStorage(currentSegments, activeBaseName);
 
               const ocrResult = visionStageResult.ocrResult;
-              if (!visionStageResult.fromMasterCache) {
+              if (!visionStageResult.fromMasterCache && visionStageResult.completed) {
                 const providerLabel =
                   ocrResult.providerUsed === 'groq'
                     ? 'Groq Vision'
@@ -1153,16 +1169,36 @@ export function useSubtitlePipeline({
 
                 appendLog(
                   'Vision OCR',
-                  `[1-Pass Unified Master Vision] Scanned ${ocrResult.scannedFrames} adaptive frames in ${ocrResult.contactSheetsCount} sharp 6-panel contact sheet(s) via ${providerLabel} (${modelsLabel}) -> Found ${mergeRes.keptVisualCount} distinct spatial captions (${mergeRes.discardedDuplicatesCount} duplicates filtered) + story scene log ready for Stage 3 & Recap.`,
+                  `Vision OCR ပြီးစီး: ${ocrResult.succeededSheets}/${ocrResult.contactSheetsCount} sheets အောင်မြင်, Floating captions ${mergeRes.keptVisualCount} ခု တွေ့ရှိ (Failed: ${ocrResult.failedSheets} · Filtered duplicates: ${mergeRes.discardedDuplicatesCount} · ${providerLabel} [${modelsLabel}])`,
                   mergeRes.keptVisualCount > 0 ? 'success' : 'info'
                 );
               }
 
               // Auto-align Blur Box to the detected burned-in subtitle coordinates from Vision OCR
               applyAutoBlurFromOcr(visionStageResult.captions);
+              if (mergeRes.keptVisualCount > 0 && onChangeOverlayStyle) {
+                onChangeOverlayStyle((prev) =>
+                  prev.showVisualCaptions === false ? { ...prev, showVisualCaptions: true } : prev
+                );
+              }
             }
+          } else if (latestPartialVisionCaptions.length > 0) {
+            const partialMergeRes = mergeAudioAndVisualDialogue(
+              currentSegments,
+              latestPartialVisionCaptions
+            );
+            currentSegments = partialMergeRes.mergedSegments;
+            setSegments(currentSegments);
+            saveTranscriptBackupToLocalStorage(currentSegments, activeBaseName);
+            if (partialMergeRes.keptVisualCount > 0 && onChangeOverlayStyle) {
+              onChangeOverlayStyle((prev) =>
+                prev.showVisualCaptions === false ? { ...prev, showVisualCaptions: true } : prev
+              );
+            }
+          }
 
-            // Persist explicit visualOcrCompleted=true (even when 0 captions found) so Resume never re-scans
+          if (visionStageResult.completed) {
+            // Persist explicit visualOcrCompleted=true ONLY when scan succeeded cleanly (<=30% failure)
             setCheckpoint((prev) => ({
               ...prev,
               stage2Completed: true,
@@ -2078,6 +2114,17 @@ export function useSubtitlePipeline({
       return;
     }
 
+    // 1.5 If Vision OCR is enabled and was not completed yet (e.g. paused/incomplete Stage 2B),
+    // resume via executePipeline(true) so Stage 2B completes before Stage 3 translation.
+    if (
+      settings.enableVisionOcr &&
+      !checkpoint.visualOcrCompleted &&
+      (hasPartialVisionOcrResume || checkpoint.stage2Completed)
+    ) {
+      void executePipeline(true);
+      return;
+    }
+
     // 2. If transcript segments exist and Stage 2 is done (or imported .srt), resume Stage 3 precisely where it stopped
     if (
       segments.length > 0 &&
@@ -2615,9 +2662,9 @@ export function useSubtitlePipeline({
             percent: 25 + Math.round(ocrPct * 0.45),
             currentTask:
               settings.uiLanguage === 'my'
-                ? 'အဆင့် ၂B: 6-Panel Unified Master Vision (OCR + Scene Log) ဖတ်နေသည်...'
-                : 'Stage 2B: Scanning 6-Panel Contact Sheets (Spatial OCR + Scene Log)...',
-            subProgressText: subText || `6-Panel Unified Vision: ${ocrPct}%`,
+                ? 'အဆင့် ၂B: 4-Panel Unified Master Vision (OCR + Scene Log) ဖတ်နေသည်...'
+                : 'Stage 2B: Scanning 4-Panel Contact Sheets (Spatial OCR + Scene Log)...',
+            subProgressText: subText || `4-Panel Unified Vision: ${ocrPct}%`,
           });
         },
       });
@@ -2625,6 +2672,11 @@ export function useSubtitlePipeline({
       if (abortRef.current || visionController.signal.aborted) {
         throw new Error('PIPELINE_PAUSED_BY_USER');
       }
+
+      const standaloneTooManyFailed =
+        ocrResult.contactSheetsCount > 0 &&
+        (ocrResult.succeededSheets === 0 ||
+          ocrResult.failedSheets / ocrResult.contactSheetsCount > 0.3);
 
       const baseAudioSegments = segments.filter(
         (s) => !(s.source === 'visual_ocr' || s.isVisualOcr)
@@ -2640,8 +2692,8 @@ export function useSubtitlePipeline({
             videoFingerprint: visionFingerprint,
             videoName: visionVideoSource.name,
             visualOcrSegments: ocrResult.visualOcrSegments,
-            visualOcrScanned: true,
-            visualLastScannedSec: undefined,
+            visualOcrScanned: !standaloneTooManyFailed,
+            ...(!standaloneTooManyFailed ? { visualLastScannedSec: undefined } : {}),
             ...(ocrResult.visualSceneLog
               ? {
                   visualSceneLog: ocrResult.visualSceneLog,
@@ -2655,16 +2707,23 @@ export function useSubtitlePipeline({
 
       appendLog(
         'Vision OCR',
-        `[Standalone 1-Pass Unified Vision] Found ${mergeRes.keptVisualCount} distinct spatial captions (${mergeRes.discardedDuplicatesCount} duplicates filtered) merged with ${mergeRes.audioCount} spoken lines + scene log cached for Recap.`,
-        mergeRes.keptVisualCount > 0 ? 'success' : 'info'
+        standaloneTooManyFailed
+          ? `Vision OCR ပြီးစီး (မပြည့်စုံပါ): ${ocrResult.succeededSheets}/${ocrResult.contactSheetsCount} sheets အောင်မြင်, Floating captions ${mergeRes.keptVisualCount} ခု တွေ့ရှိ (Failed: ${ocrResult.failedSheets} > 30% — Resume ဖြင့် ဆက်ဖတ်နိုင်ပါသည်)`
+          : `Vision OCR ပြီးစီး: ${ocrResult.succeededSheets}/${ocrResult.contactSheetsCount} sheets အောင်မြင်, Floating captions ${mergeRes.keptVisualCount} ခု တွေ့ရှိ (Failed: ${ocrResult.failedSheets} · Filtered duplicates: ${mergeRes.discardedDuplicatesCount})`,
+        standaloneTooManyFailed ? 'warn' : mergeRes.keptVisualCount > 0 ? 'success' : 'info'
       );
 
       // Auto-align Blur Box to the detected burned-in subtitle coordinates from Vision OCR
       applyAutoBlurFromOcr(ocrResult.captions);
+      if (mergeRes.keptVisualCount > 0 && onChangeOverlayStyle) {
+        onChangeOverlayStyle((prev) =>
+          prev.showVisualCaptions === false ? { ...prev, showVisualCaptions: true } : prev
+        );
+      }
 
       setCheckpoint((prev) => ({
         ...prev,
-        visualOcrCompleted: true,
+        visualOcrCompleted: !standaloneTooManyFailed,
         lastUpdatedAt: new Date().toISOString(),
       }));
 

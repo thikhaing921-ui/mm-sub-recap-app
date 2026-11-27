@@ -2982,16 +2982,24 @@ function buildAssScriptForNativeFfmpeg(
   const endWindow = startOffset + renderDuration;
 
   const formatLineForAss = (rawLine: string, isSecondary: boolean): string => {
-    const cleaned = rawLine.replace(/\r?\n/g, ' ').trim();
-    if (!cleaned) return '';
-    if (useCustomStyling && srtStylingConfig) {
-      const styled = applySrtStylingToText(cleaned, srtStylingConfig, {
-        isSecondaryLanguage: isSecondary,
-        forceSyntax: 'srt_html',
-      }).text;
-      return convertStyledLineToAssOverrides(styled, 'srt_html');
-    }
-    return cleaned.replace(/[{}]/g, '');
+    const subLines = rawLine
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (subLines.length === 0) return '';
+    return subLines
+      .map((cleaned) => {
+        if (useCustomStyling && srtStylingConfig) {
+          const styled = applySrtStylingToText(cleaned, srtStylingConfig, {
+            isSecondaryLanguage: isSecondary,
+            forceSyntax: 'srt_html',
+          }).text;
+          return convertStyledLineToAssOverrides(styled, 'srt_html');
+        }
+        return cleaned.replace(/[{}]/g, '');
+      })
+      .filter(Boolean)
+      .join('\\N');
   };
 
   for (const seg of paged) {

@@ -434,14 +434,19 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
   const secondaryShortLabelEn = isEnglishSource ? 'Chinese (中文)' : 'English';
   const bilingualTag = isEnglishSource ? 'MY+ZH' : 'MY+EN';
 
-  // Track 2 Floating Visual Captions (active at playback time, or selected visual_ocr row when paused)
+  // Track 2 Floating Visual Captions (active at playback time, selected visual_ocr row, or first OCR preview when paused at t≈0)
+  const firstVisualOcrSegment = allVisualOcrSegments[0] ?? null;
+
   const displayedVisualSegments = useMemo(() => {
     if (activeVisualSegments.length > 0) return activeVisualSegments;
     if (!isPlaying && selectedSegment && isVisualOcrSegment(selectedSegment)) {
       return [selectedSegment];
     }
+    if (!isPlaying && currentTime <= 0.25 && !selectedSegment && firstVisualOcrSegment) {
+      return [firstVisualOcrSegment];
+    }
     return [];
-  }, [activeVisualSegments, isPlaying, selectedSegment]);
+  }, [activeVisualSegments, isPlaying, selectedSegment, currentTime, firstVisualOcrSegment]);
 
   const activeVisualCaptions = useMemo(
     () =>
@@ -468,10 +473,18 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
 
   const showBottomAudioOverlay = useMemo(() => {
     if (activeAudioSegment) return true;
-    if (displayedVisualSegments.length > 0) return false;
+    const isInitialPausedPreview = !isPlaying && currentTime <= 0.25 && !selectedSegment;
+    if (displayedVisualSegments.length > 0 && !isInitialPausedPreview) return false;
     if (isPlaying && segments.length > 0) return false;
     return true;
-  }, [activeAudioSegment, displayedVisualSegments.length, isPlaying, segments.length]);
+  }, [
+    activeAudioSegment,
+    displayedVisualSegments.length,
+    isPlaying,
+    currentTime,
+    selectedSegment,
+    segments.length,
+  ]);
 
   const displayedOverlaySegment = useMemo(() => {
     if (activeAudioSegment) return activeAudioSegment;

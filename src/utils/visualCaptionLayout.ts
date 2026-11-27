@@ -3,12 +3,12 @@ import { SubtitleSegment } from '../types/subtitle';
 export const VISUAL_CAPTION_DEFAULT_X_PCT = 50;
 export const VISUAL_CAPTION_DEFAULT_Y_PCT = 22;
 
-export const VISUAL_CAPTION_MIN_X_PCT = 16;
-export const VISUAL_CAPTION_MAX_X_PCT = 84;
+export const VISUAL_CAPTION_MIN_X_PCT = 8;
+export const VISUAL_CAPTION_MAX_X_PCT = 92;
 
 // Strictly above the bottom audio subtitle zone (typically 76%–92%) for zero collision
-export const VISUAL_CAPTION_MIN_Y_PCT = 10;
-export const VISUAL_CAPTION_MAX_Y_PCT = 72;
+export const VISUAL_CAPTION_MIN_Y_PCT = 6;
+export const VISUAL_CAPTION_MAX_Y_PCT = 75;
 
 export const VISUAL_CAPTION_FONT_SCALE = 0.86;
 export const VISUAL_CAPTION_MAX_WIDTH_RATIO = 0.68;

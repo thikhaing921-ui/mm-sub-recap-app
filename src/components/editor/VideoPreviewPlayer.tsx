@@ -40,6 +40,56 @@ import {
   applySrtStylingToText,
   parseStyledLineToSpans,
 } from '../../utils/srtStyling';
+
+function stripStrayInlineSrtTags(rawText: string): string {
+  return rawText.replace(/<\/?(?:b|i|u|font)(?:\s+[^>]*)?>/gi, '');
+}
+
+function renderStyledPreviewOverlayText(
+  rawText: string,
+  srtStylingConfig?: SrtStylingConfig,
+  isSecondary = false
+): React.ReactNode {
+  if (!rawText) return rawText;
+  const isLiveCustomStyleActive = Boolean(
+    srtStylingConfig?.enabled && srtStylingConfig?.applyToVideoPreviewAndRender
+  );
+  if (!isLiveCustomStyleActive || !srtStylingConfig) {
+    return stripStrayInlineSrtTags(rawText);
+  }
+  const styledHtml = applySrtStylingToText(rawText, srtStylingConfig, {
+    isSecondaryLanguage: isSecondary,
+    forceSyntax: 'srt_html',
+  }).text;
+  const lines = styledHtml.split('\n');
+  return lines.map((line, lineIdx) => {
+    const spans = parseStyledLineToSpans(line, 'srt_html');
+    return (
+      <React.Fragment key={lineIdx}>
+        {lineIdx > 0 && <br />}
+        {spans.length === 0
+          ? stripStrayInlineSrtTags(line)
+          : spans.map((sp, spIdx) => {
+              const colorClass = sp.colorHex
+                ? COLOR_HEX_TO_TEXT_CLASS[sp.colorHex.toLowerCase()] || 'text-amber-300'
+                : '';
+              return (
+                <span
+                  key={spIdx}
+                  className={`${sp.bold ? 'font-extrabold' : ''} ${
+                    sp.italic ? 'italic' : ''
+                  } ${
+                    sp.underline ? 'underline underline-offset-2' : ''
+                  } ${colorClass}`}
+                >
+                  {sp.text}
+                </span>
+              );
+            })}
+      </React.Fragment>
+    );
+  });
+}
 import {
   BG_OPACITY_CLASSES,
   BLUR_STRENGTH_CLASSES,
@@ -1081,47 +1131,8 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
               >
                 <div className="space-y-[0.8cqmin]">
                 {(() => {
-                  const isLiveCustomStyleActive = Boolean(
-                    srtStylingConfig?.enabled && srtStylingConfig?.applyToVideoPreviewAndRender
-                  );
-                  const renderOverlayText = (rawText: string, isSecondary = false) => {
-                    if (!rawText || !isLiveCustomStyleActive || !srtStylingConfig) {
-                      return rawText;
-                    }
-                    const styledHtml = applySrtStylingToText(rawText, srtStylingConfig, {
-                      isSecondaryLanguage: isSecondary,
-                      forceSyntax: 'srt_html',
-                    }).text;
-                    const lines = styledHtml.split('\n');
-                    return lines.map((line, lineIdx) => {
-                      const spans = parseStyledLineToSpans(line, 'srt_html');
-                      return (
-                        <React.Fragment key={lineIdx}>
-                          {lineIdx > 0 && <br />}
-                          {spans.length === 0
-                            ? line
-                            : spans.map((sp, spIdx) => {
-                                const colorClass = sp.colorHex
-                                  ? COLOR_HEX_TO_TEXT_CLASS[sp.colorHex.toLowerCase()] ||
-                                    'text-amber-300'
-                                  : '';
-                                return (
-                                  <span
-                                    key={spIdx}
-                                    className={`${sp.bold ? 'font-extrabold' : ''} ${
-                                      sp.italic ? 'italic' : ''
-                                    } ${
-                                      sp.underline ? 'underline underline-offset-2' : ''
-                                    } ${colorClass}`}
-                                  >
-                                    {sp.text}
-                                  </span>
-                                );
-                              })}
-                        </React.Fragment>
-                      );
-                    });
-                  };
+                  const renderOverlayText = (rawText: string, isSecondary = false) =>
+                    renderStyledPreviewOverlayText(rawText, srtStylingConfig, isSecondary);
 
                   return (
                     <>
@@ -1238,7 +1249,19 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
                   <p
                     className={`${visualCaptionFontSizeClass} ${fontWeightClass} text-[#FEF9C3] font-myanmar leading-[1.38] whitespace-pre-line drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]`}
                   >
-                    {visualText}
+                    {overlayMode === 'bilingual' && item.secondary && item.myanmar ? (
+                      <>
+                        {renderStyledPreviewOverlayText(item.secondary, srtStylingConfig, true)}
+                        <br />
+                        {renderStyledPreviewOverlayText(item.myanmar, srtStylingConfig, false)}
+                      </>
+                    ) : (
+                      renderStyledPreviewOverlayText(
+                        visualText,
+                        srtStylingConfig,
+                        overlayMode === 'english' || !item.myanmar
+                      )
+                    )}
                   </p>
                 </div>
               );

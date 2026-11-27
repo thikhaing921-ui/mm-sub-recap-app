@@ -274,8 +274,10 @@ export function mergeAudioAndVisualDialogue(
   let discardedDuplicatesCount = 0;
 
   for (const vis of consolidatedVisuals) {
-    const windowStart = Math.max(0, vis.start - tolerance);
-    const windowEnd = vis.end + tolerance;
+    const isBottomSubtitleZone = typeof vis.yPct === 'number' && vis.yPct >= 76;
+    const zoneTolerance = isBottomSubtitleZone ? 1.2 : tolerance;
+    const windowStart = Math.max(0, vis.start - zoneTolerance);
+    const windowEnd = vis.end + zoneTolerance;
 
     const overlappingAudio = taggedAudio.filter(
       (a) => a.endTime >= windowStart && a.startTime <= windowEnd
@@ -283,19 +285,62 @@ export function mergeAudioAndVisualDialogue(
 
     let isDuplicate = false;
 
-    // 1. Check against each individual overlapping audio segment
-    for (const audioSeg of overlappingAudio) {
-      if (isVisualDuplicateOfAudioText(vis.text, audioSeg.originalText, threshold)) {
-        isDuplicate = true;
-        break;
-      }
-    }
+    if (isBottomSubtitleZone) {
+      // Bottom Subtitle Zone (yPct >= 76): treat as burned-in subtitle mirror ONLY when an
+      // overlapping audio segment within ±1.2s actually has matching/similar words (>= 0.30).
+      // Never blindly delete distinct on-screen narration, signs, or Whisper-missed lines!
+      if (overlappingAudio.length > 0) {
+        const hasLooseTextMatch =
+          overlappingAudio.some((audioSeg) =>
+            isVisualDuplicateOfAudioText(vis.text, audioSeg.originalText, 0.30)
+          ) ||
+          (overlappingAudio.length > 1 &&
+            isVisualDuplicateOfAudioText(
+              vis.text,
+              overlappingAudio.map((a) => a.originalText).join(' '),
+              0.30
+            ));
 
-    // 2. Also check against combined overlapping audio text (handles 1 visual caption spanning 2 short audio segments)
-    if (!isDuplicate && overlappingAudio.length > 1) {
-      const combinedAudioText = overlappingAudio.map((a) => a.originalText).join(' ');
-      if (isVisualDuplicateOfAudioText(vis.text, combinedAudioText, threshold)) {
-        isDuplicate = true;
+        if (hasLooseTextMatch) {
+          isDuplicate = true;
+        }
+      }
+    } else {
+      // Floating On-Screen Zone (yPct === undefined || yPct < 76): strict dedup ONLY —
+      // require tight timing overlap AND very high similarity (>= 0.88) before discarding.
+      const tightStart = Math.max(0, vis.start - 0.15);
+      const tightEnd = vis.end + 0.15;
+      const tightOverlappingAudio = overlappingAudio.filter(
+        (a) => a.endTime >= tightStart && a.startTime <= tightEnd
+      );
+      const strictThreshold = Math.max(0.88, threshold);
+
+      for (const audioSeg of tightOverlappingAudio) {
+        const normV = normalizeForSimilarity(vis.text);
+        const normA = normalizeForSimilarity(audioSeg.originalText);
+        if (
+          normV &&
+          normA &&
+          (normV === normA || computeCharBigramSimilarity(normV, normA) >= strictThreshold)
+        ) {
+          isDuplicate = true;
+          break;
+        }
+      }
+
+      if (!isDuplicate && tightOverlappingAudio.length > 1) {
+        const normV = normalizeForSimilarity(vis.text);
+        const normCombined = normalizeForSimilarity(
+          tightOverlappingAudio.map((a) => a.originalText).join(' ')
+        );
+        if (
+          normV &&
+          normCombined &&
+          (normV === normCombined ||
+            computeCharBigramSimilarity(normV, normCombined) >= strictThreshold)
+        ) {
+          isDuplicate = true;
+        }
       }
     }
 
