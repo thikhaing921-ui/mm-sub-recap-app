@@ -166,6 +166,10 @@ export function useSubtitlePipeline({
   const isBatchLoopActiveRef = useRef<boolean>(false);
   const abortRef = useRef<boolean>(false);
   const visionAbortControllerRef = useRef<AbortController | null>(null);
+  const activeProjectIdRef = useRef(activeProjectId);
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
   const t = UI_TEXT[settings.uiLanguage];
 
   const updateBatchQueueState = useCallback(
@@ -282,8 +286,12 @@ export function useSubtitlePipeline({
    * without wiping existing translated segments or pipeline checkpoints.
    */
   const handleAttachPreviewMediaFile = async (file: File) => {
+    const targetProjectId = activeProjectIdRef.current;
+    await saveMediaFileToIDB(file, targetProjectId);
+    if (activeProjectIdRef.current !== targetProjectId) {
+      return;
+    }
     setSelectedFile(file);
-    await saveMediaFileToIDB(file, activeProjectId);
     void handleRunAutoBlurDetection(file);
     appendLog(
       'Video Player',
@@ -1581,6 +1589,7 @@ export function useSubtitlePipeline({
       preserveExistingSubtitles?: boolean;
     }
   ) => {
+    const targetProjectId = activeProjectIdRef.current;
     if (options?.preserveExistingSubtitles && segments.length > 0) {
       if (options.customTitle?.trim()) {
         setBaseFileName(options.customTitle.trim());
@@ -1607,8 +1616,11 @@ export function useSubtitlePipeline({
       lastUpdatedAt: new Date().toISOString(),
     };
     setCheckpoint(freshCheckpoint);
-    await saveMediaFileToIDB(file, activeProjectId);
-    await saveAudioChunksToIDB([], activeProjectId);
+    await saveMediaFileToIDB(file, targetProjectId);
+    await saveAudioChunksToIDB([], targetProjectId);
+    if (activeProjectIdRef.current !== targetProjectId) {
+      return;
+    }
 
     // Automatically run zero-token AI Auto-Blur bounding box detection when a video file is loaded
     void handleRunAutoBlurDetection(file);

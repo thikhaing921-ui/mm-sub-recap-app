@@ -1516,6 +1516,9 @@ export function useWorkspacePersistence() {
     ) => {
       cancelPendingAutoSaveTimers();
       skipNextAutoSaveRef.current = true;
+      setSelectedFile(null);
+      setRenderedRecapFile(null);
+      setCachedAudioChunks([]);
       setActiveProjectId(target.id);
       setActiveProjectName(target.name);
       setBaseFileName(target.baseFileName || 'subtitles');

@@ -542,7 +542,7 @@ export async function fetchRemoteVideoSection(
   const saved = loadSavedUrlCookies();
   const activeBrowserCookie = params.cookiesFromBrowser ?? saved.cookiesFromBrowser;
   const companion = await detectLocalCompanionStatus(saved.companionUrl);
-  const apiBase = companion.mode === 'local_companion' ? companion.baseUrl : '';
+  const sectionApiBase = '';
   const effectiveBrowserCookie =
     companion.mode === 'local_companion' && activeBrowserCookie === 'none'
       ? 'chrome'
@@ -555,7 +555,7 @@ export async function fetchRemoteVideoSection(
     15
   );
 
-  const response = await fetch(`${apiBase}/api/media/fetch-section`, {
+  const response = await fetch(`${sectionApiBase}/api/media/fetch-section`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
@@ -593,7 +593,7 @@ export async function fetchRemoteVideoSection(
 
   const resolvedDownloadUrl = /^https?:\/\//i.test(data.mediaDownloadUrl)
     ? data.mediaDownloadUrl
-    : `${apiBase}${data.mediaDownloadUrl}`;
+    : `${sectionApiBase}${data.mediaDownloadUrl}`;
 
   params.onProgress?.(
     `Part ${params.partNumber}: Section MP4 (${(

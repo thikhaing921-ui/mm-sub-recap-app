@@ -660,6 +660,9 @@ export async function loadAudioChunksFromIDB(
   try {
     const db = await openStudioIndexedDB();
     const scopedKey = makeProjectChunksKey(projectId);
+    const cleanProjectId = (projectId || '').trim();
+    const allowLegacyChunksFallback =
+      cleanProjectId === '' || cleanProjectId === 'default';
     const chunks = await new Promise<ExtractedAudioChunk[]>((resolve, reject) => {
       const tx = db.transaction(STORE_CHUNKS, 'readonly');
       const store = tx.objectStore(STORE_CHUNKS);
@@ -669,7 +672,7 @@ export async function loadAudioChunksFromIDB(
           resolve(req.result as ExtractedAudioChunk[]);
           return;
         }
-        if (scopedKey !== LEGACY_AUDIO_CHUNKS_KEY) {
+        if (allowLegacyChunksFallback && scopedKey !== LEGACY_AUDIO_CHUNKS_KEY) {
           const fallbackReq = store.get(LEGACY_AUDIO_CHUNKS_KEY);
           fallbackReq.onsuccess = () =>
             resolve((fallbackReq.result as ExtractedAudioChunk[]) || []);
