@@ -237,6 +237,17 @@ export function getVideoFingerprint(file: File | null | undefined): string {
   return `${file.name}__${file.size}__${file.lastModified || 0}`;
 }
 
+export interface PromoKitResult {
+  hookTitles: string[];
+  coverHeadline: string;
+  facebookSynopsis: string;
+  tiktokCaption: string;
+  hashtags: string[];
+  bestCoverTimestampsSec: number[];
+  generatedAt: number;
+  sourceMode: 'subtitle' | 'recap';
+}
+
 export interface SavedProject {
   id: string;
   name: string;
@@ -259,6 +270,7 @@ export interface SavedProject {
   targetLanguage: TargetLanguageMode;
   slangMode: boolean;
   timingOffsetSeconds: number;
+  promoKit?: PromoKitResult | null;
 }
 
 export interface ProjectSummary {

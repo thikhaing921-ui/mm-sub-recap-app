@@ -17,11 +17,13 @@ import {
   OverlayDisplayMode,
   OverlayStyleConfig,
   PreviewSourceMode,
+  PromoKitResult,
   SrtStylingConfig,
   SubtitleSegment,
   TargetLanguageMode,
   UILanguage,
 } from '../types/subtitle';
+import { PromoKitPanel } from './PromoKitPanel';
 import {
   HardsubRenderPanel,
   LiveHardsubRenderStatus,
@@ -65,6 +67,11 @@ interface ExportModalProps {
   onOpenStyleHighlights?: () => void;
   onRenderStateChange?: (status: LiveHardsubRenderStatus) => void;
   previewSourceMode?: PreviewSourceMode;
+  promoKit?: PromoKitResult | null;
+  isGeneratingPromoKit?: boolean;
+  canGeneratePromoKit?: boolean;
+  onGeneratePromoKit?: () => void;
+  onRegeneratePromoKit?: () => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -100,6 +107,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onOpenStyleHighlights,
   onRenderStateChange,
   previewSourceMode = 'original',
+  promoKit = null,
+  isGeneratingPromoKit = false,
+  canGeneratePromoKit = false,
+  onGeneratePromoKit,
+  onRegeneratePromoKit,
 }) => {
   const isMy = uiLanguage === 'my';
   const [activeTab, setActiveTab] = useState<ExportModalTab>(initialTab);
@@ -414,6 +426,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </div>
 
               {/* Quick link to Text & Highlights styling */}
+              {onGeneratePromoKit && onRegeneratePromoKit && (
+                <PromoKitPanel
+                  uiLanguage={uiLanguage}
+                  promoKit={promoKit}
+                  isGenerating={isGeneratingPromoKit}
+                  canGenerate={canGeneratePromoKit}
+                  onGenerate={onGeneratePromoKit}
+                  onRegenerate={onRegeneratePromoKit}
+                />
+              )}
+
               {onOpenStyleHighlights && (
                 <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-950/70 border border-slate-800 text-[11px]">
                   <span className="text-slate-400 font-myanmar">

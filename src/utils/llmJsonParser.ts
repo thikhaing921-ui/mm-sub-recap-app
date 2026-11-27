@@ -78,3 +78,54 @@ export function parseJsonArrayFromLlmText<T = unknown>(rawText: string): T[] {
 
   throw new Error('LLM returned malformed JSON array output.');
 }
+
+/**
+ * Robust JSON object extractor for OpenAI-compatible LLM outputs (Groq, Gemini, etc.).
+ */
+export function parseJsonObjectFromLlmText<T extends Record<string, unknown> = Record<string, unknown>>(
+  rawText: string
+): T {
+  const cleaned = (rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const tryExtractObject = (parsed: unknown): T | null => {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as T;
+    }
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as Record<string, unknown>;
+      for (const key of ['result', 'data', 'payload', 'promo', 'promoKit']) {
+        const nested = obj[key];
+        if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+          return nested as T;
+        }
+      }
+    }
+    return null;
+  };
+
+  try {
+    const direct = JSON.parse(cleaned);
+    const extracted = tryExtractObject(direct);
+    if (extracted) return extracted;
+  } catch {
+    // brace slice below
+  }
+
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const sliced = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      const extracted = tryExtractObject(sliced);
+      if (extracted) return extracted;
+    } catch {
+      // fall through
+    }
+  }
+
+  throw new Error('LLM returned malformed JSON object output.');
+}

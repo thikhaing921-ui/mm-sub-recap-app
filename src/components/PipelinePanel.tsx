@@ -136,6 +136,7 @@ interface PipelinePanelProps {
   onDismissError?: () => void;
   onDownloadPrimarySrt?: () => void;
   onOpenExportSubtitles?: () => void;
+  onOpenPromoStudio?: () => void;
   platformLayout?: PlatformLayoutMode;
   onChangePlatformLayout?: (mode: PlatformLayoutMode) => void;
   hasMasterCacheReady?: boolean;
@@ -193,6 +194,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
   onDismissError,
   onDownloadPrimarySrt,
   onOpenExportSubtitles,
+  onOpenPromoStudio,
   platformLayout = 'auto',
   onChangePlatformLayout,
   hasMasterCacheReady = false,
@@ -1874,6 +1876,17 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
               </button>
             )}
           </div>
+        )}
+
+        {!isProcessing && onOpenPromoStudio && (
+          <button
+            type="button"
+            onClick={onOpenPromoStudio}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-fuchsia-950/40 hover:bg-fuchsia-900/50 text-fuchsia-200 border border-fuchsia-500/35 transition-colors cursor-pointer font-myanmar"
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <span>{uiLanguage === 'my' ? 'Promo & Cover Studio' : 'Promo & Cover Studio'}</span>
+          </button>
         )}
 
         {/* Slice 4: Master Cache Micro-Hint above Primary CTA */}

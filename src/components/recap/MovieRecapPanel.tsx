@@ -66,16 +66,11 @@ import {
   getCachedVisionSceneLogs,
   clearCachedVisionSceneLogs,
 } from '../../services/recapService';
-
-const LEGACY_RECAP_STORAGE_KEY = 'mm_sub_recap_studio_v1';
-const RECAP_PROJECT_STORAGE_PREFIX = 'mm_sub_recap_studio_v2_';
-
-function getRecapStorageKey(projectId?: string): string {
-  const cleanId = (projectId || '').trim();
-  return cleanId
-    ? `${RECAP_PROJECT_STORAGE_PREFIX}${cleanId}`
-    : LEGACY_RECAP_STORAGE_KEY;
-}
+import {
+  getRecapStorageKey,
+  LEGACY_RECAP_STORAGE_KEY,
+  RECAP_PROJECT_STORAGE_PREFIX,
+} from '../../utils/recapProjectStorage';
 
 interface PersistedRecapState {
   segments: RecapSegment[];

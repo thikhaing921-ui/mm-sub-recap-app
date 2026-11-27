@@ -8,6 +8,7 @@ import {
   OverlayStyleConfig,
   PipelineCheckpoint,
   PipelineProgress,
+  PromoKitResult,
   ProjectSourceLanguage,
   ProjectSummary,
   SavedProject,
@@ -56,6 +57,7 @@ export interface PersistedWorkspaceState {
   recapBurnedInSubtitles?: boolean;
   recapScriptSegments?: RecapSegment[];
   masterAnalysisCache?: MasterAnalysisCache;
+  promoKit?: PromoKitResult | null;
   progress: PipelineProgress;
   logs: LogEntry[];
   checkpoint: PipelineCheckpoint;
@@ -147,6 +149,16 @@ export function normalizeWorkspacePayload(
     ...(cleanMasterCache
       ? { masterAnalysisCache: cleanMasterCache }
       : { masterAnalysisCache: undefined }),
+    ...(state.promoKit
+      ? (() => {
+          const cleanPromo = sanitizePromoKitResult(
+            state.promoKit,
+            cleanMasterCache?.durationSec ??
+              Math.max(3, ...cleanSegments.map((s) => s.endTime || 0))
+          );
+          return cleanPromo ? { promoKit: cleanPromo } : { promoKit: undefined };
+        })()
+      : { promoKit: undefined }),
     logs: trimmedLogs,
   };
 }
@@ -909,6 +921,11 @@ export function createNewProject(
       Number.isFinite(partialSnapshot.timingOffsetSeconds)
         ? Number(partialSnapshot.timingOffsetSeconds.toFixed(3))
         : 0,
+    ...(partialSnapshot?.promoKit
+      ? {
+          promoKit: partialSnapshot.promoKit,
+        }
+      : {}),
   };
 }
 
@@ -983,6 +1000,10 @@ export async function saveProjectSnapshot(project: SavedProject): Promise<void> 
       timingOffsetSeconds: Number.isFinite(project.timingOffsetSeconds)
         ? Number(project.timingOffsetSeconds.toFixed(3))
         : 0,
+      ...(project.promoKit ? { promoKit: project.promoKit } : {}),
+      ...(project.recapScriptSegments?.length
+        ? { recapScriptSegments: project.recapScriptSegments }
+        : {}),
     };
 
     const db = await openStudioIndexedDB();
@@ -1072,6 +1093,102 @@ const VALID_GENRES: TranslationGenre[] = [
 
 const VALID_TARGET_LANGS: TargetLanguageMode[] = ['myanmar', 'english', 'bilingual'];
 
+function clampPromoTimestamp(sec: number, durationSec: number): number {
+  const maxSec = Math.max(2, durationSec - 1);
+  const minSec = 1;
+  if (!Number.isFinite(sec)) return minSec;
+  return Math.min(maxSec, Math.max(minSec, Math.round(sec * 10) / 10));
+}
+
+function defaultPromoCoverTimestamps(durationSec: number): number[] {
+  const d = Math.max(3, durationSec);
+  const t1 = clampPromoTimestamp(d * 0.35, d);
+  const t2 = clampPromoTimestamp(d * 0.55, d);
+  const t3 = clampPromoTimestamp(d * 0.75, d);
+  return [t1, t2, t3];
+}
+
+export function sanitizePromoKitResult(
+  raw: unknown,
+  durationSec: number,
+  fallbackSourceMode: 'subtitle' | 'recap' = 'subtitle'
+): PromoKitResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const d = Math.max(3, Number.isFinite(durationSec) ? durationSec : 120);
+
+  const hookTitles = (Array.isArray(o.hookTitles) ? o.hookTitles : [])
+    .map((t) => String(t ?? '').trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  while (hookTitles.length < 3) {
+    hookTitles.push(`ဇာတ်လမ်းအနှစ်ချုပ် — အပိုင်း ${hookTitles.length + 1}`);
+  }
+
+  const coverHeadline = String(o.coverHeadline ?? o.cover_headline ?? '').trim() || 'မင်းမကျမှန်မယ်နဲ့';
+  const facebookSynopsis = String(o.facebookSynopsis ?? o.facebook_synopsis ?? '').trim();
+  const tiktokCaption = String(o.tiktokCaption ?? o.tiktok_caption ?? '').trim();
+
+  const hashtags = (Array.isArray(o.hashtags) ? o.hashtags : [])
+    .map((t) => {
+      const tag = String(t ?? '').trim();
+      if (!tag) return '';
+      return tag.startsWith('#') ? tag : `#${tag}`;
+    })
+    .filter(Boolean)
+    .slice(0, 8);
+  while (hashtags.length < 5) {
+    hashtags.push(hashtags.length % 2 === 0 ? '#MovieRecap' : '#မြန်မာ');
+  }
+
+  const rawTs = Array.isArray(o.bestCoverTimestampsSec)
+    ? o.bestCoverTimestampsSec
+    : Array.isArray(o.best_cover_timestamps_sec)
+    ? o.best_cover_timestamps_sec
+    : [];
+  const seen = new Set<number>();
+  const bestCoverTimestampsSec: number[] = [];
+  for (const item of rawTs) {
+    const v = clampPromoTimestamp(Number(item), d);
+    if (!seen.has(v)) {
+      seen.add(v);
+      bestCoverTimestampsSec.push(v);
+    }
+    if (bestCoverTimestampsSec.length >= 3) break;
+  }
+  const defaults = defaultPromoCoverTimestamps(d);
+  for (const fallback of defaults) {
+    if (bestCoverTimestampsSec.length >= 3) break;
+    if (!seen.has(fallback)) {
+      seen.add(fallback);
+      bestCoverTimestampsSec.push(fallback);
+    }
+  }
+  bestCoverTimestampsSec.sort((a, b) => a - b);
+
+  const sourceRaw = String(o.sourceMode ?? o.source_mode ?? '').toLowerCase();
+  const sourceMode: 'subtitle' | 'recap' =
+    sourceRaw === 'recap' || sourceRaw === 'subtitle' ? sourceRaw : fallbackSourceMode;
+
+  if (!facebookSynopsis && !tiktokCaption && hookTitles.every((h) => h.includes('အပိုင်း'))) {
+    return null;
+  }
+
+  return {
+    hookTitles,
+    coverHeadline,
+    facebookSynopsis: facebookSynopsis || 'ဒီဇာတ်လမ်းရဲ့ အစပိုင်းကို မရေးချင်ပေမဲ့ နောက်ဆက်တွဲက တကယ်ကို မဲထိုးစရာပါ…',
+    tiktokCaption: tiktokCaption || 'ဒီဇာတ်က ဒီလောက်တောင် ပြင်းထန်လို့လား? 🔥\nလက်မခါးရင်မှ မကြည့်နဲ့နော်။',
+    hashtags,
+    bestCoverTimestampsSec,
+    generatedAt:
+      typeof o.generatedAt === 'number' && Number.isFinite(o.generatedAt)
+        ? o.generatedAt
+        : Date.now(),
+    sourceMode,
+  };
+}
+
 /**
  * `.mmproj` has no video blob — normalize checkpoint so import never advertises
  * mid-pipeline Whisper/FFmpeg resume without local media/chunks.
@@ -1137,6 +1254,7 @@ export function buildMmprojPayload(
     ...(cleanMasterAnalysisCache
       ? { masterAnalysisCache: cleanMasterAnalysisCache }
       : { masterAnalysisCache: undefined }),
+    ...(project.promoKit ? { promoKit: project.promoKit } : { promoKit: undefined }),
     segmentCount: cleanSegments.length,
     updatedAt: Date.now(),
   };
@@ -1282,6 +1400,16 @@ export function parseMmprojFile(rawText: string): {
     ? (p.recapScriptSegments as RecapSegment[])
     : undefined;
   const sanitizedMasterAnalysisCache = sanitizeMasterAnalysisCache(p.masterAnalysisCache);
+  const importDurationHint =
+    sanitizedMasterAnalysisCache?.durationSec ??
+    Math.max(
+      3,
+      ...sanitizedSegments.map((s) => (Number.isFinite(s.endTime) ? s.endTime : 0))
+    );
+  const sanitizedPromoKit =
+    p.promoKit != null
+      ? sanitizePromoKitResult(p.promoKit, importDurationHint, 'subtitle')
+      : undefined;
 
   const project: SavedProject = createNewProject(projectName, {
     id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : generateProjectId(),
@@ -1316,6 +1444,7 @@ export function parseMmprojFile(rawText: string): {
       typeof p.timingOffsetSeconds === 'number' && Number.isFinite(p.timingOffsetSeconds)
         ? Number(p.timingOffsetSeconds.toFixed(3))
         : 0,
+    ...(sanitizedPromoKit ? { promoKit: sanitizedPromoKit } : {}),
   });
 
   let glossaryProfile: SeriesProfile | undefined;

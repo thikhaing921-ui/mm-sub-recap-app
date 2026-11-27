@@ -129,6 +129,10 @@ export default function App() {
     handleSaveSettings,
     handleClearKeys,
     handleClearSavedSession,
+    promoKit,
+    isGeneratingPromoKit,
+    canGeneratePromoKit,
+    handleGeneratePromoKit,
   } = useWorkspacePersistence();
 
   const {
@@ -1365,6 +1369,7 @@ export default function App() {
                   hasMasterCacheReady={hasMasterCacheReady}
                   onDownloadPrimarySrt={handlePrimaryDownloadSrt}
                   onOpenExportSubtitles={() => openExportModal('subtitles')}
+                  onOpenPromoStudio={() => openExportModal('subtitles')}
                   onDismissError={() =>
                     setProgress((prev) => ({
                       ...prev,
@@ -1596,6 +1601,20 @@ export default function App() {
           setIsLeftSlideOpen(true);
         }}
         onRenderStateChange={setHardsubRenderStatus}
+        promoKit={promoKit}
+        isGeneratingPromoKit={isGeneratingPromoKit}
+        canGeneratePromoKit={canGeneratePromoKit}
+        onGeneratePromoKit={() =>
+          void handleGeneratePromoKit({
+            preferRecap: previewSourceMode === 'recap',
+          })
+        }
+        onRegeneratePromoKit={() =>
+          void handleGeneratePromoKit({
+            preferRecap: previewSourceMode === 'recap',
+            regenerate: true,
+          })
+        }
       />
     </div>
   );

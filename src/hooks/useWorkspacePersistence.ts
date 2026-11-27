@@ -19,10 +19,16 @@ import {
   SubtitleSegment,
   TargetLanguageMode,
   TranslationGenre,
+  PromoKitResult,
   UILanguage,
   WhisperModelOption,
   getVideoFingerprint,
 } from '../types/subtitle';
+import {
+  generatePromoKit,
+  resolvePromoSourceMode,
+} from '../services/promoKitService';
+import { loadRecapScriptSegmentsForProject } from '../utils/recapProjectStorage';
 import {
   detectTranscriptSourceLanguage,
   filterOutDemoSegments,
@@ -528,6 +534,10 @@ export function useWorkspacePersistence() {
   const [masterAnalysisCache, setMasterAnalysisCache] = useState<MasterAnalysisCache | null>(
     () => initialPersisted?.masterAnalysisCache ?? null
   );
+  const [promoKit, setPromoKit] = useState<PromoKitResult | null>(
+    () => initialPersisted?.promoKit ?? null
+  );
+  const [isGeneratingPromoKit, setIsGeneratingPromoKit] = useState(false);
   const [checkpoint, setCheckpoint] = useState<PipelineCheckpoint>(
     initialPersisted?.checkpoint || DEFAULT_CHECKPOINT
   );
@@ -712,6 +722,7 @@ export function useWorkspacePersistence() {
         targetLanguage: override?.targetLanguage ?? settings.targetLanguage,
         slangMode: override?.slangMode ?? settings.slangMode,
         timingOffsetSeconds: override?.timingOffsetSeconds ?? timingOffsetSeconds,
+        promoKit: override?.promoKit ?? promoKit ?? undefined,
       });
     },
     [
@@ -721,6 +732,7 @@ export function useWorkspacePersistence() {
       baseFileName,
       checkpoint,
       masterAnalysisCache,
+      promoKit,
       overlayStyle,
       recapBurnedInSubtitles,
       recapRemappedOriginalSegments,
@@ -885,6 +897,7 @@ export function useWorkspacePersistence() {
             setRecapRemappedOriginalSegments(projSnap.recapRemappedOriginalSegments || []);
             setRecapBurnedInSubtitles(Boolean(projSnap.recapBurnedInSubtitles));
             setMasterAnalysisCache(projSnap.masterAnalysisCache ?? null);
+            setPromoKit(projSnap.promoKit ?? null);
             setCheckpoint(projSnap.checkpoint);
             resolvedExpectedMedia =
               projSnap.mediaFileName || projSnap.checkpoint?.mediaFileName || null;
@@ -897,6 +910,7 @@ export function useWorkspacePersistence() {
         setRecapRemappedOriginalSegments(idbWorkspace.recapRemappedOriginalSegments || []);
         setRecapBurnedInSubtitles(Boolean(idbWorkspace.recapBurnedInSubtitles));
         setMasterAnalysisCache(idbWorkspace.masterAnalysisCache ?? null);
+        setPromoKit(idbWorkspace.promoKit ?? null);
         setCheckpoint(idbWorkspace.checkpoint || DEFAULT_CHECKPOINT);
         setProgress(normalizeRestoredProgress(idbWorkspace.progress));
         if (Array.isArray(idbWorkspace.logs) && idbWorkspace.logs.length > 0) {
@@ -990,6 +1004,7 @@ export function useWorkspacePersistence() {
         recapRemappedOriginalSegments: filterOutDemoSegments(recapRemappedOriginalSegments),
         recapBurnedInSubtitles,
         masterAnalysisCache: masterAnalysisCache ?? undefined,
+        promoKit: promoKit ?? undefined,
         progress,
         logs,
         checkpoint,
@@ -1012,6 +1027,7 @@ export function useWorkspacePersistence() {
     recapRemappedOriginalSegments,
     recapBurnedInSubtitles,
     masterAnalysisCache,
+    promoKit,
     progress,
     logs,
     checkpoint,
@@ -1469,6 +1485,7 @@ export function useWorkspacePersistence() {
     setRecapRemappedOriginalSegments([]);
     setRecapBurnedInSubtitles(false);
     setMasterAnalysisCache(null);
+    setPromoKit(null);
     setPreviewSourceMode('original');
     setCachedAudioChunks([]);
     setBaseFileName('subtitles');
@@ -1507,6 +1524,7 @@ export function useWorkspacePersistence() {
       setRecapRemappedOriginalSegments(target.recapRemappedOriginalSegments || []);
       setRecapBurnedInSubtitles(Boolean(target.recapBurnedInSubtitles));
       setMasterAnalysisCache(target.masterAnalysisCache ?? null);
+      setPromoKit(workspaceState?.promoKit ?? target.promoKit ?? null);
       setPreviewSourceMode('original');
       setCheckpoint(target.checkpoint);
       setTimingOffsetSeconds(target.timingOffsetSeconds || 0);
@@ -1576,6 +1594,7 @@ export function useWorkspacePersistence() {
         recapRemappedOriginalSegments: filterOutDemoSegments(recapRemappedOriginalSegments),
         recapBurnedInSubtitles,
         masterAnalysisCache: masterAnalysisCache ?? undefined,
+        promoKit: promoKit ?? undefined,
         progress,
         logs,
         checkpoint,
@@ -1588,6 +1607,7 @@ export function useWorkspacePersistence() {
     checkpoint,
     logs,
     masterAnalysisCache,
+    promoKit,
     progress,
     recapBurnedInSubtitles,
     recapRemappedOriginalSegments,
@@ -1633,6 +1653,7 @@ export function useWorkspacePersistence() {
     const freshWorkspace: PersistedWorkspaceState = {
       baseFileName: freshProject.baseFileName,
       segments: [],
+      promoKit: undefined,
       progress: {
         stage: 'idle',
         stageNumber: 0,
@@ -1816,6 +1837,7 @@ export function useWorkspacePersistence() {
         recapBurnedInSubtitles: importedProject.recapBurnedInSubtitles,
         recapScriptSegments: importedProject.recapScriptSegments,
         masterAnalysisCache: importHasSegments ? undefined : importedProject.masterAnalysisCache,
+        promoKit: importedProject.promoKit ?? undefined,
         progress: !importHasSegments
           ? {
               stage: 'idle',
@@ -1865,6 +1887,85 @@ export function useWorkspacePersistence() {
       return { ok: false, error: msg };
     }
   };
+
+  const canGeneratePromoKit = useMemo(() => {
+    const recapScript = loadRecapScriptSegmentsForProject(activeProjectId);
+    return resolvePromoSourceMode(segments, recapScript) !== null;
+  }, [activeProjectId, segments]);
+
+  const handleGeneratePromoKit = useCallback(
+    async (options?: { preferRecap?: boolean; regenerate?: boolean }) => {
+      const recapScript = loadRecapScriptSegmentsForProject(activeProjectId);
+      const sourceMode = resolvePromoSourceMode(
+        segments,
+        recapScript,
+        options?.preferRecap
+      );
+      if (!sourceMode) {
+        appendLog(
+          'Promo Kit',
+          settings.uiLanguage === 'my'
+            ? 'မြန်မာဘာသာပြန် စာတန်း သို့မဟုတ် Recap စကရစ်ပ်ဖ် မရှိသေးပါ။'
+            : 'No localized subtitles or recap script available yet.',
+          'warn'
+        );
+        return;
+      }
+
+      const fromSegments = segments.reduce(
+        (max, s) => Math.max(max, Number.isFinite(s.endTime) ? s.endTime : 0),
+        0
+      );
+      const fromRecap = recapScript.reduce(
+        (max, r) => Math.max(max, Number.isFinite(r.sourceEnd) ? r.sourceEnd : 0),
+        0
+      );
+      const durationSec = Math.max(
+        3,
+        masterAnalysisCache?.durationSec ?? fromSegments ?? fromRecap ?? 120
+      );
+
+      if (options?.regenerate && promoKit) {
+        appendLog('Promo Kit', 'Regenerating promo metadata…', 'info');
+      }
+
+      setIsGeneratingPromoKit(true);
+      try {
+        const result = await generatePromoKit({
+          sourceMode,
+          segments,
+          recapScript,
+          masterAnalysisCache,
+          durationSec,
+          seriesProfile: activeProfile,
+          genreLabel: settings.genre,
+          projectName: activeProjectName,
+          preferRecap: options?.preferRecap,
+          onLog: (message, level) => appendLog('Promo Kit', message, level),
+        });
+        setPromoKit(result);
+        const snap = buildCurrentProjectSnapshot({ promoKit: result, updatedAt: Date.now() });
+        await saveProjectSnapshot(snap);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        appendLog('Promo Kit', msg, 'error');
+      } finally {
+        setIsGeneratingPromoKit(false);
+      }
+    },
+    [
+      activeProfile,
+      activeProjectId,
+      activeProjectName,
+      appendLog,
+      buildCurrentProjectSnapshot,
+      masterAnalysisCache,
+      promoKit,
+      segments,
+      settings.genre,
+      settings.uiLanguage,
+    ]
+  );
 
   return {
     settings,
@@ -1934,5 +2035,10 @@ export function useWorkspacePersistence() {
     handleSaveSettings,
     handleClearKeys,
     handleClearSavedSession,
+    promoKit,
+    setPromoKit,
+    isGeneratingPromoKit,
+    canGeneratePromoKit,
+    handleGeneratePromoKit,
   };
 }
