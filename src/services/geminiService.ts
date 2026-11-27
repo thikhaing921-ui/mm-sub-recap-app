@@ -20,9 +20,11 @@ import { RawTranscriptSegment, snapSegmentsToSpeechVAD } from '../utils/audioVad
 import { hasForeignScriptLeak } from '../utils/subtitleQualityEngine';
 import { ExtractedAudioChunk } from './ffmpegService';
 import {
+  buildWhisperSttPrompt,
   hasSavedGroqApiKey,
   transcribeSingleAudioChunkWithGroq,
 } from './groqService';
+import { resolveSupportedGeminiModel } from '../config/aiModels';
 import {
   parseJsonArrayFromLlmText,
 } from './githubModelsService';
@@ -35,7 +37,7 @@ import {
 
 const DEFAULT_BATCH_SIZE = 35;
 const SUB_BATCH_FALLBACK_SIZE = 10;
-const CONTEXT_WINDOW_SIZE = 3;
+const CONTEXT_WINDOW_SIZE = 8;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -279,7 +281,7 @@ function sliceVisualSceneContextForBatch(
   }
 
   if (matched.length === 0) return '';
-  return matched.slice(0, 8).join('\n').slice(0, 1400);
+  return matched.slice(0, 18).join('\n').slice(0, 3000);
 }
 
 /**
@@ -416,33 +418,37 @@ export async function translateSubtitlesInBatches(
       return;
     }
 
+    const buildPreviousContextLines = (beforeGlobalIdx: number) => {
+      const contextStartIdx = Math.max(0, beforeGlobalIdx - CONTEXT_WINDOW_SIZE);
+      return workingSegments
+        .slice(contextStartIdx, beforeGlobalIdx)
+        .filter((item) => item.burmeseText.trim().length > 0 || item.originalText.trim().length > 0)
+        .map((item) =>
+          singleLanguageOnly
+            ? {
+                id: item.id,
+                s: item.originalText,
+                ...(item.burmeseText.trim() ? { m: item.burmeseText } : {}),
+              }
+            : {
+                id: item.id,
+                s: item.originalText,
+                ...(item.burmeseText.trim() ? { m: item.burmeseText } : {}),
+                ...(episodeSourceLang === 'en'
+                  ? item.chineseText
+                    ? { sec: item.chineseText }
+                    : {}
+                  : item.englishText
+                  ? { sec: item.englishText }
+                  : {}),
+              }
+        );
+    };
+
     const firstUntranslatedGlobalIdx = workingSegments.findIndex(
       (s) => s.id === linesToTranslate[0].id
     );
-    const contextStartIdx = Math.max(0, firstUntranslatedGlobalIdx - CONTEXT_WINDOW_SIZE);
-    const previousContextLines = workingSegments
-      .slice(contextStartIdx, firstUntranslatedGlobalIdx)
-      .filter((item) => item.burmeseText.trim().length > 0 || item.originalText.trim().length > 0)
-      .map((item) =>
-        singleLanguageOnly
-          ? {
-              id: item.id,
-              s: item.originalText,
-              ...(item.burmeseText.trim() ? { m: item.burmeseText } : {}),
-            }
-          : {
-              id: item.id,
-              s: item.originalText,
-              ...(item.burmeseText.trim() ? { m: item.burmeseText } : {}),
-              ...(episodeSourceLang === 'en'
-                ? item.chineseText
-                  ? { sec: item.chineseText }
-                  : {}
-                : item.englishText
-                ? { sec: item.englishText }
-                : {}),
-            }
-      );
+    const previousContextLines = buildPreviousContextLines(firstUntranslatedGlobalIdx);
 
     const resolveNearbySceneSpeakerHint = (item: SubtitleSegment): string | undefined => {
       if (item.sceneSpeakerHint?.trim()) return item.sceneSpeakerHint.trim();
@@ -510,13 +516,14 @@ export async function translateSubtitlesInBatches(
     );
 
     const buildBatchPrompt = (
-      payloadItems: typeof batchPayload
+      payloadItems: typeof batchPayload,
+      contextLinesOverride = previousContextLines
     ): string => {
       const promptSections: string[] = [];
-      if (previousContextLines.length > 0) {
+      if (contextLinesOverride.length > 0) {
         promptSections.push(
           'PREVIOUS CONTEXT (read-only):',
-          JSON.stringify(previousContextLines)
+          JSON.stringify(contextLinesOverride)
         );
       }
       if (batchVisualSceneContext) {
@@ -706,12 +713,17 @@ export async function translateSubtitlesInBatches(
         }
         const subNum = Math.floor(sIdx / SUB_BATCH_FALLBACK_SIZE) + 1;
         const subSlice = batchPayload.slice(sIdx, sIdx + SUB_BATCH_FALLBACK_SIZE);
+        const subFirstGlobalIdx = workingSegments.findIndex((s) => s.id === subSlice[0].id);
+        const freshSubContext =
+          subFirstGlobalIdx >= 0
+            ? buildPreviousContextLines(subFirstGlobalIdx)
+            : previousContextLines;
         const subLabel = `${batchLabel} [Sub ${subNum}/${totalSubSlices}]`;
         onProgress(pct, `Translating ${subLabel} (${subSlice.length} lines)...`);
         const subItems = await callServerGeminiWithRetry(
           model,
           systemInstruction,
-          buildBatchPrompt(subSlice),
+          buildBatchPrompt(subSlice, freshSubContext),
           episodeSourceLang,
           onLog,
           subLabel,
@@ -871,7 +883,7 @@ export async function translateSubtitlesInBatches(
 
       const cleanupSystemInstruction = [
         buildSystemInstruction(genre, isSlangRequested, episodeSourceLang, glossaryEntries, true),
-        'CRITICAL CLEANUP TASK: Each input line had stray Chinese/CJK/Japanese/Korean or untranslated English words leaked into `currentDraft`. Rewrite `burmese` in 100% pure, natural spoken Myanmar script with ZERO CJK/foreign-script leaks, preserving exact speaker gender/pronouns and Glossary spellings.',
+        'CRITICAL CLEANUP TASK: Each input item had stray Chinese/CJK/Japanese/Korean or untranslated English words leaked into `currentDraft`. Match the tone and pronouns of `prevLine` / `nextLine` (read-only context) and rewrite ONLY `burmese` for each `id` in 100% pure, natural spoken Myanmar script with ZERO foreign-script leaks, preserving Glossary spellings.',
       ].join('\n\n');
 
       const CLEANUP_SLICE_SIZE = 25;
@@ -880,23 +892,46 @@ export async function translateSubtitlesInBatches(
       for (let cIdx = 0; cIdx < leakedSegments.length; cIdx += CLEANUP_SLICE_SIZE) {
         if (options.shouldAbort?.()) break;
         const slice = leakedSegments.slice(cIdx, cIdx + CLEANUP_SLICE_SIZE);
-        const cleanupPayload = slice.map((seg) => ({
-          id: seg.id,
-          source: seg.originalText,
-          currentDraft: seg.burmeseText,
-          ...(seg.speakerGender && seg.speakerGender !== 'unknown'
-            ? { speakerGender: seg.speakerGender }
-            : {}),
-          ...(seg.sceneSpeakerHint ? { sceneSpeakerHint: seg.sceneSpeakerHint } : {}),
-        }));
+        const cleanupPayload = slice.map((seg) => {
+          const globalIdx = workingSegments.findIndex((w) => w.id === seg.id);
+          const prevSeg = globalIdx > 0 ? workingSegments[globalIdx - 1] : null;
+          const nextSeg =
+            globalIdx >= 0 && globalIdx < workingSegments.length - 1
+              ? workingSegments[globalIdx + 1]
+              : null;
+          return {
+            id: seg.id,
+            source: seg.originalText,
+            currentDraft: seg.burmeseText,
+            ...(prevSeg
+              ? {
+                  prevLine: {
+                    s: prevSeg.originalText,
+                    ...(prevSeg.burmeseText?.trim() ? { m: prevSeg.burmeseText } : {}),
+                  },
+                }
+              : {}),
+            ...(nextSeg
+              ? {
+                  nextLine: {
+                    s: nextSeg.originalText,
+                    ...(nextSeg.burmeseText?.trim() ? { m: nextSeg.burmeseText } : {}),
+                  },
+                }
+              : {}),
+            ...(seg.speakerGender && seg.speakerGender !== 'unknown'
+              ? { speakerGender: seg.speakerGender }
+              : {}),
+            ...(seg.sceneSpeakerHint ? { sceneSpeakerHint: seg.sceneSpeakerHint } : {}),
+          };
+        });
         const cleanupPrompt = [
           `REWRITE ${cleanupPayload.length} LEAKED SUBTITLE LINES INTO 100% PURE NATURAL SPOKEN BURMESE (ZERO CJK/ENGLISH LEAKS).`,
           'Return ONLY a JSON array with `id` and `burmese`:',
           JSON.stringify(cleanupPayload),
         ].join('\n');
 
-        const cleanupModel: GeminiModelOption =
-          model === 'gemini-3.1-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+        const cleanupModel: GeminiModelOption = resolveSupportedGeminiModel(model);
 
         try {
           const cleanupRes = await executeBurmeseTranslateTask({
@@ -1230,6 +1265,8 @@ export interface GeminiAudioTranscribeOptions {
     groqApiKey: string;
     whisperModel: WhisperModelOption;
     languageHint?: string;
+    glossaryEntries?: GlossaryEntry[];
+    prompt?: string;
   };
 }
 
@@ -1306,9 +1343,15 @@ export async function transcribeAudioChunksWithGemini(
       `Groq Audio STT: Transcribing chunk ${chunkIndex + 1} of ${chunks.length} (${chunk.filename}, ${sizeMb} MB)...`
     );
 
+    const rawHint = options.groqFallback?.languageHint;
+    const explicitLangHint =
+      rawHint === 'zh' || rawHint === 'en' ? rawHint : undefined;
     const inferredLanguageHint =
-      options.groqFallback?.languageHint ||
+      explicitLangHint ||
       (allSegments.length > 0 ? detectTranscriptSourceLanguage(allSegments) : undefined);
+    const whisperPrompt =
+      options.groqFallback?.prompt ||
+      buildWhisperSttPrompt(inferredLanguageHint, options.groqFallback?.glossaryEntries);
 
     let chunkSegments: Array<{
       start: number;
@@ -1325,7 +1368,8 @@ export async function transcribeAudioChunksWithGemini(
         groqPreferredModel,
         onLog,
         options.shouldAbort,
-        inferredLanguageHint
+        inferredLanguageHint,
+        whisperPrompt
       );
     } catch (groqErr) {
       const groqMsg = groqErr instanceof Error ? groqErr.message : String(groqErr);

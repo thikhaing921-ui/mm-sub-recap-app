@@ -467,6 +467,8 @@ export function createGeminiRouter(): Router {
         mimeType = 'audio/mpeg',
         model = 'whisper-large-v3-turbo',
         language,
+        prompt,
+        temperature,
         groqApiKey,
         timeoutMs,
       } = req.body as {
@@ -475,6 +477,8 @@ export function createGeminiRouter(): Router {
         mimeType?: string;
         model?: string;
         language?: string;
+        prompt?: string;
+        temperature?: string | number;
         groqApiKey?: string;
         timeoutMs?: number;
       };
@@ -501,9 +505,18 @@ export function createGeminiRouter(): Router {
       formData.append('model', model);
       formData.append('response_format', 'verbose_json');
       formData.append('timestamp_granularities[]', 'segment');
+      const parsedTemp = Number(temperature);
+      const safeTempStr =
+        temperature !== undefined && Number.isFinite(parsedTemp) && parsedTemp >= 0 && parsedTemp <= 1
+          ? String(parsedTemp)
+          : '0';
+      formData.append('temperature', safeTempStr);
       const cleanLang = typeof language === 'string' ? language.trim().toLowerCase() : '';
       if (/^[a-z]{2}$/.test(cleanLang)) {
         formData.append('language', cleanLang);
+      }
+      if (typeof prompt === 'string' && prompt.trim()) {
+        formData.append('prompt', prompt.trim().slice(0, 200));
       }
 
       timeoutHandle = setTimeout(() => upstreamController.abort(), safeTimeoutMs);
@@ -1200,10 +1213,7 @@ export function createGeminiRouter(): Router {
         rateLimits?: ReturnType<typeof extractGroqLiveRateLimits>;
       };
 
-      const TRACKED_GEMINI_QUALITY_MODELS: readonly string[] = [
-        'gemini-4-hydrogen',
-        'gemini-3.1-flash-lite',
-      ];
+      const TRACKED_GEMINI_QUALITY_MODELS: readonly string[] = GEMINI_QUALITY_TRANSLATE_MODELS;
 
       const result: {
         gemini?: KeyVerifyItem;
@@ -1366,8 +1376,11 @@ export function createGeminiRouter(): Router {
             };
           }
 
-          const fProbe = await probeGeminiModel(client, 'gemini-3.1-flash-lite');
-          modelStatuses['gemini-3.1-flash-lite'] = fProbe.status;
+          const liteModel =
+            GEMINI_QUALITY_TRANSLATE_MODELS[GEMINI_QUALITY_TRANSLATE_MODELS.length - 1] ||
+            'gemini-3.5-flash-lite';
+          const fProbe = await probeGeminiModel(client, liteModel);
+          modelStatuses[liteModel] = fProbe.status;
 
           if (fProbe.status === 'no_free_tier_403') {
             markServerKeyDead('gemini', keyFp);

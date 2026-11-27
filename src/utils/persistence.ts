@@ -932,6 +932,7 @@ export async function listProjects(): Promise<ProjectSummary[]> {
             ? p.segments.length
             : 0,
         mediaFileName: p.mediaFileName || p.checkpoint?.mediaFileName || undefined,
+        sourceLang: p.sourceLang || 'other',
         targetGenre: p.targetGenre || 'Movie / Drama (Natural Spoken)',
         activeGlossaryId: p.activeGlossaryId || 'profile-default',
       }))

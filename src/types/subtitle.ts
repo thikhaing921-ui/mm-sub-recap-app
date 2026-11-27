@@ -264,6 +264,7 @@ export interface ProjectSummary {
   updatedAt: number;
   segmentCount: number;
   mediaFileName?: string;
+  sourceLang?: ProjectSourceLanguage;
   targetGenre: TranslationGenre;
   activeGlossaryId: string;
 }

@@ -130,6 +130,23 @@ const ALLOWED_COMMON_LOANWORDS = new Set([
   'wow',
   'hey',
   'oops',
+  'phone',
+  'game',
+  'chat',
+  'group',
+  'video',
+  'team',
+  'level',
+  'skill',
+  'rank',
+  'system',
+  'hp',
+  'mp',
+  'live',
+  'post',
+  'comment',
+  'share',
+  'like',
 ]);
 
 /**

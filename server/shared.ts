@@ -10,6 +10,15 @@ import {
   detectNativeFfmpegCapabilities,
   ensurePadaukFontDir,
 } from '../companion-template.ts';
+import {
+  GEMINI_FAST_FREE_MODELS,
+  GEMINI_QUALITY_TRANSLATE_MODELS,
+  GITHUB_TEXT_MODELS,
+  GITHUB_VISION_MODELS,
+  GROQ_TEXT_MODELS as GROQ_TEXT_FREE_MODELS,
+  GROQ_VISION_MODELS as GROQ_VISION_FREE_MODELS,
+  resolveSupportedGeminiModel,
+} from '../src/config/aiModels.ts';
 
 export { detectNativeFfmpegCapabilities, ensurePadaukFontDir };
 
@@ -531,35 +540,14 @@ export async function sleepServerAbortable(
   }
 }
 
-export const GEMINI_QUALITY_TRANSLATE_MODELS: readonly string[] = [
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
-];
-
-export const GEMINI_FAST_FREE_MODELS: readonly string[] = [
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
-];
-
-export const GROQ_VISION_FREE_MODELS: readonly string[] = [
-  'qwen/qwen3.8-27b',
-];
-
-export const GROQ_TEXT_FREE_MODELS: readonly string[] = [
-  'qwen/qwen3.8-27b',
-  'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
-];
-
-export const GITHUB_VISION_MODELS: readonly string[] = [
-  'openai/gpt-4.1-mini',
-  'openai/gpt-4.1',
-];
-
-export const GITHUB_TEXT_MODELS: readonly string[] = [
-  'openai/gpt-4.1-mini',
-  'openai/gpt-4.1',
-];
+export {
+  GEMINI_QUALITY_TRANSLATE_MODELS,
+  GEMINI_FAST_FREE_MODELS,
+  GROQ_VISION_FREE_MODELS,
+  GROQ_TEXT_FREE_MODELS,
+  GITHUB_VISION_MODELS,
+  GITHUB_TEXT_MODELS,
+};
 
 export const DEFAULT_SERVER_AI_TIMEOUT_MS = 45_000;
 export const DEFAULT_SERVER_STT_TIMEOUT_MS = 45_000;
@@ -660,12 +648,7 @@ export interface TranslateRequestBody {
 }
 
 export function resolveSupportedModel(requestedModel?: string): string {
-  const clean = (requestedModel || '').trim();
-  if (GEMINI_FAST_FREE_MODELS.includes(clean)) {
-    return clean;
-  }
-  // Default Quality-First flagship with automatic fallback down the quality chain
-  return 'gemini-4-hydrogen';
+  return resolveSupportedGeminiModel(requestedModel);
 }
 
 export function buildOrderedGeminiFastModels(

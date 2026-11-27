@@ -79,18 +79,72 @@ function makeEntryStorageKey(
   return `${provider}|${keyFingerprint}|${model || '*'}`;
 }
 
+function getPacificTimeParts(ms: number): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(ms));
+    const num = (type: string, fallback: number): number => {
+      const val = Number(parts.find((p) => p.type === type)?.value);
+      return Number.isFinite(val) ? val : fallback;
+    };
+    return {
+      year: num('year', 2026),
+      month: num('month', 1),
+      day: num('day', 1),
+      hour: num('hour', 0) % 24,
+      minute: num('minute', 0),
+      second: num('second', 0),
+    };
+  } catch {
+    // Fallback to fixed PST (UTC-8) if Intl timezone data is unavailable
+    const pst = new Date(ms - 8 * 60 * 60 * 1000);
+    return {
+      year: pst.getUTCFullYear(),
+      month: pst.getUTCMonth() + 1,
+      day: pst.getUTCDate(),
+      hour: pst.getUTCHours(),
+      minute: pst.getUTCMinutes(),
+      second: pst.getUTCSeconds(),
+    };
+  }
+}
+
+/**
+ * Computes the next Google Gemini Daily RPD reset timestamp (Midnight Pacific Time,
+ * `America/Los_Angeles` 00:00 — handling both PST UTC-8 and PDT UTC-7), floored at +12 hours.
+ */
+export function computeNextPacificMidnightOr12hExpiryMs(now: number = Date.now()): number {
+  const ptNow = getPacificTimeParts(now);
+  // Start with PST (UTC-8) guess for next local Pacific midnight, then correct DST (±1h) & sub-hour offset
+  let candidateUtcMs = Date.UTC(ptNow.year, ptNow.month - 1, ptNow.day + 1, 8, 0, 0, 0);
+  const check = getPacificTimeParts(candidateUtcMs);
+  if (check.hour === 1) {
+    candidateUtcMs -= 60 * 60 * 1000; // PDT (UTC-7): midnight PT is 07:00 UTC
+  } else if (check.hour === 23) {
+    candidateUtcMs += 60 * 60 * 1000; // PST transition: midnight PT is 08:00 UTC
+  }
+  const verify = getPacificTimeParts(candidateUtcMs);
+  candidateUtcMs -= (verify.minute * 60 + verify.second) * 1000;
+  return Math.max(candidateUtcMs, now + MIN_RPD_COOLDOWN_MS);
+}
+
 export function computeNextUtcMidnightOr12hExpiryMs(now: number = Date.now()): number {
-  const d = new Date(now);
-  const nextUtcMidnightMs = Date.UTC(
-    d.getUTCFullYear(),
-    d.getUTCMonth(),
-    d.getUTCDate() + 1,
-    0,
-    0,
-    0,
-    0
-  );
-  return Math.max(nextUtcMidnightMs, now + MIN_RPD_COOLDOWN_MS);
+  return computeNextPacificMidnightOr12hExpiryMs(now);
 }
 
 export function isExplicitDailyRpdText(
@@ -209,7 +263,7 @@ export function markKeyStatus(input: MarkKeyStatusInput): KeyHealthEntry | null 
         : DEFAULT_RPM_COOLDOWN_MS;
     expiresAtMs = now + clampedMs;
   } else if (input.status === 'rpd_exhausted') {
-    expiresAtMs = computeNextUtcMidnightOr12hExpiryMs(now);
+    expiresAtMs = computeNextPacificMidnightOr12hExpiryMs(now);
   } else if (input.status === 'busy_503') {
     expiresAtMs = now + BUSY_503_COOLDOWN_MS;
   } else {

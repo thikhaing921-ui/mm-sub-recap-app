@@ -294,17 +294,14 @@ function loadInitialSettings(): AppSettings {
     'gemini-3.8-flash',
     'gemini-3.6-flash',
     'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite',
   ];
   let resolvedGeminiModel: GeminiModelOption =
-    savedGeminiModel && VALID_GEMINI_MODELS.includes(savedGeminiModel)
+    savedGeminiModel === 'gemini-3.1-flash-lite'
+      ? 'gemini-3.5-flash-lite'
+      : savedGeminiModel && VALID_GEMINI_MODELS.includes(savedGeminiModel)
       ? savedGeminiModel
       : 'gemini-4-hydrogen';
-  // Promote deprecated/invalid gemini-3.8-flash (and one-time v3 flash-lite) to flagship 'gemini-4-hydrogen'
-  if (
-    resolvedGeminiModel === 'gemini-3.8-flash' ||
-    (!alreadyMigratedV3 && resolvedGeminiModel === 'gemini-3.5-flash-lite')
-  ) {
+  if (!alreadyMigratedV3 && resolvedGeminiModel === 'gemini-3.5-flash-lite') {
     resolvedGeminiModel = 'gemini-4-hydrogen';
   }
   if (

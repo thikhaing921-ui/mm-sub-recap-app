@@ -21,6 +21,16 @@ import {
   isExplicitDailyRpdText,
   markKeyStatus,
 } from '../utils/keyHealthStore';
+import {
+  GEMINI_FAST_FREE_MODELS as GEMINI_FAST_MODELS,
+  GEMINI_QUALITY_TRANSLATE_MODELS,
+  GEMINI_TRANSLATE_LITE_FALLBACK_MODEL,
+  GITHUB_TEXT_MODELS,
+  GITHUB_VISION_MODELS,
+  GROQ_TEXT_MODELS,
+  GROQ_VISION_MODELS,
+  buildGeminiQualityModelChain,
+} from '../config/aiModels';
 
 // ============================================================================
 // Verified $0 Free-Tier Model Roster (Single Source of Truth)
@@ -29,33 +39,14 @@ import {
 export type AiTaskProfile = 'burmese_translate' | 'vision_ocr' | 'general_text';
 export type AiProviderId = 'gemini' | 'groq' | 'github';
 
-export const GEMINI_QUALITY_TRANSLATE_MODELS: readonly GeminiModelOption[] = [
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
-] as const;
-
-export const GEMINI_FAST_MODELS: readonly GeminiModelOption[] = [
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
-] as const;
-
-export const GROQ_VISION_MODELS: readonly string[] = ['qwen/qwen3.8-27b'] as const;
-
-export const GROQ_TEXT_MODELS: readonly string[] = [
-  'qwen/qwen3.8-27b',
-  'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
-] as const;
-
-export const GITHUB_VISION_MODELS: readonly string[] = [
-  'openai/gpt-4.1-mini',
-  'openai/gpt-4.1',
-] as const;
-
-export const GITHUB_TEXT_MODELS: readonly string[] = [
-  'openai/gpt-4.1-mini',
-  'openai/gpt-4.1',
-] as const;
+export {
+  GEMINI_QUALITY_TRANSLATE_MODELS,
+  GEMINI_FAST_MODELS,
+  GROQ_VISION_MODELS,
+  GROQ_TEXT_MODELS,
+  GITHUB_VISION_MODELS,
+  GITHUB_TEXT_MODELS,
+};
 
 export const CLIENT_AI_TIMEOUT_MS = 58_000;
 export const CLIENT_VISION_TIMEOUT_MS = 70_000;
@@ -1187,9 +1178,7 @@ export async function executeBurmeseTranslateTask(params: {
 
   const geminiKeys = loadGeminiKeysOrdered();
   const lockedGeminiChain: readonly GeminiModelOption[] =
-    geminiModel === 'gemini-3.1-flash-lite'
-      ? (['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const)
-      : (['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const);
+    buildGeminiQualityModelChain(geminiModel);
 
   if (geminiKeys.length === 0) {
     throw new Error(
@@ -1236,7 +1225,18 @@ export async function executeBurmeseTranslateTask(params: {
       }
     }
 
-  for (const candidateModel of lockedGeminiChain) {
+  for (let mIdx = 0; mIdx < lockedGeminiChain.length; mIdx++) {
+    const candidateModel = lockedGeminiChain[mIdx];
+    if (
+      candidateModel === GEMINI_TRANSLATE_LITE_FALLBACK_MODEL &&
+      mIdx > 0 &&
+      pass === 1
+    ) {
+      onLog?.(
+        '⚠️ High-tier Gemini models ကုန်သွားသဖြင့် gemini-3.5-flash-lite (Lite Mode) ဖြင့် ဆက်လက်ဘာသာပြန်နေသည်',
+        'warn'
+      );
+    }
     // Strictly per-model scope: rotate across ALL Gemini keys for Model 1 first;
     // only if ALL Gemini keys fail/429 on Model 1, reset rateLimitedKeyIndices and rotate across ALL keys for Model 2.
     const rateLimitedKeyIndices = new Set<number>();
@@ -1531,9 +1531,10 @@ export async function executeBurmeseTranslateTask(params: {
       break;
     }
 
-    if (candidateModel !== lockedGeminiChain[lockedGeminiChain.length - 1]) {
+    if (mIdx < lockedGeminiChain.length - 1) {
+      const nextModel = lockedGeminiChain[mIdx + 1];
       onLog?.(
-        `[Gemini Pool] All ${geminiKeys.length} Gemini key(s) exhausted/busy on ${candidateModel}. Switching to ${lockedGeminiChain[1]} across healthy keys...`,
+        `[Gemini Pool] All ${geminiKeys.length} Gemini key(s) exhausted/busy on ${candidateModel}. Switching to ${nextModel} across healthy keys...`,
         'warn'
       );
       await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);

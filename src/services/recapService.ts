@@ -20,6 +20,7 @@ import {
   type SubtitleSegment,
 } from '../types/subtitle';
 import type { EpisodeContinuityPromptContext } from '../types/episode';
+import { resolveSupportedGeminiModel } from '../config/aiModels';
 import { snapSegmentsToSpeechVAD } from '../utils/audioVadSync';
 import {
   abortableSleep,
@@ -656,7 +657,7 @@ async function generateChunkViaAiTaskRouter(params: {
     .join('\n');
 
   const resolvedGeminiModel: GeminiModelOption =
-    preferredModel === 'gemini-3.1-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+    resolveSupportedGeminiModel(preferredModel);
 
   const routerRes = await executeBurmeseTranslateTask({
     geminiModel: resolvedGeminiModel,

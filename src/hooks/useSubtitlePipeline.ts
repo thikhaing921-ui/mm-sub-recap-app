@@ -90,6 +90,7 @@ export interface BatchQueueItem {
 
 export interface UseSubtitlePipelineParams {
   activeProjectId?: string;
+  activeProjectSourceLang?: 'zh' | 'en' | 'other';
   settings: AppSettings;
   setSettings: React.Dispatch<React.SetStateAction<AppSettings>>;
   selectedFile: File | null;
@@ -129,6 +130,7 @@ export interface UseSubtitlePipelineParams {
 
 export function useSubtitlePipeline({
   activeProjectId,
+  activeProjectSourceLang = 'other',
   settings,
   setSettings,
   selectedFile,
@@ -700,6 +702,11 @@ export function useSubtitlePipeline({
                 groqFallback: {
                   groqApiKey: settings.groqApiKey,
                   whisperModel: settings.whisperModel,
+                  languageHint:
+                    activeProjectSourceLang === 'zh' || activeProjectSourceLang === 'en'
+                      ? activeProjectSourceLang
+                      : undefined,
+                  glossaryEntries: activeGlossaryEntries,
                 },
                 onActiveGeminiKeySwitched: (newActiveKey) => {
                   setSettings((prev) => ({

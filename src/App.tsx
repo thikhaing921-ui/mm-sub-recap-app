@@ -181,6 +181,8 @@ export default function App() {
     handlePrimaryDownloadSrt,
   } = useSubtitlePipeline({
     activeProjectId,
+    activeProjectSourceLang:
+      savedProjects.find((p) => p.id === activeProjectId)?.sourceLang ?? 'other',
     settings,
     setSettings,
     selectedFile,

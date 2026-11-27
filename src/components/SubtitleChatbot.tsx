@@ -68,9 +68,9 @@ const MODEL_OPTIONS: Array<{
     descEn: 'Flagship quality model for nuanced Burmese localization and dialogue',
   },
   {
-    id: 'gemini-3.1-flash-lite',
-    labelMy: 'Gemini 3.1 Flash-Lite (Fallback · Fast Free)',
-    labelEn: 'Gemini 3.1 Flash-Lite (Fallback · Fast Free)',
+    id: 'gemini-3.5-flash-lite',
+    labelMy: 'Gemini 3.5 Flash-Lite (Tier 4 · Lite Free)',
+    labelEn: 'Gemini 3.5 Flash-Lite (Tier 4 · Lite Free)',
     descMy: 'မြန်ဆန်ပြီး Free Tier RPD ခံနိုင်ရည်မြင့်သော အရန်မော်ဒယ်',
     descEn: 'Fast free-tier fallback model for dialogue polish and translation checks',
   },

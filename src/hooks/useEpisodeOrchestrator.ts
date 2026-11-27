@@ -808,6 +808,7 @@ export function useEpisodeOrchestrator({
             {
               shouldAbort: () => signal.aborted || pauseRequestedRef.current,
               interChunkDelaySeconds: curSettings.chunkCooldownSeconds ?? 4,
+              glossaryEntries: glossaryRef.current,
             }
           );
 

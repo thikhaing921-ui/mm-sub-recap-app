@@ -1,4 +1,4 @@
-import { LogLevel, SubtitleSegment, WhisperModelOption } from '../types/subtitle';
+import { GlossaryEntry, LogLevel, SubtitleSegment, WhisperModelOption } from '../types/subtitle';
 import { ExtractedAudioChunk } from './ffmpegService';
 import { LiveProviderRateLimits, recordApiQuotaUsage } from '../utils/quotaTracker';
 import { RawTranscriptSegment, snapSegmentsToSpeechVAD } from '../utils/audioVadSync';
@@ -7,11 +7,54 @@ import {
   isExplicitDailyRpdText,
   markKeyStatus,
 } from '../utils/keyHealthStore';
+import { GROQ_STT_MODELS } from '../config/aiModels';
 
-export const GROQ_STT_LOCKED_CHAIN: readonly WhisperModelOption[] = [
-  'whisper-large-v3',
-  'whisper-large-v3-turbo',
-] as const;
+export const GROQ_STT_LOCKED_CHAIN: readonly WhisperModelOption[] = GROQ_STT_MODELS;
+
+/**
+ * Builds a concise (<= 200 char) Whisper `prompt` hint so Simplified Chinese punctuation
+ * and top active character/glossary names stay consistent without triggering prompt hallucination.
+ */
+export function buildWhisperSttPrompt(
+  languageHint?: string,
+  glossaryEntries?: GlossaryEntry[]
+): string | undefined {
+  const maxLen = 200;
+  const cleanLang = (languageHint || '').trim().toLowerCase();
+  const terms = Array.isArray(glossaryEntries)
+    ? Array.from(
+        new Set(
+          glossaryEntries
+            .map((e) => (e?.originalTerm || '').split(/[,/|]/)[0]?.trim() || '')
+            .filter((t) => t.length >= 2 && t.length <= 24)
+        )
+      ).slice(0, 8)
+    : [];
+
+  if (cleanLang === 'zh') {
+    const base = '以下是简体中文对话，请使用标准简体中文标点符号（，。？！）。';
+    if (terms.length === 0) return base;
+    let out = `${base}词汇：`;
+    for (const term of terms) {
+      const next = out.endsWith('：') ? `${out}${term}` : `${out}、${term}`;
+      if (next.length > maxLen) break;
+      out = next;
+    }
+    return out.slice(0, maxLen);
+  }
+
+  if (terms.length > 0) {
+    let out = 'Names: ';
+    for (const term of terms) {
+      const next = out === 'Names: ' ? `${out}${term}` : `${out}, ${term}`;
+      if (next.length > maxLen) break;
+      out = next;
+    }
+    return out === 'Names: ' ? undefined : out.slice(0, maxLen);
+  }
+
+  return undefined;
+}
 
 const GROQ_TRANSCRIPTION_ENDPOINT = 'https://api.groq.com/openai/v1/audio/transcriptions';
 const CHUNK_DURATION_SECONDS = 900; // 15 minutes
@@ -170,7 +213,8 @@ async function transcribeSingleChunkWithRetry(
   onLog: (message: string, level?: LogLevel) => void,
   shouldAbort?: () => boolean,
   languageHint?: string,
-  preferredKeyOffset = 0
+  preferredKeyOffset = 0,
+  promptHint?: string
 ): Promise<GroqVerboseSegment[]> {
   const candidateKeys = loadCandidateGroqKeys(groqApiKey);
   if (candidateKeys.length === 0) {
@@ -274,8 +318,12 @@ async function transcribeSingleChunkWithRetry(
               filename: chunk.filename,
               mimeType: chunk.blob.type || 'audio/mpeg',
               model: activeModel,
+              temperature: '0',
               ...(languageHint && /^[a-z]{2}$/i.test(languageHint.trim())
                 ? { language: languageHint.trim().toLowerCase() }
+                : {}),
+              ...(promptHint && promptHint.trim()
+                ? { prompt: promptHint.trim().slice(0, 200) }
                 : {}),
               groqApiKey: currentKey,
               timeoutMs: 45_000,
@@ -306,8 +354,12 @@ async function transcribeSingleChunkWithRetry(
           formData.append('model', activeModel);
           formData.append('response_format', 'verbose_json');
           formData.append('timestamp_granularities[]', 'segment');
+          formData.append('temperature', '0');
           if (languageHint && /^[a-z]{2}$/i.test(languageHint.trim())) {
             formData.append('language', languageHint.trim().toLowerCase());
+          }
+          if (promptHint && promptHint.trim()) {
+            formData.append('prompt', promptHint.trim().slice(0, 200));
           }
 
           const directResp = await fetch(GROQ_TRANSCRIPTION_ENDPOINT, {
@@ -515,7 +567,8 @@ export async function transcribeSingleAudioChunkWithGroq(
   preferredModel: WhisperModelOption,
   onLog: (message: string, level?: LogLevel) => void,
   shouldAbort?: () => boolean,
-  languageHint?: string
+  languageHint?: string,
+  promptHint?: string
 ): Promise<Array<{ start: number; end: number; text: string }>> {
   const segs = await transcribeSingleChunkWithRetry(
     chunk,
@@ -523,7 +576,9 @@ export async function transcribeSingleAudioChunkWithGroq(
     preferredModel,
     onLog,
     shouldAbort,
-    languageHint
+    languageHint,
+    0,
+    promptHint
   );
   return segs
     .map((s) => ({
@@ -548,6 +603,9 @@ export interface TranscribeOptions {
   }) => Promise<RawTranscriptSegment[]>;
   shouldAbort?: () => boolean;
   interChunkDelaySeconds?: number;
+  languageHint?: string;
+  glossaryEntries?: GlossaryEntry[];
+  prompt?: string;
 }
 
 /**
@@ -644,6 +702,13 @@ export async function transcribeAudioChunksWithGroq(
       );
     }
 
+    const validLangHint =
+      options.languageHint === 'zh' || options.languageHint === 'en'
+        ? options.languageHint
+        : undefined;
+    const whisperPrompt =
+      options.prompt || buildWhisperSttPrompt(validLangHint, options.glossaryEntries);
+
     let waveRawResults: GroqVerboseSegment[][];
     try {
       waveRawResults = await Promise.all(
@@ -654,8 +719,9 @@ export async function transcribeAudioChunksWithGroq(
             whisperModel,
             onLog,
             options.shouldAbort,
-            undefined,
-            (waveStart + posInWave) % Math.max(1, availableGroqKeyCount)
+            validLangHint,
+            (waveStart + posInWave) % Math.max(1, availableGroqKeyCount),
+            whisperPrompt
           )
         )
       );

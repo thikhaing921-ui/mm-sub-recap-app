@@ -140,8 +140,10 @@ interface PipelinePanelProps {
 }
 
 const GEMINI_MODEL_OPTIONS: { value: GeminiModelOption; label: string }[] = [
-  { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Primary · Flagship)' },
-  { value: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite (Fallback · Fast Free)' },
+  { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Tier 1 · Flagship)' },
+  { value: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Tier 2 · Quality)' },
+  { value: 'gemini-3.6-flash', label: 'gemini-3.6-flash (Tier 3 · Fast)' },
+  { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Tier 4 · Lite Fallback)' },
 ];
 
 const WHISPER_MODEL_OPTIONS: { value: WhisperModelOption; label: string }[] = [
