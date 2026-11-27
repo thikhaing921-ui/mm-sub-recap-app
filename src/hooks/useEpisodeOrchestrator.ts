@@ -346,7 +346,7 @@ export function useEpisodeOrchestrator({
         totalDurationSec,
         partDurationSec,
         overlapSec: DEFAULT_EPISODE_OVERLAP_SEC,
-        outputMode: sessionRef.current?.outputMode || 'subtitle_and_recap',
+        outputMode: sessionRef.current?.outputMode || 'subtitle_only',
         autoNextEnabled: true,
         runState: 'idle',
         activePartIndex: -1,
@@ -412,7 +412,7 @@ export function useEpisodeOrchestrator({
         totalDurationSec,
         partDurationSec,
         overlapSec: DEFAULT_EPISODE_OVERLAP_SEC,
-        outputMode: sessionRef.current?.outputMode || 'subtitle_and_recap',
+        outputMode: sessionRef.current?.outputMode || 'subtitle_only',
         autoNextEnabled: true,
         runState: 'idle',
         activePartIndex: -1,
@@ -970,16 +970,28 @@ export function useEpisodeOrchestrator({
                 );
               }
             } catch (visionErr) {
-              if (isUserAbortError(visionErr) || isQuotaExhaustedError(visionErr)) {
+              if (isUserAbortError(visionErr)) {
+                throw visionErr;
+              }
+              const visionErrMsg =
+                visionErr instanceof Error ? visionErr.message : String(visionErr);
+              if (Boolean(curSettings.enableVisionOcr) && isQuotaExhaustedError(visionErr)) {
                 throw visionErr;
               }
               appendLog(
                 `Part ${partNumber} · Vision`,
-                `Vision OCR အမှားကြောင့် ကျော်လွန်ခဲ့သည် (${
-                  visionErr instanceof Error ? visionErr.message : String(visionErr)
-                }) — Audio STT ဖြင့် ဆက်လက်လုပ်ဆောင်ပါမည်။`,
+                !curSettings.enableVisionOcr && isQuotaExhaustedError(visionErr)
+                  ? `Optional Vision Scene Scan တွင် Quota ပြည့်နေသဖြင့် ကျော်လွန်ပြီး ${
+                      needsRecap ? 'SRT Ground-Truth Recap' : 'Audio STT'
+                    } ဖြင့် ဆက်လက်လုပ်ဆောင်ပါမည် (${visionErrMsg.slice(0, 140)})။`
+                  : `Vision OCR အမှားကြောင့် ကျော်လွန်ခဲ့သည် (${visionErrMsg}) — Audio STT ဖြင့် ဆက်လက်လုပ်ဆောင်ပါမည်။`,
                 'warn'
               );
+              if (!curSettings.enableVisionOcr) {
+                await persistPartialCheckpoint({
+                  visualCompleted: true,
+                });
+              }
             }
           }
         }

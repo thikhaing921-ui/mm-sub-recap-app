@@ -1277,12 +1277,16 @@ export async function executeBurmeseTranslateTask(params: {
   let sawQuotaExhausted = false;
   let sawServerOverload = false;
   let sawTimeout = false;
+  let sawNonQuotaError = false;
   let sawExplicitDailyRpdOnly = true;
   let minTransientRetrySec: number | undefined;
   let lastError = 'All Gemini keys and models exhausted.';
 
   for (let pass = 1; pass <= 2; pass++) {
     if (pass === 2) {
+      if (!sawQuotaExhausted && !sawServerOverload && !sawTimeout && sawNonQuotaError) {
+        break;
+      }
       const { hasNonExhaustedCandidate, minWaitMs } = findSoonestTransientWaitMs(
         'gemini',
         geminiKeys,
@@ -1294,7 +1298,7 @@ export async function executeBurmeseTranslateTask(params: {
       }
       if (minWaitMs > 0) {
         await waitWithRpmCountdown({
-          waitMs: minWaitMs,
+          waitMs: minWaitMs + 400,
           label,
           providerLabel: 'Gemini API (Transient Cooldown Auto-Retry)',
           progressPercent: params.progressPercent,
@@ -1358,8 +1362,12 @@ export async function executeBurmeseTranslateTask(params: {
         continue;
       }
       if (persisted?.status === 'rpm_cooldown' || persisted?.status === 'busy_503') {
-        if (persisted.status === 'rpm_cooldown') sawQuotaExhausted = true;
-        else sawServerOverload = true;
+        if (persisted.status === 'rpm_cooldown') {
+          sawQuotaExhausted = true;
+          sawExplicitDailyRpdOnly = false;
+        } else {
+          sawServerOverload = true;
+        }
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
@@ -1586,6 +1594,7 @@ export async function executeBurmeseTranslateTask(params: {
         });
         markRouterKeyCooldown('gemini', apiKey, 20_000, candidateModel);
       } else {
+        sawNonQuotaError = true;
         rateLimitedKeyIndices.add(keyIdx);
       }
 
@@ -1621,6 +1630,17 @@ export async function executeBurmeseTranslateTask(params: {
   if ((sawServerOverload || sawTimeout) && !sawQuotaExhausted) {
     throw new Error(
       `Google Gemini Server ခေတ္တဝန်အားများနေပါသည် (HTTP 503 High Demand / Timeout — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ စက္ကန့်အနည်းငယ်စောင့်ပြီး Resume ပြန်နှိပ်ပါ။`
+    );
+  }
+  if (!sawQuotaExhausted && sawNonQuotaError) {
+    throw new Error(
+      `Google Gemini (${lockedGeminiChain.join(' -> ')}) ${label} တွင် Request/Response အမှားဖြစ်ပွားပါသည် (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ [${lastError.slice(0, 180)}]`
+    );
+  }
+  if (sawQuotaExhausted && !sawExplicitDailyRpdOnly) {
+    const retryHintSec = minTransientRetrySec ?? 60;
+    throw new Error(
+      `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${lockedGeminiChain.join(' -> ')}) · 1-Min RPM]: ${label} အတွက် Gemini API Key များတွင် ၁ မိနစ် RPM နှုန်းထား ခေတ္တပြည့်သွားပါသည် (နေ့စဉ် RPD ကုန်ခြင်းမဟုတ်ပါ)။ ~${retryHintSec}s စောင့်ပြီး Resume ပြန်နှိပ်ပါ (သို့) Gemini Key ထပ်ထည့်ပါ။ [${lastError.slice(0, 180)}]`
     );
   }
 
@@ -2254,6 +2274,9 @@ export async function executeVisionOcrTask(params: {
 
   for (let pass = 1; pass <= 2; pass++) {
     if (pass === 2) {
+      if (!sawQuotaExhausted && !sawServerOverload && !sawTimeout) {
+        break;
+      }
       let bestWaitMs = Number.POSITIVE_INFINITY;
       let hasCandidate = false;
 
@@ -2282,12 +2305,12 @@ export async function executeVisionOcrTask(params: {
         }
       }
 
-      if (!hasCandidate || !Number.isFinite(bestWaitMs) || bestWaitMs > 45_000) {
+      if (!hasCandidate || !Number.isFinite(bestWaitMs) || bestWaitMs > 75_000) {
         break;
       }
       if (bestWaitMs > 0) {
         await waitWithRpmCountdown({
-          waitMs: bestWaitMs,
+          waitMs: bestWaitMs + 400,
           label,
           providerLabel: 'Vision OCR (Transient Cooldown Auto-Retry)',
           progressPercent: params.progressPercent,

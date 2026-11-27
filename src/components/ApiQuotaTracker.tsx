@@ -42,6 +42,7 @@ import {
   clearKeyHealth,
   formatRemainingDurationLabel,
   getPoolHealthSnapshot,
+  markKeyStatus,
 } from '../utils/keyHealthStore';
 
 interface ApiQuotaTrackerProps {
@@ -417,6 +418,79 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
 
       const summaryParts: string[] = [];
 
+      const syncVerifiedKeyHealth = (
+        provider: 'gemini' | 'groq',
+        apiKey: string,
+        res: VerifiedKeyResult,
+        mapped: ApiKeyLiveStatus
+      ) => {
+        clearKeyHealth(provider, apiKey);
+        if (res.freeTierEligible === false || mapped === 'invalid_key') {
+          markKeyStatus({
+            provider,
+            apiKey,
+            model: '*',
+            status: 'dead_key',
+            detail: res.freeTierDetail || res.message,
+          });
+          return;
+        }
+        const retrySec = res.rateLimits?.retryAfterSeconds;
+        if (res.modelStatuses && Object.keys(res.modelStatuses).length > 0) {
+          for (const [modelId, st] of Object.entries(res.modelStatuses)) {
+            if (st === 'limit_0') {
+              markKeyStatus({
+                provider,
+                apiKey,
+                model: modelId,
+                status: 'rpd_exhausted',
+                detail: res.freeTierDetail || res.message,
+              });
+            } else if (st === 'quota_429') {
+              const isShortGroqCooldown =
+                provider === 'groq' && (retrySec === undefined || retrySec <= 180);
+              markKeyStatus({
+                provider,
+                apiKey,
+                model: modelId,
+                status: isShortGroqCooldown ? 'rpm_cooldown' : 'rpd_exhausted',
+                ...(retrySec !== undefined ? { retryAfterSec: retrySec } : {}),
+                detail: res.freeTierDetail || res.message,
+              });
+            } else if (st === 'server_503') {
+              markKeyStatus({
+                provider,
+                apiKey,
+                model: modelId,
+                status: 'busy_503',
+                detail: res.freeTierDetail || res.message,
+              });
+            }
+          }
+          return;
+        }
+        if (mapped === 'cooldown_429') {
+          const isShortGroqCooldown =
+            provider === 'groq' && (retrySec === undefined || retrySec <= 180);
+          markKeyStatus({
+            provider,
+            apiKey,
+            model: '*',
+            status: isShortGroqCooldown ? 'rpm_cooldown' : 'rpd_exhausted',
+            ...(retrySec !== undefined ? { retryAfterSec: retrySec } : {}),
+            detail: res.freeTierDetail || res.message,
+          });
+        } else if (res.status === 'busy') {
+          markKeyStatus({
+            provider,
+            apiKey,
+            model: '*',
+            status: 'busy_503',
+            detail: res.freeTierDetail || res.message,
+          });
+        }
+      };
+
       const recordProviderPoolResults = (
         provider: 'gemini' | 'groq',
         label: string,
@@ -436,6 +510,7 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
             if (mapped === 'ready') readyNowCount += 1;
             if (res.freeTierEligible === true) freeEligibleCount += 1;
             if (res.freeTierEligible === false || mapped === 'invalid_key') blockedCount += 1;
+            syncVerifiedKeyHealth(provider, k, res, mapped);
             recordLiveKeyVerification({
               provider,
               apiKey: k,
@@ -471,6 +546,7 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
           }
         } else if (singleResult) {
           const mapped = mapVerifyStatus(singleResult.status);
+          syncVerifiedKeyHealth(provider, keys[0], singleResult, mapped);
           recordLiveKeyVerification({
             provider,
             apiKey: keys[0],

@@ -1032,86 +1032,86 @@ export function createGeminiRouter(): Router {
             };
           }
 
-          // Step 2: Real Free-Tier generateContent micro-probe (1-2 output tokens)
+          // Step 2: Real Free-Tier generateContent micro-probe across all 4 active Gemini models
           // Detects hidden HTTP 403 ("free tier is not available for this project"), limit:0, and per-model RPD!
           const client = createGeminiClient(key);
           const modelStatuses: Record<string, ModelProbeStatus> = {};
+          const sleepMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-          const hProbe = await probeGeminiModel(client, 'gemini-4-hydrogen');
-          modelStatuses['gemini-4-hydrogen'] = hProbe.status;
+          for (let mIdx = 0; mIdx < TRACKED_GEMINI_MODELS.length; mIdx++) {
+            const candidateModel = TRACKED_GEMINI_MODELS[mIdx];
+            const probe = await probeGeminiModel(client, candidateModel);
+            modelStatuses[candidateModel] = probe.status;
 
-          if (hProbe.status === 'no_free_tier_403') {
-            markServerKeyDead('gemini', keyFp);
-            return {
-              keyIndex,
-              status: 'invalid_key',
-              freeTierEligible: false,
-              freeTierDetail: 'Free Tier သုံးခွင့်မရှိသော Project (HTTP 403 — Key လဲရန်)',
-              modelStatuses,
-              availableQualityModels,
-              message:
-                'HTTP 403: ဤ Key ၏ Project တွင် Gemini Free Tier သုံးခွင့်မရှိပါ (AI Studio တွင် Project အသစ်ဖြင့် Key ထုတ်ပါ)။',
-            };
+            if (probe.status === 'no_free_tier_403') {
+              markServerKeyDead('gemini', keyFp);
+              return {
+                keyIndex,
+                status: 'invalid_key',
+                freeTierEligible: false,
+                freeTierDetail: 'Free Tier သုံးခွင့်မရှိသော Project (HTTP 403 — Key လဲရန်)',
+                modelStatuses,
+                availableQualityModels,
+                message:
+                  'HTTP 403: ဤ Key ၏ Project တွင် Gemini Free Tier သုံးခွင့်မရှိပါ (AI Studio တွင် Project အသစ်ဖြင့် Key ထုတ်ပါ)။',
+              };
+            }
+            if (probe.status === 'invalid_key') {
+              markServerKeyDead('gemini', keyFp);
+              return {
+                keyIndex,
+                status: 'invalid_key',
+                freeTierEligible: false,
+                freeTierDetail: 'API Key မမှန်ပါ (Invalid)',
+                modelStatuses,
+                availableQualityModels,
+                message: 'Gemini API Key မမှန်ပါ။',
+              };
+            }
+
+            if (mIdx < TRACKED_GEMINI_MODELS.length - 1) {
+              await sleepMs(150);
+            }
           }
-          if (hProbe.status === 'invalid_key') {
-            markServerKeyDead('gemini', keyFp);
-            return {
-              keyIndex,
-              status: 'invalid_key',
-              freeTierEligible: false,
-              freeTierDetail: 'API Key မမှန်ပါ (Invalid)',
-              modelStatuses,
-              availableQualityModels,
-              message: 'Gemini API Key မမှန်ပါ။',
-            };
-          }
 
-          const liteModel =
-            GEMINI_VISION_OCR_MODELS[GEMINI_VISION_OCR_MODELS.length - 1] ||
-            'gemini-3.5-flash-lite';
-          const fProbe = await probeGeminiModel(client, liteModel);
-          modelStatuses[liteModel] = fProbe.status;
-
-          if (fProbe.status === 'no_free_tier_403') {
-            markServerKeyDead('gemini', keyFp);
-            return {
-              keyIndex,
-              status: 'invalid_key',
-              freeTierEligible: false,
-              freeTierDetail: 'Free Tier သုံးခွင့်မရှိသော Project (HTTP 403 — Key လဲရန်)',
-              modelStatuses,
-              availableQualityModels,
-              message:
-                'HTTP 403: ဤ Key ၏ Project တွင် Gemini Free Tier သုံးခွင့်မရှိပါ (AI Studio တွင် Project အသစ်ဖြင့် Key ထုတ်ပါ)။',
-            };
-          }
+          const shortModelTag = (modelId: string) =>
+            modelId === 'gemini-4-hydrogen'
+              ? '4H'
+              : modelId === 'gemini-3.8-flash'
+              ? '3.8'
+              : modelId === 'gemini-3.6-flash'
+              ? '3.6'
+              : modelId === 'gemini-3.5-flash-lite'
+              ? '3.5L'
+              : modelId.replace(/^gemini-/, '');
 
           const fmt = (st: ModelProbeStatus) =>
             st === 'ready'
               ? '✓'
               : st === 'server_503'
-              ? '503 Busy'
+              ? '503'
               : st === 'quota_429'
-              ? '429 RPD'
+              ? '429'
               : st === 'limit_0'
-              ? 'Limit 0'
+              ? 'Limit0'
               : '✕';
 
-          const summaryDetail = `Hydrogen: ${fmt(hProbe.status)} · Flash-Lite: ${fmt(fProbe.status)}`;
-          const hReady = hProbe.status === 'ready';
-          const fReady = fProbe.status === 'ready';
-          const anyReadyNow = hReady || fReady;
-          const anyBusy503 =
-            hProbe.status === 'server_503' || fProbe.status === 'server_503';
+          const summaryDetail = TRACKED_GEMINI_MODELS.map(
+            (m) => `${shortModelTag(m)}:${fmt(modelStatuses[m] || 'error')}`
+          ).join(' · ');
 
-          if (anyReadyNow) {
+          const readyModels = TRACKED_GEMINI_MODELS.filter((m) => modelStatuses[m] === 'ready');
+          const busy503Models = TRACKED_GEMINI_MODELS.filter(
+            (m) => modelStatuses[m] === 'server_503'
+          );
+          const quota429Models = TRACKED_GEMINI_MODELS.filter(
+            (m) => modelStatuses[m] === 'quota_429'
+          );
+          const allLimit0 = TRACKED_GEMINI_MODELS.every((m) => modelStatuses[m] === 'limit_0');
+
+          if (readyModels.length > 0) {
             clearServerKeyHealth('gemini', keyFp);
-            const msg =
-              hReady && fReady
-                ? `Free Tier အသင့် (${summaryDetail})`
-                : hReady
-                ? `Free Tier အသင့် — Hydrogen ✓ (${summaryDetail})`
-                : `Free Tier အသင့် — Flash-Lite ✓ (${summaryDetail})`;
+            const readyTags = readyModels.map(shortModelTag).join(', ');
             return {
               keyIndex,
               status: 'ready',
@@ -1119,11 +1119,11 @@ export function createGeminiRouter(): Router {
               freeTierDetail: summaryDetail,
               modelStatuses,
               availableQualityModels,
-              message: msg,
+              message: `Free Tier အသင့် (${readyModels.length}/${TRACKED_GEMINI_MODELS.length}: ${readyTags}) — ${summaryDetail}`,
             };
           }
 
-          if (anyBusy503) {
+          if (busy503Models.length > 0) {
             return {
               keyIndex,
               status: 'busy',
@@ -1135,28 +1135,28 @@ export function createGeminiRouter(): Router {
             };
           }
 
-          if (hProbe.status === 'quota_429' || fProbe.status === 'quota_429') {
+          if (quota429Models.length > 0) {
             return {
               keyIndex,
               status: 'cooldown_429',
               freeTierEligible: true,
-              freeTierDetail: `Free Tier မှန် · ယနေ့ RPD ပြည့် (${summaryDetail})`,
+              freeTierDetail: `Free Tier မှန် · Quota/RPD ပြည့် (${summaryDetail})`,
               modelStatuses,
               availableQualityModels,
-              message: `Free Tier သုံးခွင့်ရှိသော်လည်း ယနေ့ RPD Quota ပြည့်နေပါသည် (${summaryDetail})။`,
+              message: `Free Tier သုံးခွင့်ရှိသော်လည်း စမ်းသပ်ထားသော Model များတွင် Quota/RPD ပြည့်နေပါသည် (${summaryDetail})။`,
             };
           }
 
-          if (hProbe.status === 'limit_0' && fProbe.status === 'limit_0') {
+          if (allLimit0) {
             markServerKeyDead('gemini', keyFp);
             return {
               keyIndex,
               status: 'invalid_key',
               freeTierEligible: false,
-              freeTierDetail: 'Free Tier Limit = 0 (Billing လိုအပ်သည်)',
+              freeTierDetail: `Free Tier Limit = 0 (${summaryDetail})`,
               modelStatuses,
               availableQualityModels,
-              message: 'ဤ Gemini Key တွင် Free Tier Limit 0 ဖြစ်နေသဖြင့် အခမဲ့သုံးမရပါ။',
+              message: `ဤ Gemini Key တွင် စစ်ဆေးသော Model အားလုံး Free Tier Limit 0 ဖြစ်နေသဖြင့် အခမဲ့သုံးမရပါ (${summaryDetail})။`,
             };
           }
 
@@ -1181,16 +1181,15 @@ export function createGeminiRouter(): Router {
       const verifySingleGroq = async (key: string, keyIndex: number): Promise<KeyVerifyItem> => {
         const keyFp = getProviderKeyFingerprint('groq', key);
         try {
-          // Zero-cost models list check — uses 0 audio seconds and captures live headers if exposed
+          // Step 1: Zero-cost models list check — confirms key auth and exposed model IDs
           const qResp = await fetch('https://api.groq.com/openai/v1/models', {
             method: 'GET',
             headers: {
               Authorization: `Bearer ${key}`,
             },
           });
-          const rateLimits = extractGroqLiveRateLimits(qResp.headers);
+          let rateLimits = extractGroqLiveRateLimits(qResp.headers);
           if (qResp.ok) {
-            clearServerKeyHealth('groq', keyFp);
             let whisperReady = true;
             let qwenVisionReady = false;
             try {
@@ -1201,16 +1200,92 @@ export function createGeminiRouter(): Router {
             } catch {
               // ignore parse error
             }
+
+            const targetGroqModel = GROQ_VISION_FREE_MODELS[0] || 'qwen/qwen3.8-27b';
+            const modelStatuses: Record<string, ModelProbeStatus> = {};
+
+            // Step 2: Live 1-token micro-probe on Groq Qwen to read real x-ratelimit-* & catch live 429
+            if (probeFreeTier) {
+              try {
+                const probeCtrl = new AbortController();
+                const probeTimer = setTimeout(() => probeCtrl.abort(), 10_000);
+                try {
+                  const chatResp = await fetch(
+                    'https://api.groq.com/openai/v1/chat/completions',
+                    {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${key}`,
+                      },
+                      body: JSON.stringify({
+                        model: targetGroqModel,
+                        messages: [{ role: 'user', content: 'OK' }],
+                        max_tokens: 2,
+                        temperature: 0,
+                      }),
+                      signal: probeCtrl.signal,
+                    }
+                  );
+                  const probeLimits = extractGroqLiveRateLimits(chatResp.headers);
+                  if (probeLimits) {
+                    rateLimits = { ...(rateLimits || {}), ...probeLimits };
+                  }
+                  if (chatResp.ok) {
+                    modelStatuses[targetGroqModel] = 'ready';
+                  } else if (chatResp.status === 429) {
+                    modelStatuses[targetGroqModel] = 'quota_429';
+                    return {
+                      keyIndex,
+                      status: 'cooldown_429',
+                      freeTierEligible: true,
+                      freeTierDetail: `Groq ${targetGroqModel} HTTP 429 Rate Limit/Quota ထိနေသည်`,
+                      modelStatuses,
+                      message: `Groq HTTP 429 Rate Limit (${targetGroqModel}) — ခေတ္တစောင့်ပြီး ပြန်သုံးနိုင်ပါသည်။`,
+                      rateLimits,
+                    };
+                  } else if (chatResp.status === 401 || chatResp.status === 403) {
+                    modelStatuses[targetGroqModel] = 'invalid_key';
+                    markServerKeyDead('groq', keyFp);
+                    return {
+                      keyIndex,
+                      status: 'invalid_key',
+                      freeTierEligible: false,
+                      freeTierDetail: `Key မမှန်ပါ (HTTP ${chatResp.status})`,
+                      modelStatuses,
+                      message: `Groq Key မမှန်ပါ (HTTP ${chatResp.status})။`,
+                      rateLimits,
+                    };
+                  } else if (chatResp.status === 502 || chatResp.status === 503 || chatResp.status === 504) {
+                    modelStatuses[targetGroqModel] = 'server_503';
+                  } else {
+                    modelStatuses[targetGroqModel] = 'error';
+                  }
+                } finally {
+                  clearTimeout(probeTimer);
+                }
+              } catch {
+                // Keep Whisper models check valid if live chat micro-probe times out
+                modelStatuses[targetGroqModel] = 'error';
+              }
+            }
+
+            clearServerKeyHealth('groq', keyFp);
+            const remReqSuffix =
+              rateLimits?.remainingRequests !== undefined && rateLimits?.limitRequests !== undefined
+                ? ` (${rateLimits.remainingRequests}/${rateLimits.limitRequests} req left)`
+                : '';
             const detailLabel = whisperReady
               ? qwenVisionReady
-                ? 'Free Tier ✓ · Whisper v3 + Qwen 3.8 Vision/Text အသင့်'
-                : 'Free Tier ✓ · Whisper v3 + Free Text အသင့်'
-              : 'Free Tier ✓ · Models OK';
+                ? `Free Tier ✓ · Whisper v3 + Qwen 3.8 Vision/Text${remReqSuffix}`
+                : `Free Tier ✓ · Whisper v3 + Free Text${remReqSuffix}`
+              : `Free Tier ✓ · Models OK${remReqSuffix}`;
             return {
               keyIndex,
               status: 'ready',
               freeTierEligible: true,
               freeTierDetail: detailLabel,
+              modelStatuses: Object.keys(modelStatuses).length > 0 ? modelStatuses : undefined,
               message: qwenVisionReady
                 ? 'Groq API Key မှန်ကန်ပြီး Whisper STT + Qwen 3.8 Vision Fallback အသင့်ဖြစ်နေပါသည်။'
                 : 'Groq API Key မှန်ကန်ပြီး Free Tier Whisper အသင့်ဖြစ်နေပါသည်။',
