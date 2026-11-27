@@ -85,6 +85,39 @@ const PROPER_NOUN_OR_BRAND_RE = /\b(?:[A-Z][A-Za-z0-9'.-]{1,18}|[a-z][A-Z][A-Za-
 // Mixed-script hybrid typo glued directly to Myanmar letters (e.g. "ကittenဆရာ", "ကCat", "runမယ်")
 const HYBRID_MIXED_SCRIPT_RE = /[\u1000-\u109F][A-Za-z]+|[A-Za-z]+[\u1000-\u109F]/;
 
+function stripLoanwordsForHybridScan(text: string): string {
+  return text.replace(/\b[A-Za-z]{2,12}\b/g, (word) =>
+    ALLOWED_COMMON_LOANWORDS.has(word.toLowerCase()) ? ' ' : word
+  );
+}
+
+/**
+ * Detects Myanmar consonants glued directly to Latin letters without whitespace (hybrid OCR/translation typos).
+ */
+export function hasGluedMyanmarLatinHybrid(
+  burmeseText: string,
+  glossaryEntries: GlossaryEntry[] = []
+): boolean {
+  const raw = stripFormattingTagsForCount(burmeseText || '').trim();
+  if (!raw) return false;
+  let sanitized = raw;
+  for (const entry of glossaryEntries) {
+    const allowedTerms = [entry?.myanmarTranslation, entry?.originalTerm]
+      .filter((t): t is string => Boolean(t && t.trim()))
+      .flatMap((t) => t.split(/[,/|]/).map((s) => s.trim()))
+      .filter((t) => t.length >= 2);
+    for (const term of allowedTerms) {
+      if (!FOREIGN_NON_MYANMAR_SCRIPT_RE.test(term) || term === entry?.myanmarTranslation?.trim()) {
+        const re = isLatinLikeTerm(term)
+          ? new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(term)}(?![A-Za-z0-9])`, 'gi')
+          : new RegExp(escapeRegExp(term), 'g');
+        sanitized = sanitized.replace(re, ' ');
+      }
+    }
+  }
+  return HYBRID_MIXED_SCRIPT_RE.test(stripLoanwordsForHybridScan(sanitized));
+}
+
 const ALLOWED_COMMON_LOANWORDS = new Set([
   'ok',
   'okay',
@@ -194,7 +227,7 @@ export function hasForeignScriptLeak(
   );
 
   // 1B. Mixed-script hybrid typo glued directly to Myanmar script (e.g. "ကittenဆရာ", excluding allowed loanwords)
-  if (HYBRID_MIXED_SCRIPT_RE.test(withoutAllowedLoanwords)) {
+  if (hasGluedMyanmarLatinHybrid(sanitized, glossaryEntries)) {
     return true;
   }
 
@@ -848,6 +881,9 @@ export function polishTranslatedSegments(
     // 1. Glossary Term Enforcement + Clean Prefix Removal + Smart Burmese Line Wrapping
     const polishBurmeseField = (raw: string | undefined, countWrap: boolean): string | undefined => {
       if (!raw || !raw.trim()) return raw;
+      if (hasGluedMyanmarLatinHybrid(raw, glossaryEntries)) {
+        return raw;
+      }
       const cleanedRaw = isVisual ? stripVisualBracketPrefix(raw) : raw;
       const gRes = enforceGlossaryOnBurmeseText(seg.originalText, cleanedRaw, compiledRules);
       if (gRes.fixes > 0) glossaryFixes += gRes.fixes;

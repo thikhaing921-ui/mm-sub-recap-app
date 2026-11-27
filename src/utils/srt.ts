@@ -312,6 +312,67 @@ export function segmentNeedsSecondaryTranslation(
 }
 
 /**
+ * True when the segment has non-empty Myanmar script in any dedicated translation field.
+ */
+export function hasMyanmarExportText(seg: SubtitleSegment): boolean {
+  const candidates = [seg.perfectBurmeseText, seg.burmeseText, seg.slangBurmeseText]
+    .map((t) => (t || '').trim())
+    .filter(Boolean);
+  return candidates.some((t) => hasMyanmarScript(t));
+}
+
+export function resolveExportMyanmarText(
+  seg: SubtitleSegment,
+  mode:
+    | 'burmese'
+    | 'perfect_myanmar'
+    | 'slang_myanmar'
+    | 'english'
+    | 'bilingual',
+  preferSlang?: boolean,
+  episodeSourceLang?: SourceLanguageType
+): string {
+  const { myanmar, perfectMyanmar, slangMyanmar } = resolveSegmentLanguages(
+    seg,
+    preferSlang,
+    episodeSourceLang
+  );
+  if (mode === 'perfect_myanmar') {
+    return (perfectMyanmar || myanmar || '').trim();
+  }
+  if (mode === 'slang_myanmar') {
+    return (slangMyanmar || myanmar || '').trim();
+  }
+  if (mode === 'burmese') {
+    return (myanmar || '').trim();
+  }
+  return (myanmar || perfectMyanmar || slangMyanmar || '').trim();
+}
+
+export function filterSegmentsForMyanmarExport(
+  segments: SubtitleSegment[],
+  mode:
+    | 'burmese'
+    | 'perfect_myanmar'
+    | 'slang_myanmar'
+    | 'english'
+    | 'bilingual' = 'perfect_myanmar',
+  preferSlang?: boolean,
+  episodeSourceLang?: SourceLanguageType
+): SubtitleSegment[] {
+  if (mode === 'english') return segments;
+  const lang = episodeSourceLang ?? detectTranscriptSourceLanguage(segments);
+  return segments.filter((seg) => {
+    if (mode === 'bilingual') {
+      const { secondary } = resolveSegmentLanguages(seg, preferSlang, lang);
+      const my = resolveExportMyanmarText(seg, 'burmese', preferSlang, lang);
+      return Boolean(secondary?.trim() || my);
+    }
+    return Boolean(resolveExportMyanmarText(seg, mode, preferSlang, lang));
+  });
+}
+
+/**
  * Returns true if the segment has source/translated content but does not have a dedicated Myanmar Slang translation yet.
  */
 export function segmentNeedsSlangTranslation(seg: SubtitleSegment): boolean {
@@ -342,50 +403,54 @@ export function buildSrtContent(
   const episodeSourceLang = detectTranscriptSourceLanguage(cleanSegments);
   const useStyling = Boolean(stylingConfig && stylingConfig.enabled);
 
-  return cleanSegments
-    .map((seg, index) => {
-      const idx = index + 1;
-      const timeRange = formatTimestampRange(seg.startTime, seg.endTime);
-      const { secondary, myanmar, perfectMyanmar, slangMyanmar } = resolveSegmentLanguages(
-        seg,
-        preferSlang,
-        episodeSourceLang
-      );
+  const blocks: string[] = [];
+  let cueIndex = 0;
+  for (const seg of cleanSegments) {
+    const timeRange = formatTimestampRange(seg.startTime, seg.endTime);
+    const { secondary } = resolveSegmentLanguages(seg, preferSlang, episodeSourceLang);
+    const exportMyanmar = resolveExportMyanmarText(
+      seg,
+      mode === 'bilingual' ? 'burmese' : mode,
+      preferSlang,
+      episodeSourceLang
+    );
 
-      let text = '';
-      if (mode === 'perfect_myanmar') {
-        const raw = perfectMyanmar || myanmar || secondary;
-        text = useStyling ? applySrtStylingToText(raw, stylingConfig!).text : raw;
-      } else if (mode === 'slang_myanmar') {
-        const raw = slangMyanmar || myanmar || secondary;
-        text = useStyling ? applySrtStylingToText(raw, stylingConfig!).text : raw;
-      } else if (mode === 'burmese') {
-        const raw = myanmar || secondary;
-        text = useStyling ? applySrtStylingToText(raw, stylingConfig!).text : raw;
-      } else if (mode === 'english') {
-        const raw = secondary || myanmar;
-        text = useStyling ? applySrtStylingToText(raw, stylingConfig!).text : raw;
+    let text = '';
+    if (mode === 'perfect_myanmar' || mode === 'slang_myanmar' || mode === 'burmese') {
+      if (!exportMyanmar) continue;
+      text = useStyling
+        ? applySrtStylingToText(exportMyanmar, stylingConfig!).text
+        : exportMyanmar;
+    } else if (mode === 'english') {
+      const raw = secondary || exportMyanmar;
+      if (!raw?.trim()) continue;
+      text = useStyling ? applySrtStylingToText(raw, stylingConfig!).text : raw;
+    } else {
+      const myanmar = exportMyanmar;
+      const sec = (secondary || '').trim();
+      if (!sec && !myanmar) continue;
+      if (sec && myanmar) {
+        const styledSec = useStyling
+          ? applySrtStylingToText(sec, stylingConfig!, { isSecondaryLanguage: true }).text
+          : sec;
+        const styledMy = useStyling
+          ? applySrtStylingToText(myanmar, stylingConfig!).text
+          : myanmar;
+        text = `${styledSec}\n${styledMy}`;
+      } else if (myanmar) {
+        text = useStyling ? applySrtStylingToText(myanmar, stylingConfig!).text : myanmar;
       } else {
-        // 'bilingual': Strictly pair Secondary (EN for Chinese drama, ZH for English drama) + Myanmar, NEVER the original language
-        if (secondary && myanmar) {
-          const styledSec = useStyling
-            ? applySrtStylingToText(secondary, stylingConfig!, { isSecondaryLanguage: true }).text
-            : secondary;
-          const styledMy = useStyling
-            ? applySrtStylingToText(myanmar, stylingConfig!).text
-            : myanmar;
-          text = `${styledSec}\n${styledMy}`;
-        } else if (myanmar) {
-          text = useStyling ? applySrtStylingToText(myanmar, stylingConfig!).text : myanmar;
-        } else {
-          text = useStyling
-            ? applySrtStylingToText(secondary, stylingConfig!, { isSecondaryLanguage: true }).text
-            : secondary;
-        }
+        text = useStyling
+          ? applySrtStylingToText(sec, stylingConfig!, { isSecondaryLanguage: true }).text
+          : sec;
       }
-      return `${idx}\r\n${timeRange}\r\n${text}\r\n`;
-    })
-    .join('\r\n');
+    }
+
+    if (!text.trim()) continue;
+    cueIndex += 1;
+    blocks.push(`${cueIndex}\r\n${timeRange}\r\n${text}\r\n`);
+  }
+  return blocks.join('\r\n');
 }
 
 /**

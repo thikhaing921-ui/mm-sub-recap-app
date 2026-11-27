@@ -18,6 +18,11 @@ import {
 } from '../utils/srt';
 import { RawTranscriptSegment, snapSegmentsToSpeechVAD } from '../utils/audioVadSync';
 import { hasForeignScriptLeak } from '../utils/subtitleQualityEngine';
+
+const PROMPT_TERMINOLOGY_ITEM_EXAMPLES =
+  '`剧本 -> ဇာတ်ညွှန်း`, `电钻 -> လျှပ်စစ်ဖောက်စက်`, `电烙铁 -> ဂဟေဆော်တံ`, `限定版 -> Limited Edition`, `纳戒 -> သိုလှောင်လက်စွပ်`';
+const PROMPT_TERMINOLOGY_RANK_EXAMPLES =
+  '`宗主 -> ဂိုဏ်းချုပ်`, `总裁/霸总 -> CEO / သူဌေးကြီး`';
 import { ExtractedAudioChunk } from './ffmpegService';
 import {
   buildWhisperSttPrompt,
@@ -117,7 +122,7 @@ function buildSystemInstruction(
     isFormalGenre
       ? '- Use clear modern broadcast Burmese; 100% pure Myanmar Unicode script (ZERO Chinese/CJK/Japanese/Korean/Thai or hybrid typos).'
       : '- ANTI-TRANSLATIONESE & PRO-DROP: Strictly natural spoken Burmese (`တယ်/ရဲ့/မှာ/မယ်/ဘူး/ပဲ/နော်`), NEVER literary (`သည်/၏/၌/၎င်း/မည်/ဖြစ်သည်`) or stiff textbook words (`ပြုလုပ်`->`လုပ်`, `ဖြစ်ပေါ်`->`ဖြစ်`, `စတင်`->`စ`, `အလွန်`->`အရမ်း/တော်တော်`, `မည်သို့ပင်ဖြစ်စေ`->`ဘယ်လိုပဲဖြစ်ဖြစ်`). Drop obvious pronouns (`ငါက/မင်းက/သူက/ငါ့ရဲ့`) via natural Pro-Drop and match scene emotion with particles (`...ကွာ`, `...ဟ`, `...လေ`, `...ပေါ့`, `...တုန်း`, `...နော်`). 100% pure Myanmar Unicode script (ZERO CJK/hybrid typos).',
-    '- 4-CATEGORY TERMINOLOGY STANDARD: (1) People/Places: phonetic transliteration only, never literal meaning (`萧炎 -> ရှောင်ယန်`); (2) Ranks/Titles: Myanmar cinema standards (`宗主 -> ဂိုဏ်းချုပ်`, `总裁/霸总 -> CEO / သူဌေးကြီး`); (3) Items/Techniques/Everyday: clear natural Burmese (`剧本 -> ဇာတ်ညွှန်း`, `电钻 -> လျှပ်စစ်ဖောက်စက်`, `限定版 -> Limited Edition`, `纳戒 -> သိုလှောင်လက်စွပ်`); (4) Honorifics & Social Media: relational terms (`师兄 -> ဂိုဏ်းတူအစ်ကို`, `大小姐 -> သခင်မလေး`) & natural social CTAs (`Like, Subscribe, Share လုပ်ပေးကြပါဦး`).',
+    `- 4-CATEGORY TERMINOLOGY STANDARD: (1) People/Places: phonetic transliteration only, never literal meaning (\`萧炎 -> ရှောင်ယန်\`); (2) Ranks/Titles: Myanmar cinema standards (${PROMPT_TERMINOLOGY_RANK_EXAMPLES}); (3) Items/Techniques/Everyday: clear natural Burmese (${PROMPT_TERMINOLOGY_ITEM_EXAMPLES}); (4) Honorifics & Social Media: relational terms (\`师兄 -> ဂိုဏ်းတူအစ်ကို\`, \`大小姐 -> သခင်မလေး\`) & natural social CTAs (\`Like, Subscribe, Share လုပ်ပေးကြပါဦး\`).`,
     '- Speaker pronouns (`speakerGender` / `sceneSpeakerHint` / context): `female` => ကျွန်မ/ညီမ/ရှင့်/ဟ; `male` => ကျွန်တော်/ဗျ/ကွာ; `child` => သား/သမီး; `unknown` => omit subject or use `ငါ` (NEVER default to `ကျွန်တော်`).',
     '- Punchy screen readability (<=2 lines via `\\n`, <=44 chars/line). For `onScreenCaption: true`, output clean dialogue ONLY—no `(စာတန်း)` or `[On-Screen]` tags.',
   ].join('\n');
@@ -877,11 +882,13 @@ export async function translateSubtitlesInBatches(
   // Targeted 1-pass Pure Burmese Foreign-Script Cleanup Guard:
   // Catches any stray CJK/Hanzi/Kana/Hangul or untranslated English phrase leaks and rewrites ONLY those lines via Gemini.
   if (!options.onlyMissingEnglish && !options.shouldAbort?.()) {
-    const leakedSegments = workingSegments.filter(
-      (seg) =>
-        Boolean(seg.burmeseText?.trim()) &&
-        hasForeignScriptLeak(seg.burmeseText, glossaryEntries)
-    );
+    const segmentHasBurmeseLeak = (seg: SubtitleSegment): boolean => {
+      const fields = [seg.burmeseText, seg.perfectBurmeseText, seg.slangBurmeseText];
+      return fields.some(
+        (text) => Boolean(text?.trim()) && hasForeignScriptLeak(text!, glossaryEntries)
+      );
+    };
+    const leakedSegments = workingSegments.filter(segmentHasBurmeseLeak);
 
     if (leakedSegments.length > 0) {
       onLog(
@@ -895,7 +902,7 @@ export async function translateSubtitlesInBatches(
 
       const cleanupSystemInstruction = [
         buildSystemInstruction(genre, isSlangRequested, episodeSourceLang, glossaryEntries, true),
-        'CRITICAL CLEANUP TASK: Each input item had stray Chinese/CJK/Japanese/Korean or untranslated English words leaked into `currentDraft`. Match the tone and pronouns of `prevLine` / `nextLine` (read-only context) and rewrite ONLY `burmese` for each `id` in 100% pure, natural spoken Myanmar script with ZERO foreign-script leaks, preserving Glossary spellings.',
+        'CRITICAL CLEANUP TASK: Each input item had stray Chinese/CJK/Japanese/Korean, untranslated English words, or Latin letters glued inside Myanmar words (hybrid typos like `ကittenဆရာ` / `ကittenစာ` → rewrite as natural pure Burmese e.g. `ကြောင်ဆရာ` / `ကြောင်စာ`) in `currentDraft`. Match the tone and pronouns of `prevLine` / `nextLine` (read-only context) and rewrite ONLY `burmese` for each `id` in 100% pure, natural spoken Myanmar script with ZERO foreign-script leaks, preserving Glossary spellings.',
       ].join('\n\n');
 
       const CLEANUP_SLICE_SIZE = 25;
@@ -1188,8 +1195,8 @@ export async function extractGlossaryFromTranscript(
     'Analyze the provided subtitle transcript and extract recurring character names, honorifics/titles, sects/ranks, items/techniques/slang, or key locations.',
     'Follow this 4-CATEGORY TERMINOLOGY STANDARD strictly for every `myanmarTranslation`:',
     '1. People & Places: Phonetic Burmese transliteration only — do NOT translate literal meaning (e.g., `萧炎 -> ရှောင်ယန်`).',
-    '2. Ranks & Titles: Standard Myanmar drama terms (e.g., `宗主 -> ဂိုဏ်းချုပ်`, `总裁/霸总 -> CEO / သူဌေးကြီး`).',
-    '3. Items, Techniques & Everyday Nouns: Natural meaningful Burmese (e.g., `剧本 -> ဇာတ်ညွှန်း`, `电钻 -> လျှပ်စစ်ဖောက်စက်`, `限定版 -> Limited Edition`, `纳戒 -> သိုလှောင်လက်စွပ်`).',
+    `2. Ranks & Titles: Standard Myanmar drama terms (e.g., ${PROMPT_TERMINOLOGY_RANK_EXAMPLES}).`,
+    `3. Items, Techniques & Everyday Nouns: Natural meaningful Burmese (e.g., ${PROMPT_TERMINOLOGY_ITEM_EXAMPLES}).`,
     '4. Honorifics & Chinese Slang/Social Terms: Natural spoken Burmese equivalents matching speaker relationship (e.g., `师兄 -> ဂိုဏ်းတူအစ်ကို`, `大小姐 -> သခင်မလေး`), avoiding stiff literal textbook phrasing.',
     'Return ONLY a valid JSON array of objects (no markdown fences, no commentary), each containing:',
     '- "originalTerm": exact name, title, or special term from the transcript',

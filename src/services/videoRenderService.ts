@@ -1024,14 +1024,20 @@ function buildCachedVisualCaptionBitmap(
   episodeSourceLang?: 'zh' | 'en'
 ): CachedVisualCaptionBitmap {
   const resolved = resolveSegmentLanguages(segment, slangMode, episodeSourceLang);
+  const myanmarLine = (
+    slangMode
+      ? resolved.slangMyanmar || resolved.myanmar || ''
+      : resolved.perfectMyanmar || resolved.myanmar || ''
+  ).trim();
+  const secondaryLine = (resolved.secondary || '').trim();
   const rawText =
     overlayMode === 'english'
-      ? (resolved.secondary || resolved.myanmar || segment.originalText || '').trim()
+      ? (secondaryLine || myanmarLine).trim()
       : overlayMode === 'bilingual'
-      ? resolved.secondary && resolved.myanmar
-        ? `${resolved.secondary}\n${resolved.myanmar}`
-        : (resolved.myanmar || resolved.secondary || segment.originalText || '').trim()
-      : (resolved.myanmar || resolved.secondary || segment.originalText || '').trim();
+      ? secondaryLine && myanmarLine
+        ? `${secondaryLine}\n${myanmarLine}`
+        : myanmarLine || secondaryLine
+      : myanmarLine;
 
   if (!rawText) {
     const dummy = document.createElement('canvas');
@@ -3009,40 +3015,50 @@ function buildAssScriptForNativeFfmpeg(
     if (relEnd <= relStart + 0.03) continue;
 
     const resolved = resolveSegmentLanguages(seg, slangMode, episodeSourceLang);
-    const myanmarLine = (resolved.myanmar || seg.originalText || '').trim();
+    const myanmarLine = (
+      slangMode
+        ? resolved.slangMyanmar || resolved.myanmar || ''
+        : resolved.perfectMyanmar || resolved.myanmar || ''
+    ).trim();
     const secondaryLine = (
       episodeSourceLang === 'en' ? resolved.chinese : resolved.english
     ).trim();
-
-    let assParts: string[] = [];
-    if (overlayMode === 'english') {
-      assParts = [formatLineForAss(secondaryLine || myanmarLine, true)];
-    } else if (overlayMode === 'bilingual') {
-      assParts = secondaryLine
-        ? [formatLineForAss(secondaryLine, true), formatLineForAss(myanmarLine, false)]
-        : [formatLineForAss(myanmarLine, false)];
-    } else {
-      assParts = [formatLineForAss(myanmarLine, false)];
-    }
-
-    const cleanAssText = assParts.filter(Boolean).join('\\N');
-    if (!cleanAssText) continue;
 
     // Track 2: Floating Visual OCR caption on Layer 1 — intentionally excluded from `rawIntervals`
     // so Native FFmpeg's bottom `blurBand` ONLY triggers during spoken audio dialogue!
     if (isVisualOcrSegment(seg)) {
       if (overlayStyle.showVisualCaptions === false) continue;
+      if (!myanmarLine) continue;
       const overlappingVisuals = findOverlappingVisualSegments(allVisualSegments, seg);
       const pos = resolveVisualCaptionPosition(seg, overlappingVisuals);
       const visualPosX = Math.round((pos.xPct / 100) * width);
       const visualPosY = Math.round((pos.yPct / 100) * height);
+      const visualAssText = formatLineForAss(myanmarLine, false);
+      if (!visualAssText) continue;
       events.push(
         `Dialogue: 1,${formatAssTime(relStart)},${formatAssTime(
           relEnd
-        )},VisualCaption,,0,0,0,,{\\an5\\pos(${visualPosX},${visualPosY})}${cleanAssText}`
+        )},VisualCaption,,0,0,0,,{\\an5\\pos(${visualPosX},${visualPosY})}${visualAssText}`
       );
       continue;
     }
+
+    let assParts: string[] = [];
+    if (overlayMode === 'english') {
+      const line = secondaryLine || myanmarLine;
+      if (!line) continue;
+      assParts = [formatLineForAss(line, true)];
+    } else if (overlayMode === 'bilingual') {
+      if (secondaryLine) assParts.push(formatLineForAss(secondaryLine, true));
+      if (myanmarLine) assParts.push(formatLineForAss(myanmarLine, false));
+      if (assParts.filter(Boolean).length === 0) continue;
+    } else {
+      if (!myanmarLine) continue;
+      assParts = [formatLineForAss(myanmarLine, false)];
+    }
+
+    const cleanAssText = assParts.filter(Boolean).join('\\N');
+    if (!cleanAssText) continue;
 
     // Track 1: Spoken audio dialogue on Layer 0 + triggers bottom blurBand interval
     rawIntervals.push({ start: relStart, end: relEnd });

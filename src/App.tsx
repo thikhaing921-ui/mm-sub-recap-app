@@ -17,6 +17,7 @@ import {
   buildSrtContent,
   detectTranscriptSourceLanguage,
   downloadSrtFile,
+  hasMyanmarExportText,
   expandSegmentsForPagedDisplay,
   filterOutDemoSegments,
   mergeSegmentWithNext,
@@ -1427,8 +1428,15 @@ export default function App() {
                     if (existingVisualCount === 0 && incomingVisuals.length > 0) {
                       const captions = segmentsToVisualOcrCaptions(incomingVisuals);
                       const mergeRes = mergeAudioAndVisualDialogue(segments, captions);
-                      if (mergeRes.keptVisualCount > 0) {
-                        setSegments(mergeRes.mergedSegments);
+                      const mergedWithoutBlankOcr = mergeRes.mergedSegments.filter(
+                        (s) =>
+                          !(s.source === 'visual_ocr' || s.isVisualOcr) ||
+                          hasMyanmarExportText(s)
+                      );
+                      const addedVisualCount =
+                        mergedWithoutBlankOcr.length - segments.length;
+                      if (addedVisualCount > 0) {
+                        setSegments(mergedWithoutBlankOcr);
                         setCheckpoint((prev) => ({
                           ...prev,
                           visualOcrCompleted: true,
@@ -1437,8 +1445,8 @@ export default function App() {
                         appendLog(
                           'Vision OCR',
                           settings.uiLanguage === 'my'
-                            ? `Recap 1-Pass Vision မှ ဖတ်ထားသော Screen OCR စာသား ${mergeRes.keptVisualCount} ကြောင်းကို မူရင်း Subtitle Editor ထဲသို့ အလိုအလျောက် ပေါင်းထည့်ပေးပြီးပါပြီ (မူရင်းဘာသာပြန်များ မပျက်စီးပါ)။`
-                            : `Non-destructively merged ${mergeRes.keptVisualCount} Vision OCR caption(s) from Recap 1-Pass Vision into Subtitle Editor (existing translations preserved).`,
+                            ? `Recap 1-Pass Vision မှ ဘာသာပြန်ပြီးသော OCR စာသား ${addedVisualCount} ကြောင်းသာ Subtitle Editor ထဲ ပေါင်းထည့်ပြီးပါပြီ (ဗလာ/မဘာသာပြန်သေး OCR မထည့်ပါ)။`
+                            : `Merged ${addedVisualCount} translated Vision OCR caption(s) only (skipped blank/untranslated OCR lines).`,
                           'success'
                         );
                       }

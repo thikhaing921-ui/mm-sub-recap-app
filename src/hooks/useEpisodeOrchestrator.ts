@@ -69,7 +69,11 @@ import {
   loadGroqKeysOrdered,
   resetAllRouterCooldowns,
 } from '../services/aiTaskRouter';
-import { buildSrtContent, downloadSrtFile } from '../utils/srt';
+import {
+  buildSrtContent,
+  downloadSrtFile,
+  filterSegmentsForMyanmarExport,
+} from '../utils/srt';
 
 const MAX_FALLBACK_UPLOAD_BYTES = 1350 * 1024 * 1024; // ~1.35 GB safe server /tmp ceiling for non-MP4 fallback
 
@@ -1120,6 +1124,18 @@ export function useEpisodeOrchestrator({
           prevEndingTexts: latestSession.continuityMemory.lastPartEndingSubtitles,
         });
 
+        const exportSubtitleMode =
+          curSettings.targetLanguage === 'bilingual'
+            ? ('bilingual' as const)
+            : curSettings.slangMode
+            ? ('slang_myanmar' as const)
+            : ('perfect_myanmar' as const);
+        const exportSafeSubtitles = filterSegmentsForMyanmarExport(
+          cleanSubtitles,
+          exportSubtitleMode,
+          curSettings.slangMode
+        );
+
         // Immediately persist completed subtitles to IDB so SRT download works even if Recap pauses later!
         if (needsSubtitleTranslation) {
           await persistPartialCheckpoint(
@@ -1127,15 +1143,15 @@ export function useEpisodeOrchestrator({
               translatedSegments,
               translationCompleted: true,
             },
-            `✓ Subtitles (${cleanSubtitles.length})`,
+            `✓ Subtitles (${exportSafeSubtitles.length})`,
             {
-              subtitles: cleanSubtitles,
+              subtitles: exportSafeSubtitles,
               actualCutSec,
             }
           );
           updatePartState(partNumber, {
-            hasSavedSubtitles: cleanSubtitles.length > 0,
-            subtitleCount: cleanSubtitles.length,
+            hasSavedSubtitles: exportSafeSubtitles.length > 0,
+            subtitleCount: exportSafeSubtitles.length,
             actualSliceStartSec,
             actualCutSec,
           });
@@ -1285,7 +1301,7 @@ export function useEpisodeOrchestrator({
                   ? 'recap_script'
                   : preset.subtitleMode,
               applyPermanentBlur: preset.applyPermanentBlur,
-              sourceSubtitles: needsSubtitleTranslation ? cleanSubtitles : [],
+              sourceSubtitles: needsSubtitleTranslation ? exportSafeSubtitles : [],
               overlayStyle: overlayStyleRef.current,
               overlayMode: overlayModeRef.current,
               slangMode: curSettings.slangMode,
@@ -1327,7 +1343,7 @@ export function useEpisodeOrchestrator({
           partNumber,
           renderedMp4File,
           sourcePartFile: savedSourcePartFile,
-          subtitles: needsSubtitleTranslation ? cleanSubtitles : [],
+          subtitles: needsSubtitleTranslation ? exportSafeSubtitles : [],
           recapSegments: cleanRecapSegments,
           recapSyncedSegments,
           remappedOriginalSegments,
