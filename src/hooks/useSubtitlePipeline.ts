@@ -45,13 +45,18 @@ import {
   extractAndChunkAudio,
 } from '../services/ffmpegService';
 import { RawTranscriptSegment, snapSegmentsToSpeechVAD } from '../utils/audioVadSync';
-import { polishTranslatedSegments } from '../utils/subtitleQualityEngine';
+import {
+  hasForeignScriptLeak,
+  polishTranslatedSegments,
+} from '../utils/subtitleQualityEngine';
 import {
   RateLimitGracefulPauseError,
   retranslateSingleSubtitleLine,
   transcribeAudioChunksWithGemini,
   translateSubtitlesInBatches,
 } from '../services/geminiService';
+import { executeBurmeseTranslateTask } from '../services/aiTaskRouter';
+import { resolveSupportedGeminiTranslationModel } from '../config/aiModels';
 import {
   BrowserCookieSource,
   UrlFetchMode,
@@ -86,6 +91,129 @@ export interface BatchQueueItem {
   status: 'queued' | 'processing' | 'completed' | 'error';
   segmentCount?: number;
   error?: string;
+}
+
+function buildAutoGlossaryTranscriptKey(
+  segs: SubtitleSegment[],
+  mediaFileName?: string | null
+): string {
+  const sample = segs
+    .slice(0, 5)
+    .map((s) => `${s.id}:${(s.originalText || '').slice(0, 48)}`)
+    .join('|');
+  return `${(mediaFileName || '').trim()}|${segs.length}|${sample}`;
+}
+
+const PURE_BURMESE_CLEANUP_SYSTEM =
+  'You are an expert Myanmar subtitle localization editor. CRITICAL CLEANUP TASK: Each input item had stray Chinese/CJK/Japanese/Korean, untranslated English words, or Latin letters glued inside Myanmar words (hybrid typos like `ကittenဆရာ` / `ကittenစာ` → rewrite as natural pure Burmese e.g. `ကြောင်ဆရာ` / `ကြောင်စာ`) in `currentDraft`. Match the tone and pronouns of `prevLine` / `nextLine` (read-only context) and rewrite ONLY `burmese` for each `id` in 100% pure, natural spoken Myanmar script with ZERO foreign-script leaks, preserving Glossary spellings. Return ONLY a JSON array with `id` and `burmese`.';
+
+function stripOnScreenPrefixForCleanup(text: string): string {
+  return text
+    .replace(
+      /^(?:\(\s*စာတန်း\s*\)|\[\s*စာတန်း\s*\]|【\s*စာတန်း\s*】|\[\s*on-?screen\s*\]|\(\s*on-?screen\s*\))\s*[:：\-–—]?\s*/gi,
+      ''
+    )
+    .trim();
+}
+
+async function runSingleLinePureBurmeseCleanup(
+  line: SubtitleSegment,
+  allSegments: SubtitleSegment[],
+  settings: AppSettings,
+  glossaryEntries: GlossaryEntry[],
+  appendLog: (stage: string, message: string, level?: LogLevel) => void
+): Promise<SubtitleSegment> {
+  const globalIdx = allSegments.findIndex((w) => w.id === line.id);
+  const prevSeg = globalIdx > 0 ? allSegments[globalIdx - 1] : null;
+  const nextSeg =
+    globalIdx >= 0 && globalIdx < allSegments.length - 1 ? allSegments[globalIdx + 1] : null;
+  const episodeSourceLang = detectTranscriptSourceLanguage(allSegments);
+  const sourceLang: 'zh' | 'en' = episodeSourceLang === 'en' ? 'en' : 'zh';
+  const currentDraft =
+    line.burmeseText?.trim() ||
+    line.perfectBurmeseText?.trim() ||
+    line.slangBurmeseText?.trim() ||
+  '';
+  const cleanupPayload = [
+    {
+      id: line.id,
+      source: line.originalText,
+      currentDraft,
+      ...(prevSeg
+        ? {
+            prevLine: {
+              s: prevSeg.originalText,
+              ...(prevSeg.burmeseText?.trim() ? { m: prevSeg.burmeseText } : {}),
+            },
+          }
+        : {}),
+      ...(nextSeg
+        ? {
+            nextLine: {
+              s: nextSeg.originalText,
+              ...(nextSeg.burmeseText?.trim() ? { m: nextSeg.burmeseText } : {}),
+            },
+          }
+        : {}),
+      ...(line.speakerGender && line.speakerGender !== 'unknown'
+        ? { speakerGender: line.speakerGender }
+        : {}),
+      ...(line.sceneSpeakerHint ? { sceneSpeakerHint: line.sceneSpeakerHint } : {}),
+    },
+  ];
+  const cleanupPrompt = [
+    'REWRITE 1 LEAKED SUBTITLE LINE INTO 100% PURE NATURAL SPOKEN BURMESE (ZERO CJK/ENGLISH LEAKS).',
+    'Return ONLY a JSON array with `id` and `burmese`:',
+    JSON.stringify(cleanupPayload),
+  ].join('\n');
+
+  const cleanupModel = resolveSupportedGeminiTranslationModel(settings.geminiModel);
+  try {
+    appendLog(
+      'Pure Burmese Guard',
+      `[Pure Burmese Guard] Single-line cleanup for line #${line.id} (hybrid/foreign script leak detected)...`,
+      'warn'
+    );
+    const cleanupRes = await executeBurmeseTranslateTask({
+      geminiModel: cleanupModel,
+      systemInstruction: PURE_BURMESE_CLEANUP_SYSTEM,
+      promptContent: cleanupPrompt,
+      sourceLang,
+      singleLanguageOnly: true,
+      label: `Pure Burmese Cleanup (line #${line.id})`,
+      progressPercent: 98,
+      routingMode: 'gemini_first',
+      geminiOnlyIfConfigured: true,
+      onLog: (msg, lvl) => appendLog('Pure Burmese Guard', msg, lvl),
+    });
+    const item =
+      cleanupRes.items.find((i) => Number(i.id) === line.id) ?? cleanupRes.items[0];
+    const cleanedText = typeof item?.burmese === 'string' ? item.burmese.trim() : '';
+    if (!cleanedText) return line;
+    const isVis = line.source === 'visual_ocr' || Boolean(line.isVisualOcr);
+    const finalText = isVis ? stripOnScreenPrefixForCleanup(cleanedText) : cleanedText;
+    if (!finalText) return line;
+    const next: SubtitleSegment = { ...line, burmeseText: finalText };
+    if (settings.slangMode) {
+      next.slangBurmeseText = finalText;
+    } else {
+      next.perfectBurmeseText = finalText;
+    }
+    appendLog(
+      'Pure Burmese Guard',
+      `Line #${line.id} cleaned into pure spoken Burmese.`,
+      'success'
+    );
+    return next;
+  } catch (err) {
+    const cMsg = err instanceof Error ? err.message : String(err);
+    appendLog(
+      'Pure Burmese Guard',
+      `[Pure Burmese Guard] Line #${line.id} cleanup skipped (${cMsg.slice(0, 140)}) — keeping existing draft.`,
+      'warn'
+    );
+    return line;
+  }
 }
 
 export interface UseSubtitlePipelineParams {
@@ -170,6 +298,11 @@ export function useSubtitlePipeline({
   useEffect(() => {
     activeProjectIdRef.current = activeProjectId;
   }, [activeProjectId]);
+  const segmentsRef = useRef(segments);
+  useEffect(() => {
+    segmentsRef.current = segments;
+  }, [segments]);
+  const autoGlossaryTranscriptKeyRef = useRef<string | null>(null);
   const t = UI_TEXT[settings.uiLanguage];
 
   const updateBatchQueueState = useCallback(
@@ -1302,17 +1435,39 @@ export function useSubtitlePipeline({
       // STAGE 3: Zero-Click Auto-Glossary Pre-Pass + Context-Aware Burmese / Slang Localization
       activeStageNumber = 3;
       let effectiveGlossaryEntries = activeGlossaryEntries;
-      if (!resumeMode && onAutoExtractAndMergeGlossary && currentSegments.length >= 4) {
+      const stage3GlossaryKey = buildAutoGlossaryTranscriptKey(
+        currentSegments,
+        checkpoint.mediaFileName
+      );
+      const shouldRunAutoGlossary =
+        onAutoExtractAndMergeGlossary &&
+        currentSegments.length >= 4 &&
+        (!resumeMode || autoGlossaryTranscriptKeyRef.current !== stage3GlossaryKey);
+      if (shouldRunAutoGlossary) {
         setProgress({
           stage: 'stage3_gemini',
           stageNumber: 3,
           percent: 52,
           currentTask:
             settings.uiLanguage === 'my'
-              ? 'အဆင့် ၃/၄: ဇာတ်ကောင်အမည်နှင့် နာမ်စားများ (Auto-Glossary) အလိုအလျောက် စစ်ထုတ်နေသည်...'
+              ? resumeMode
+                ? 'အဆင့် ၃/၄ (Resume): ဇာတ်ကောင်အမည်နှင့် နာမ်စားများ (Auto-Glossary) စစ်ထုတ်နေသည်...'
+                : 'အဆင့် ၃/၄: ဇာတ်ကောင်အမည်နှင့် နာမ်စားများ (Auto-Glossary) အလိုအလျောက် စစ်ထုတ်နေသည်...'
+              : resumeMode
+              ? 'Stage 3/4 (Resume): Auto-extracting character glossary & pronouns before translation...'
               : 'Stage 3/4: Auto-extracting character glossary & pronouns before translation...',
         });
         effectiveGlossaryEntries = await onAutoExtractAndMergeGlossary(currentSegments);
+        autoGlossaryTranscriptKeyRef.current = stage3GlossaryKey;
+        if (resumeMode) {
+          appendLog(
+            'Auto-Glossary',
+            settings.uiLanguage === 'my'
+              ? 'Stage 2 နောက်ပိုင်း Resume ဖြင့် Stage 3 စမီက Auto-Glossary ပြန်လည် စစ်ထုတ်ပြီးပါပြီ။'
+              : 'Auto-Glossary re-ran before Stage 3 resume (post–Stage 2 pause).',
+            'info'
+          );
+        }
       }
 
       if (abortRef.current) {
@@ -1472,17 +1627,30 @@ export function useSubtitlePipeline({
     setIsProcessing(true);
     try {
       let effectiveGlossaryEntries = activeGlossaryEntries;
-      if (!onlyUntranslated && onAutoExtractAndMergeGlossary && sourceSegments.length >= 4) {
+      const geminiOnlyGlossaryKey = buildAutoGlossaryTranscriptKey(
+        sourceSegments,
+        checkpoint.mediaFileName
+      );
+      const shouldRunAutoGlossary =
+        onAutoExtractAndMergeGlossary &&
+        sourceSegments.length >= 4 &&
+        (!onlyUntranslated || autoGlossaryTranscriptKeyRef.current !== geminiOnlyGlossaryKey);
+      if (shouldRunAutoGlossary) {
         setProgress({
           stage: 'stage3_gemini',
           stageNumber: 3,
           percent: 3,
           currentTask:
             settings.uiLanguage === 'my'
-              ? 'အဆင့် ၃/၄: ဇာတ်ကောင်အမည်နှင့် နာမ်စားများ (Auto-Glossary) အလိုအလျောက် စစ်ထုတ်နေသည်...'
+              ? onlyUntranslated
+                ? 'အဆင့် ၃/၄ (Resume): Auto-Glossary စစ်ထုတ်နေသည်...'
+                : 'အဆင့် ၃/၄: ဇာတ်ကောင်အမည်နှင့် နာမ်စားများ (Auto-Glossary) အလိုအလျောက် စစ်ထုတ်နေသည်...'
+              : onlyUntranslated
+              ? 'Stage 3/4 (Resume): Auto-extracting glossary before translation...'
               : 'Stage 3/4: Auto-extracting character glossary & pronouns before translation...',
         });
         effectiveGlossaryEntries = await onAutoExtractAndMergeGlossary(sourceSegments);
+        autoGlossaryTranscriptKeyRef.current = geminiOnlyGlossaryKey;
       }
 
       setProgress({
@@ -1600,6 +1768,7 @@ export function useSubtitlePipeline({
 
     setSelectedFile(file);
     setCachedAudioChunks([]);
+    autoGlossaryTranscriptKeyRef.current = null;
     setSegments([]);
     const stripped = file.name.replace(/\.[^/.]+$/, '');
     const nextBaseName = options?.customTitle?.trim() || stripped || 'subtitles';
@@ -1667,6 +1836,7 @@ export function useSubtitlePipeline({
       const stripped = file.name.replace(/\.[^/.]+$/, '');
       const nextBaseName = options?.customTitle?.trim() || stripped || 'imported_subtitles';
       setBaseFileName(nextBaseName);
+      autoGlossaryTranscriptKeyRef.current = null;
       setSegments(parsed);
       saveTranscriptBackupToLocalStorage(parsed, nextBaseName);
       setCheckpoint({
@@ -2486,9 +2656,10 @@ export function useSubtitlePipeline({
     handleUpdateSegment(id, { isRetranslating: true, error: undefined });
 
     try {
+      const workingSegments = segmentsRef.current;
       const result = await retranslateSingleSubtitleLine(
         id,
-        segments,
+        workingSegments,
         settings.geminiModel,
         settings.genre,
         settings.slangMode,
@@ -2497,8 +2668,8 @@ export function useSubtitlePipeline({
         activeGlossaryEntries,
         (msg, lvl) => appendLog('Re-translate', msg, lvl)
       );
-      const targetSeg = segments.find((s) => s.id === id);
-      const candidateSeg: SubtitleSegment = {
+      const targetSeg = workingSegments.find((s) => s.id === id);
+      let candidateSeg: SubtitleSegment = {
         ...(targetSeg || {
           id,
           startTime: 0,
@@ -2515,7 +2686,7 @@ export function useSubtitlePipeline({
       const polishSingle = polishTranslatedSegments([candidateSeg], activeGlossaryEntries, {
         enforceTimestamps: false,
       });
-      const polishedLine = polishSingle.segments[0] ?? candidateSeg;
+      let polishedLine = polishSingle.segments[0] ?? candidateSeg;
 
       if (polishSingle.glossaryFixes > 0 || polishSingle.burmeseWrapped > 0 || polishSingle.secondaryWrapped > 0) {
         appendLog(
@@ -2527,19 +2698,57 @@ export function useSubtitlePipeline({
         );
       }
 
-      handleUpdateSegment(id, {
-        burmeseText: polishedLine.burmeseText || undefined,
-        perfectBurmeseText: polishedLine.perfectBurmeseText || undefined,
-        slangBurmeseText: polishedLine.slangBurmeseText || undefined,
-        englishText: polishedLine.englishText || undefined,
-        chineseText: polishedLine.chineseText || undefined,
-        isRetranslating: false,
-        error: undefined,
+      const burmeseFields = [
+        polishedLine.burmeseText,
+        polishedLine.perfectBurmeseText,
+        polishedLine.slangBurmeseText,
+      ];
+      const hasLeak = burmeseFields.some(
+        (text) => Boolean(text?.trim()) && hasForeignScriptLeak(text!, activeGlossaryEntries)
+      );
+      if (hasLeak) {
+        const cleanedLine = await runSingleLinePureBurmeseCleanup(
+          polishedLine,
+          segmentsRef.current,
+          settings,
+          activeGlossaryEntries,
+          appendLog
+        );
+        if (cleanedLine !== polishedLine) {
+          const rePolish = polishTranslatedSegments([cleanedLine], activeGlossaryEntries, {
+            enforceTimestamps: false,
+          });
+          polishedLine = rePolish.segments[0] ?? cleanedLine;
+        }
+      }
+
+      pushUndoSnapshot(segmentsRef.current);
+      setSegments((prev) => {
+        const liveTarget = prev.find((s) => s.id === id);
+        if (!liveTarget) return prev;
+        return prev.map((seg) =>
+          seg.id === id
+            ? {
+                ...seg,
+                burmeseText: polishedLine.burmeseText?.trim() || seg.burmeseText || '',
+                perfectBurmeseText: polishedLine.perfectBurmeseText || undefined,
+                slangBurmeseText: polishedLine.slangBurmeseText || undefined,
+                englishText: polishedLine.englishText || undefined,
+                chineseText: polishedLine.chineseText || undefined,
+                isRetranslating: false,
+                error: undefined,
+              }
+            : seg
+        );
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       appendLog('Re-translate', msg, 'error');
-      handleUpdateSegment(id, { isRetranslating: false, error: msg });
+      setSegments((prev) =>
+        prev.map((seg) =>
+          seg.id === id ? { ...seg, isRetranslating: false, error: msg } : seg
+        )
+      );
     }
   };
 
