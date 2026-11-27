@@ -1072,6 +1072,42 @@ const VALID_GENRES: TranslationGenre[] = [
 
 const VALID_TARGET_LANGS: TargetLanguageMode[] = ['myanmar', 'english', 'bilingual'];
 
+/**
+ * `.mmproj` has no video blob — normalize checkpoint so import never advertises
+ * mid-pipeline Whisper/FFmpeg resume without local media/chunks.
+ */
+export function normalizeMmprojImportedCheckpoint(
+  segments: SubtitleSegment[],
+  checkpoint: PipelineCheckpoint
+): PipelineCheckpoint {
+  if (segments.length === 0) {
+    return {
+      ...DEFAULT_CHECKPOINT,
+      ...checkpoint,
+      lastUpdatedAt: new Date().toISOString(),
+    };
+  }
+
+  const allLocalized = segments.every(
+    (s) => Boolean(s.burmeseText?.trim()) || Boolean(s.perfectBurmeseText?.trim())
+  );
+  const hasOcrSegments = segments.some(
+    (s) => s.source === 'visual_ocr' || Boolean(s.isVisualOcr)
+  );
+
+  return {
+    ...checkpoint,
+    mediaFileSize: null,
+    totalAudioChunks: 0,
+    completedWhisperChunks: 0,
+    stage1Completed: false,
+    stage2Completed: true,
+    stage3Completed: allLocalized,
+    visualOcrCompleted: Boolean(checkpoint.visualOcrCompleted && hasOcrSegments),
+    lastUpdatedAt: new Date().toISOString(),
+  };
+}
+
 export function buildMmprojPayload(
   project: SavedProject,
   glossaryProfile?: SeriesProfile
@@ -1223,13 +1259,13 @@ export function parseMmprojFile(rawText: string): {
       : {
           ...DEFAULT_CHECKPOINT,
           mediaFileName: typeof p.mediaFileName === 'string' ? p.mediaFileName : null,
-          stage1Completed: sanitizedSegments.length > 0,
-          stage2Completed: sanitizedSegments.length > 0,
-          stage3Completed:
-            sanitizedSegments.length > 0 &&
-            sanitizedSegments.every((s) => Boolean(s.burmeseText.trim())),
           lastUpdatedAt: new Date().toISOString(),
         };
+
+  const normalizedCheckpoint = normalizeMmprojImportedCheckpoint(
+    sanitizedSegments,
+    rawCheckpoint
+  );
 
   const projectName =
     typeof p.name === 'string' && p.name.trim() ? p.name.trim() : 'Imported Episode';
@@ -1265,7 +1301,7 @@ export function parseMmprojFile(rawText: string): {
     recapBurnedInSubtitles: Boolean(p.recapBurnedInSubtitles),
     recapScriptSegments: sanitizedRecapScriptSegments,
     masterAnalysisCache: sanitizedMasterAnalysisCache,
-    checkpoint: rawCheckpoint,
+    checkpoint: normalizedCheckpoint,
     activeGlossaryId:
       typeof p.activeGlossaryId === 'string' && p.activeGlossaryId.trim()
         ? p.activeGlossaryId.trim()

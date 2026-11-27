@@ -195,10 +195,10 @@ export function loadSavedProviderRoutingMode(): ProviderRoutingMode {
 }
 
 /**
- * Unified Stage 3 translation dispatcher powered by `aiTaskRouter.ts`:
- * - Quality-First free-tier chain (`gemini-3.8-flash` -> `gemini-3.6-flash` -> `gemini-3.5-flash-lite`) with 512-token light thinking budget.
- * - Pins 1 healthy key per HTTP request with strict 35s client / 25s server timeouts.
- * - Rotates across Gemini -> Groq -> OpenRouter in 400ms on 429/503/504/timeout and updates live UI `onProgress`.
+ * Unified Stage 3 Burmese translation dispatcher via `aiTaskRouter.ts` (`executeBurmeseTranslateTask`):
+ * - Phase 5C quality chain ONLY: `gemini-4-hydrogen` -> `gemini-3.8-flash` (`GEMINI_QUALITY_TRANSLATE_MODELS`).
+ * - Provider order follows user `providerRoutingMode` (Gemini + Groq pools); no silent downgrade to flash-lite for Stage 3.
+ * - Client ~58s / server ~45s timeouts; key rotation on 429/503/504/timeouts with live UI `onProgress`.
  */
 async function callServerGeminiWithRetry(
   model: GeminiModelOption,

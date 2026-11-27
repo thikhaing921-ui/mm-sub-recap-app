@@ -1801,9 +1801,13 @@ export function useWorkspacePersistence() {
         id: idAlreadyExists ? generateProjectId() : parsedProject.id,
         activeGlossaryId: resolvedGlossaryId,
         updatedAt: Date.now(),
+        masterAnalysisCache:
+          parsedProject.segments.length > 0 ? undefined : parsedProject.masterAnalysisCache,
       };
 
       await saveProjectSnapshot(importedProject);
+      const importHasSegments = importedProject.segments.length > 0;
+      const importFullyTranslated = Boolean(importedProject.checkpoint.stage3Completed);
       const importedWorkspace: PersistedWorkspaceState = {
         baseFileName: importedProject.baseFileName,
         segments: importedProject.segments,
@@ -1811,21 +1815,30 @@ export function useWorkspacePersistence() {
         recapRemappedOriginalSegments: importedProject.recapRemappedOriginalSegments,
         recapBurnedInSubtitles: importedProject.recapBurnedInSubtitles,
         recapScriptSegments: importedProject.recapScriptSegments,
-        masterAnalysisCache: importedProject.masterAnalysisCache,
-        progress:
-          importedProject.segments.length > 0
-            ? {
-                stage: 'stage4_ready',
-                stageNumber: 4,
-                percent: 100,
-                currentTask: `Imported "${importedProject.name}" (${importedProject.segmentCount} lines).`,
-              }
-            : {
-                stage: 'idle',
-                stageNumber: 0,
-                percent: 0,
-                currentTask: `Imported "${importedProject.name}".`,
-              },
+        masterAnalysisCache: importHasSegments ? undefined : importedProject.masterAnalysisCache,
+        progress: !importHasSegments
+          ? {
+              stage: 'idle',
+              stageNumber: 0,
+              percent: 0,
+              currentTask: `Imported "${importedProject.name}".`,
+            }
+          : importFullyTranslated
+          ? {
+              stage: 'stage4_ready',
+              stageNumber: 4,
+              percent: 100,
+              currentTask: `Imported "${importedProject.name}" (${importedProject.segmentCount} lines).`,
+            }
+          : {
+              stage: 'stage3_gemini',
+              stageNumber: 3,
+              percent: 0,
+              currentTask:
+                settings.uiLanguage === 'my'
+                  ? `".mmproj" တင်ပြီးပါပြီ — ဗီဒီယိုပြန်ထည့်ပြီး ဘာသာပြန်ဆက်လုပ်နိုင်ပါသည် (${importedProject.segmentCount} စာကြောင်း)။`
+                  : `Imported ".mmproj" — re-attach video if needed, then resume translation (${importedProject.segmentCount} lines).`,
+            },
         logs: [],
         checkpoint: importedProject.checkpoint,
       };
