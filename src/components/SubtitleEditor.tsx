@@ -442,7 +442,12 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
     if (!isPlaying && selectedSegment && isVisualOcrSegment(selectedSegment)) {
       return [selectedSegment];
     }
-    if (!isPlaying && currentTime <= 0.25 && !selectedSegment && firstVisualOcrSegment) {
+    if (
+      !isPlaying &&
+      currentTime <= 0.25 &&
+      (!selectedSegment || !isVisualOcrSegment(selectedSegment)) &&
+      firstVisualOcrSegment
+    ) {
       return [firstVisualOcrSegment];
     }
     return [];
@@ -473,7 +478,8 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
 
   const showBottomAudioOverlay = useMemo(() => {
     if (activeAudioSegment) return true;
-    const isInitialPausedPreview = !isPlaying && currentTime <= 0.25 && !selectedSegment;
+    const isInitialPausedPreview =
+      !isPlaying && currentTime <= 0.25 && (!selectedSegment || !isVisualOcrSegment(selectedSegment));
     if (displayedVisualSegments.length > 0 && !isInitialPausedPreview) return false;
     if (isPlaying && segments.length > 0) return false;
     return true;

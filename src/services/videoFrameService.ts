@@ -1,3 +1,8 @@
+import {
+  checkNativeMediaCapabilities,
+  extractVisionFramesViaNativeFfmpeg,
+} from './nativeMediaService';
+
 export interface ExtractedVideoFrame {
   index: number;
   timestampSec: number;
@@ -836,6 +841,100 @@ export async function streamExtractVisionContactSheets(
   const signal = frameOptions.signal ?? sheetOptions.signal;
   checkAborted(signal);
 
+  const tryNativeFfmpegFallback = async (): Promise<{
+    scannedFrames: number;
+    producedSheets: number;
+    meta: StreamContactSheetsMeta | null;
+  } | null> => {
+    if (!(videoFile instanceof File)) return null;
+    try {
+      const caps = await checkNativeMediaCapabilities();
+      if (!caps.available || !caps.hasNativeFfmpeg) return null;
+
+      const nativeFrames = await extractVisionFramesViaNativeFfmpeg(videoFile, {
+        intervalSec:
+          frameOptions.silentIntervalSec ||
+          frameOptions.dialogueIntervalSec ||
+          intervalSec,
+        startAfterSec: frameOptions.startAfterSec,
+        maxWidth: 960,
+        onProgress: frameOptions.onProgress,
+      });
+      checkAborted(signal);
+      if (nativeFrames.length === 0) return null;
+
+      const extractedFrames: ExtractedVideoFrame[] = nativeFrames.map((f, idx) => ({
+        index: idx,
+        timestampSec: f.timestampSec,
+        dataUrl: f.dataUrl,
+        width: f.width,
+        height: f.height,
+      }));
+
+      const autoGrid =
+        (sheetOptions.auto6PanelGrid ?? true)
+          ? resolveUnified4PanelGrid(
+              extractedFrames[0].width / Math.max(1, extractedFrames[0].height) < 0.85
+                ? 'portrait'
+                : extractedFrames[0].width / Math.max(1, extractedFrames[0].height) <= 1.15
+                ? 'square'
+                : 'landscape'
+            )
+          : null;
+      const gCols = Math.max(
+        1,
+        Math.min(4, Math.round(autoGrid ? autoGrid.gridCols : sheetOptions.gridCols ?? 2))
+      );
+      const gRows = Math.max(
+        1,
+        Math.min(4, Math.round(autoGrid ? autoGrid.gridRows : sheetOptions.gridRows ?? 2))
+      );
+
+      const sheets = await buildVisionContactSheets(extractedFrames, gCols, gRows, {
+        auto6PanelGrid: sheetOptions.auto6PanelGrid ?? true,
+        cellWidth: sheetOptions.cellWidth,
+        cellHeight: sheetOptions.cellHeight,
+        headerHeight: sheetOptions.headerHeight,
+        quality: Number(sheetOptions.quality) || DEFAULT_SHEET_QUALITY,
+        signal,
+      });
+      if (sheets.length === 0) return null;
+
+      const first = sheets[0];
+      const meta: StreamContactSheetsMeta = {
+        totalFrames: extractedFrames.length,
+        totalSheets: sheets.length,
+        gridCols: first.gridCols,
+        gridRows: first.gridRows,
+        cellWidth: first.cellWidth,
+        cellHeight: first.cellHeight,
+        headerHeight: first.headerHeight,
+        aspectMode: first.aspectMode,
+        quality: Number(sheetOptions.quality) || DEFAULT_SHEET_QUALITY,
+      };
+      callbacks.onMeta?.(meta);
+      for (const sheet of sheets) {
+        checkAborted(signal);
+        await callbacks.onSheetReady(sheet, meta);
+      }
+      frameOptions.onStats?.({
+        sampledCount: extractedFrames.length,
+        keptCount: extractedFrames.length,
+        skippedStaticCount: 0,
+      });
+      return {
+        scannedFrames: extractedFrames.length,
+        producedSheets: sheets.length,
+        meta,
+      };
+    } catch (ffErr) {
+      if (ffErr instanceof Error && ffErr.message === 'PIPELINE_PAUSED_BY_USER') {
+        throw ffErr;
+      }
+      return null;
+    }
+  };
+
   const objectUrl = URL.createObjectURL(videoFile);
   const video = document.createElement('video');
   video.muted = true;
@@ -843,6 +942,11 @@ export async function streamExtractVisionContactSheets(
   video.preload = 'auto';
   video.crossOrigin = 'anonymous';
   video.src = objectUrl;
+
+  let browserScannedFrames = 0;
+  let browserProducedSheets = 0;
+  let browserMeta: StreamContactSheetsMeta | null = null;
+  let browserError: unknown = null;
 
   try {
     await waitForVideoMetadata(video, signal);
@@ -1080,7 +1184,14 @@ export async function streamExtractVisionContactSheets(
       skippedStaticCount: 0,
     });
 
-    return { scannedFrames, producedSheets, meta };
+    browserScannedFrames = scannedFrames;
+    browserProducedSheets = producedSheets;
+    browserMeta = meta;
+  } catch (err) {
+    if (err instanceof Error && err.message === 'PIPELINE_PAUSED_BY_USER') {
+      throw err;
+    }
+    browserError = err;
   } finally {
     try {
       video.pause();
@@ -1091,4 +1202,27 @@ export async function streamExtractVisionContactSheets(
     }
     URL.revokeObjectURL(objectUrl);
   }
+
+  if (browserProducedSheets > 0) {
+    return {
+      scannedFrames: browserScannedFrames,
+      producedSheets: browserProducedSheets,
+      meta: browserMeta,
+    };
+  }
+
+  const nativeResult = await tryNativeFfmpegFallback();
+  if (nativeResult && nativeResult.producedSheets > 0) {
+    return nativeResult;
+  }
+
+  if (browserError) {
+    throw browserError;
+  }
+
+  return {
+    scannedFrames: browserScannedFrames,
+    producedSheets: browserProducedSheets,
+    meta: browserMeta,
+  };
 }

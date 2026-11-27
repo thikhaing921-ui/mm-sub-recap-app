@@ -700,7 +700,7 @@ export interface GeminiJsonFallbackOptions {
 
 export async function generateJsonWithModelFallback(
   preferredModel: string,
-  contents: string,
+  contents: string | Array<Record<string, unknown>>,
   systemInstruction: string | undefined,
   responseSchema: Record<string, unknown>,
   customApiKey?: string,

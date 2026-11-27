@@ -224,6 +224,7 @@ export interface MasterAnalysisCache {
   audioSegments?: SubtitleSegment[]; // Stage 1 Groq STT raw segments
   visualOcrSegments?: SubtitleSegment[]; // Stage 2B spatial captions (exact xPct, yPct, isVisualOcr, source: 'visual_ocr', sceneSpeakerHint)
   visualOcrScanned?: boolean; // true even if 0 on-screen captions were found, preventing redundant re-scans
+  visualOcrError?: string; // Non-empty if Stage 2B encountered a failure so StudioHub shows clear status instead of "(မဖတ်ရသေး)"
   visualLastScannedSec?: number; // Incremental sheet-by-sheet checkpoint timestamp (sec) for zero-repeat Resume across Subtitle & Recap
   visualSceneLog?: string; // Timestamped concise English scene action log for Recap & Stage 3 Subtitle context
   visualSceneLogMode?: string; // e.g. 'unified_ocr_6panel' | 'unified_ocr_2x2' | 'storyboard' | 'light_video_1.5fps'

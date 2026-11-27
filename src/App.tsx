@@ -564,6 +564,7 @@ export default function App() {
     overlayMode: editorOverlayMode,
     renderPreset: episodeRenderPreset,
     appendLog,
+    onUpdateMasterCache: handleUpdateMasterCache,
     onPreviewPartLoaded: handlePreviewEpisodePartLoaded,
   });
 

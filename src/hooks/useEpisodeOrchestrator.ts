@@ -65,6 +65,7 @@ import {
   uploadVideoInChunks,
 } from '../services/recapService';
 import {
+  loadGeminiKeysOrdered,
   loadGitHubTokensOrdered,
   resetAllRouterCooldowns,
 } from '../services/aiTaskRouter';
@@ -102,6 +103,10 @@ export interface UseEpisodeOrchestratorParams {
   overlayMode: OverlayDisplayMode;
   renderPreset: EpisodeRenderPreset;
   appendLog: (stage: string, message: string, level?: LogLevel) => void;
+  onUpdateMasterCache?: (
+    patch: Partial<MasterAnalysisCache>,
+    explicitFile?: File | null
+  ) => void;
   onPreviewPartLoaded: (payload: {
     partNumber: number;
     partOutput: EpisodePartOutputRecord;
@@ -215,6 +220,7 @@ export function useEpisodeOrchestrator({
   overlayMode,
   renderPreset,
   appendLog,
+  onUpdateMasterCache,
   onPreviewPartLoaded,
 }: UseEpisodeOrchestratorParams) {
   const [session, setSession] = useState<EpisodeSessionState | null>(() =>
@@ -833,8 +839,13 @@ export function useEpisodeOrchestrator({
           Boolean(curSettings.enableVisionOcr) ||
           (needsRecap && preset.visualAnalysisMode !== 'srt_only');
         const hasGitHubTokens = loadGitHubTokensOrdered().length > 0;
+        const hasAnyVisionKeys =
+          hasGitHubTokens ||
+          Boolean(curSettings.githubApiKey?.trim()) ||
+          Boolean(curSettings.geminiApiKey?.trim()) ||
+          loadGeminiKeysOrdered().length > 0;
 
-        if (wantsVisionForMode && !curSettings.enableVisionOcr && !hasGitHubTokens) {
+        if (wantsVisionForMode && !curSettings.enableVisionOcr && !hasAnyVisionKeys) {
           appendLog(
             `Part ${partNumber} · Vision`,
             isMy
@@ -891,6 +902,10 @@ export function useEpisodeOrchestrator({
                 {
                   auto6PanelGrid: true,
                   intervalSec: isOcrPriority ? 2.25 : 4.0,
+                  githubApiKey: curSettings.githubApiKey,
+                  githubApiKeyPool: curSettings.githubApiKeyPool,
+                  geminiApiKey: curSettings.geminiApiKey,
+                  geminiApiKeyPool: curSettings.geminiApiKeyPool,
                   existingCaptions:
                     visualOcrSegments.length > 0
                       ? segmentsToVisualOcrCaptions(visualOcrSegments)
@@ -936,6 +951,25 @@ export function useEpisodeOrchestrator({
                   : `Vision OCR ပြီးစီး: ${visionRes.succeededSheets}/${visionRes.contactSheetsCount} sheets အောင်မြင်, Floating captions ${visionRes.captions.length} ခု တွေ့ရှိ (Failed: ${visionRes.failedSheets})`,
                 visionTooManyFailed ? 'warn' : visionRes.captions.length > 0 ? 'success' : 'info'
               );
+              const fullSourceFile = localSourceFileRef.current;
+              if (fullSourceFile && onUpdateMasterCache) {
+                onUpdateMasterCache(
+                  {
+                    videoFingerprint: getVideoFingerprint(fullSourceFile),
+                    videoName: fullSourceFile.name,
+                    audioSegments: rawAudioSegments,
+                    visualOcrSegments,
+                    visualOcrScanned: !visionTooManyFailed,
+                    visualOcrError: visionTooManyFailed
+                      ? `Part ${partNumber}: ${visionRes.succeededSheets}/${visionRes.contactSheetsCount} sheets succeeded`
+                      : undefined,
+                    ...(visualSceneLog
+                      ? { visualSceneLog, visualSceneLogMode: 'unified_ocr_6panel' }
+                      : {}),
+                  },
+                  fullSourceFile
+                );
+              }
             } catch (visionErr) {
               if (isUserAbortError(visionErr) || isQuotaExhaustedError(visionErr)) {
                 throw visionErr;

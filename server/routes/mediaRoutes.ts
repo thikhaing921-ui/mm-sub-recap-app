@@ -20,6 +20,7 @@ import {
   NATIVE_UPLOAD_CHUNK_BYTES,
   clearNativeAudioJobTracker,
   createNativeUploadSession,
+  extractNativeVisionKeyframes,
   findNativeUploadSource,
   markNativeAudioChunkDownloaded,
   resolveNativeTempSubdir,
@@ -2678,6 +2679,49 @@ export function createMediaRouter(port: number): Router {
       res.status(500).json({ error: `Native FFmpeg Render Error: ${msg}` });
     } finally {
       safeRemoveNativeTempDir(cleanupUploadDir);
+    }
+  });
+
+  router.post('/api/media/extract-vision-frames', async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      uploadId?: string;
+      intervalSec?: number;
+      startAfterSec?: number;
+      maxWidth?: number;
+      maxFrames?: number;
+    };
+
+    const uploadId = String(body.uploadId || '').trim();
+    const uploadDir = resolveNativeTempSubdir(uploadId);
+    if (!uploadDir) {
+      res.status(400).json({ error: 'Invalid uploadId format.' });
+      return;
+    }
+
+    const sourceInfo = findNativeUploadSource(uploadDir);
+    if (!sourceInfo) {
+      res.status(404).json({ error: 'Uploaded media file not found for Vision frame extraction.' });
+      return;
+    }
+
+    try {
+      const extracted = await extractNativeVisionKeyframes({
+        sourcePath: sourceInfo.sourcePath,
+        intervalSec: body.intervalSec,
+        startAfterSec: body.startAfterSec,
+        maxWidth: body.maxWidth,
+        maxFrames: body.maxFrames,
+      });
+      res.json({
+        ok: true,
+        ...extracted,
+      });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Native FFmpeg vision frame extraction failed.',
+      });
+    } finally {
+      safeRemoveNativeTempDir(uploadDir);
     }
   });
 

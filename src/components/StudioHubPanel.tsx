@@ -71,6 +71,9 @@ export const StudioHubPanel: React.FC<StudioHubPanelProps> = ({
 
   const ocrCachedCount = activeMasterCache?.visualOcrSegments?.length ?? 0;
   const sceneCachedCount = activeMasterCache?.visualSceneLog?.length ?? 0;
+  const visualOcrError = (activeMasterCache?.visualOcrError || '').trim();
+  const isVisionScanning =
+    isSubtitleBusy && Boolean(settings?.enableVisionOcr) && !activeMasterCache?.visualOcrScanned;
   const partialVisionSec =
     !activeMasterCache?.visualOcrScanned &&
     typeof activeMasterCache?.visualLastScannedSec === 'number' &&
@@ -172,18 +175,27 @@ export const StudioHubPanel: React.FC<StudioHubPanelProps> = ({
 
             {/* Vision OCR & Scenes Status Pill */}
             <span
+              title={visualOcrError || undefined}
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium border transition-colors ${
                 hasCompleteVisionCache
                   ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                  : isVisionScanning
+                  ? 'bg-cyan-950/60 border-cyan-500/50 text-cyan-200 animate-pulse'
                   : hasPartialVisionCache
                   ? 'bg-amber-950/50 border-amber-500/40 text-amber-300'
+                  : visualOcrError
+                  ? 'bg-rose-950/50 border-rose-500/45 text-rose-300'
                   : 'bg-slate-900/80 border-slate-800 text-slate-500'
               }`}
             >
               {hasCompleteVisionCache ? (
                 <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400 shrink-0" />
+              ) : isVisionScanning ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
               ) : hasPartialVisionCache ? (
                 <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+              ) : visualOcrError ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
               ) : (
                 <span className="w-1.5 h-1.5 rounded-full bg-slate-600 shrink-0" />
               )}
@@ -192,10 +204,18 @@ export const StudioHubPanel: React.FC<StudioHubPanelProps> = ({
                   ? `✓ Vision OCR & Scenes${
                       ocrCachedCount > 0 ? ` (${ocrCachedCount})` : ''
                     }`
+                  : isVisionScanning
+                  ? isMy
+                    ? '👁️ Vision OCR ဖတ်နေသည်...'
+                    : '👁️ Scanning Vision OCR...'
                   : hasPartialVisionCache
                   ? isMy
                     ? `⏸ Vision (${formatMmSs(partialVisionSec)} ဖတ်ပြီး · Resume)`
                     : `⏸ Vision (${formatMmSs(partialVisionSec)} saved · Resume)`
+                  : visualOcrError
+                  ? isMy
+                    ? `⚠ Vision OCR မအောင်မြင် (${visualOcrError.slice(0, 36)}…)`
+                    : `⚠ Vision OCR failed (${visualOcrError.slice(0, 36)}…)`
                   : isMy
                   ? 'Vision OCR & Scenes (မဖတ်ရသေး)'
                   : 'Vision OCR & Scenes'}

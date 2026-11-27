@@ -302,3 +302,65 @@ export async function extractAudioChunksViaNativeServer(
 
   return downloaded;
 }
+
+export interface NativeVisionExtractedFrame {
+  timestampSec: number;
+  width: number;
+  height: number;
+  dataUrl: string;
+}
+
+/**
+ * Server-Side Native FFmpeg fallback for Vision OCR keyframe extraction when browser `<video>`
+ * decoding/seeking fails (e.g. `.mkv`, H.265/HEVC, or stalled seek events).
+ */
+export async function extractVisionFramesViaNativeFfmpeg(
+  file: File,
+  options?: {
+    intervalSec?: number;
+    startAfterSec?: number;
+    maxWidth?: number;
+    maxFrames?: number;
+    onProgress?: (percent: number) => void;
+    onLog?: (msg: string, level?: LogLevel) => void;
+  }
+): Promise<NativeVisionExtractedFrame[]> {
+  const caps = await checkNativeMediaCapabilities();
+  if (!caps.available || !caps.hasNativeFfmpeg) {
+    return [];
+  }
+
+  options?.onLog?.(
+    '[Native FFmpeg Vision Fallback] Browser video seek မရသဖြင့် Local Native FFmpeg ဖြင့် ဗီဒီယိုဖရိမ်များ အလိုအလျောက် ထုတ်ယူနေပါသည်...',
+    'info'
+  );
+
+  const upload = await uploadFileInChunksToMediaServer(file, (pct) => {
+    options?.onProgress?.(Math.max(5, Math.min(55, Math.round(pct * 0.55))));
+  });
+
+  const res = await fetch('/api/media/extract-vision-frames', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      uploadId: upload.uploadId,
+      intervalSec: options?.intervalSec ?? 1.75,
+      startAfterSec: options?.startAfterSec ?? 0,
+      maxWidth: options?.maxWidth ?? 960,
+      maxFrames: options?.maxFrames ?? 180,
+    }),
+  });
+
+  const json = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    frames?: NativeVisionExtractedFrame[];
+    error?: string;
+  };
+
+  if (!res.ok || !Array.isArray(json.frames)) {
+    throw new Error(json.error || `Native FFmpeg vision frame extraction failed (HTTP ${res.status}).`);
+  }
+
+  options?.onProgress?.(100);
+  return json.frames;
+}

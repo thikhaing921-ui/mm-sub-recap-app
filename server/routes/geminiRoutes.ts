@@ -1689,6 +1689,139 @@ export function createGeminiRouter(): Router {
     }
   });
 
+  router.post('/api/gemini/vision', async (req: Request, res: Response) => {
+    try {
+      const {
+        model,
+        promptText,
+        imageDataUrl,
+        geminiApiKey,
+        geminiApiKeyPool,
+        pinnedApiKey,
+        timeoutMs,
+      } = req.body as {
+        model?: string;
+        promptText?: string;
+        imageDataUrl?: string;
+        geminiApiKey?: string;
+        geminiApiKeyPool?: string[];
+        pinnedApiKey?: string;
+        timeoutMs?: number;
+      };
+
+      if (!promptText || typeof promptText !== 'string' || !promptText.trim()) {
+        res.status(400).json({ error: 'promptText is required.' });
+        return;
+      }
+
+      const rawUrl = typeof imageDataUrl === 'string' ? imageDataUrl.trim() : '';
+      const imgMatch = rawUrl.match(IMAGE_DATA_URL_RE);
+      if (!imgMatch || rawUrl.length > MAX_SINGLE_FRAME_B64_CHARS) {
+        res.status(400).json({ error: 'Valid imageDataUrl (jpeg/png/webp <= 2.8M chars) is required.' });
+        return;
+      }
+
+      const mimeType = `image/${imgMatch[1] === 'jpg' ? 'jpeg' : imgMatch[1]}`;
+      const base64Data = imgMatch[2];
+      const selectedModel = resolveSupportedModel(model);
+      const safeTimeoutMs =
+        typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
+          ? Math.max(5000, Math.min(55_000, Math.round(timeoutMs)))
+          : 50_000;
+
+      const visionSchema = {
+        type: Type.OBJECT,
+        properties: {
+          captions: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                start: { type: Type.NUMBER },
+                end: { type: Type.NUMBER },
+                text: { type: Type.STRING },
+                xPct: { type: Type.NUMBER },
+                yPct: { type: Type.NUMBER },
+                sceneSpeakerHint: { type: Type.STRING },
+              },
+              required: ['start', 'end', 'text'],
+            },
+          },
+          sceneBeat: { type: Type.STRING },
+        },
+        required: ['captions'],
+      };
+
+      const { response, modelUsed, keyIndexUsed } = await generateJsonWithModelFallback(
+        selectedModel,
+        [
+          {
+            role: 'user',
+            parts: [
+              { text: promptText },
+              {
+                inlineData: {
+                  mimeType,
+                  data: base64Data,
+                },
+              },
+            ],
+          },
+        ],
+        undefined,
+        visionSchema,
+        geminiApiKey,
+        geminiApiKeyPool,
+        {
+          pinnedApiKey,
+          timeoutMs: safeTimeoutMs,
+          thinkingMode: 'none',
+        }
+      );
+
+      const content = (response.text ?? '').trim();
+      if (!content) {
+        res.status(502).json({ error: `Gemini Vision (${modelUsed}) returned empty content.` });
+        return;
+      }
+
+      const rawUsage = (response as {
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
+      })?.usageMetadata;
+
+      res.json({
+        content,
+        modelUsed,
+        keyIndexUsed,
+        usageMetadata: rawUsage
+          ? {
+              promptTokenCount: Number(rawUsage.promptTokenCount) || 0,
+              candidatesTokenCount: Number(rawUsage.candidatesTokenCount) || 0,
+              totalTokenCount: Number(rawUsage.totalTokenCount) || 0,
+            }
+          : undefined,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status = isTimeoutErrorMessage(message)
+        ? 504
+        : isGeminiServerOverloadError(message) && !message.includes('429') && !message.includes('RESOURCE_EXHAUSTED')
+        ? 503
+        : message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
+        ? 429
+        : message.includes('403') || message.includes('PERMISSION_DENIED') || message.includes('API_KEY_INVALID')
+        ? 403
+        : message.includes('404') || message.includes('NOT_FOUND')
+        ? 404
+        : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
   router.post('/api/quota/reset-cooldowns', (_req: Request, res: Response) => {
     clearAllServerKeyHealth();
     res.json({ ok: true });

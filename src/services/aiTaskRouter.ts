@@ -1566,6 +1566,174 @@ export async function executeBurmeseTranslateTask(params: {
 // and ZERO fallback to OpenRouter, Gemini Vision, or Groq Vision.
 // ============================================================================
 
+function parseVisionOcrContentResponse(rawContent: string): {
+  rawItems: Array<Record<string, unknown>>;
+  sceneBeat?: string;
+  validJson: boolean;
+} {
+  let rawItems: Array<Record<string, unknown>> = [];
+  let sceneBeat: string | undefined;
+  let validJson = false;
+
+  const cleanedContent = rawContent
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const firstBrace = cleanedContent.indexOf('{');
+  const lastBrace = cleanedContent.lastIndexOf('}');
+  const firstBracket = cleanedContent.indexOf('[');
+  if (
+    firstBrace !== -1 &&
+    lastBrace > firstBrace &&
+    (firstBracket === -1 || firstBrace < firstBracket)
+  ) {
+    try {
+      const parsedObj = JSON.parse(
+        cleanedContent.slice(firstBrace, lastBrace + 1)
+      ) as Record<string, unknown>;
+      if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
+        const candidateCaptions =
+          parsedObj.captions ?? parsedObj.items ?? parsedObj.subtitles;
+        if (Array.isArray(candidateCaptions)) {
+          rawItems = candidateCaptions.filter(
+            (it): it is Record<string, unknown> => Boolean(it && typeof it === 'object')
+          );
+          validJson = true;
+        } else if ('sceneBeat' in parsedObj || 'captions' in parsedObj) {
+          rawItems = [];
+          validJson = true;
+        }
+        if (
+          typeof parsedObj.sceneBeat === 'string' &&
+          parsedObj.sceneBeat.trim().length > 0
+        ) {
+          sceneBeat = parsedObj.sceneBeat.trim().replace(/\s+/g, ' ');
+        }
+      }
+    } catch {
+      // Fall through to resilient array & regex fallback below
+    }
+  }
+
+  if (!validJson) {
+    try {
+      rawItems = parseJsonArrayFromLlmText<Record<string, unknown>>(rawContent);
+      validJson = true;
+    } catch {
+      if (rawContent.trim() === '[]' || rawContent.includes('[]')) {
+        rawItems = [];
+        validJson = true;
+      }
+    }
+    if (!sceneBeat) {
+      const beatMatch = cleanedContent.match(/"sceneBeat"\s*:\s*"([^"]+)"/i);
+      if (beatMatch?.[1]?.trim()) {
+        sceneBeat = beatMatch[1].trim().replace(/\s+/g, ' ');
+      }
+    }
+  }
+
+  return { rawItems, sceneBeat, validJson };
+}
+
+async function executeGeminiVisionFallback(params: {
+  imageDataUrl: string;
+  promptText: string;
+  geminiKeys: string[];
+  geminiModel?: GeminiModelOption;
+  estImageTokens: number;
+  label: string;
+  onLog?: (message: string, level?: LogLevel) => void;
+  shouldAbort?: () => boolean;
+  signal?: AbortSignal;
+}): Promise<{
+  rawItems: Array<Record<string, unknown>>;
+  sceneBeat?: string;
+  providerUsed: AiProviderId;
+  modelUsed: string;
+  keyUsed: string;
+}> {
+  const { geminiKeys, imageDataUrl, promptText, estImageTokens, label, onLog, shouldAbort, signal } =
+    params;
+  const preferredModel = params.geminiModel || 'gemini-4-hydrogen';
+  let lastGeminiErr = 'All Gemini API keys failed for Vision OCR fallback.';
+
+  for (let idx = 0; idx < geminiKeys.length; idx++) {
+    if (shouldAbort?.() || signal?.aborted) {
+      throw new Error('PIPELINE_PAUSED_BY_USER');
+    }
+    const apiKey = geminiKeys[idx];
+    const { response, timedOut, networkError } = await fetchWithAbortTimeout(
+      '/api/gemini/vision',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: preferredModel,
+          promptText,
+          imageDataUrl,
+          geminiApiKey: apiKey,
+          geminiApiKeyPool: geminiKeys,
+          timeoutMs: SERVER_VISION_TIMEOUT_MS,
+        }),
+      },
+      CLIENT_VISION_TIMEOUT_MS,
+      shouldAbort,
+      signal
+    );
+
+    if (timedOut || !response) {
+      lastGeminiErr = networkError || `Gemini Vision timed out (${label}).`;
+      continue;
+    }
+
+    const rawText = await response.text();
+    const parsed = parseJsonBodySafe<{
+      content?: string;
+      modelUsed?: string;
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        totalTokenCount?: number;
+      };
+    }>(rawText);
+
+    if (response.ok && typeof parsed.content === 'string' && parsed.content.trim()) {
+      const { rawItems, sceneBeat, validJson } = parseVisionOcrContentResponse(parsed.content);
+      if (validJson) {
+        const usedModel = parsed.modelUsed || preferredModel;
+        persistHealthyKey('gemini', apiKey);
+        recordApiQuotaUsage({
+          provider: 'gemini',
+          apiKey,
+          category: 'other',
+          modelUsed: usedModel,
+          usageMetadata: parsed.usageMetadata,
+          estimatedTokens: estImageTokens + rawItems.length * 25 + (sceneBeat ? 30 : 0),
+        });
+        return {
+          rawItems,
+          ...(sceneBeat ? { sceneBeat } : {}),
+          providerUsed: 'gemini',
+          modelUsed: usedModel,
+          keyUsed: apiKey,
+        };
+      }
+      lastGeminiErr = 'Gemini Vision returned non-JSON OCR output.';
+      continue;
+    }
+
+    lastGeminiErr = parsed.error || `Gemini Vision HTTP ${response.status}`;
+    onLog?.(
+      `[Gemini Vision Fallback] Key #${idx + 1}/${geminiKeys.length} failed (${label}): ${lastGeminiErr.slice(0, 180)}`,
+      'warn'
+    );
+  }
+
+  throw new Error(lastGeminiErr);
+}
+
 export async function executeVisionOcrTask(params: {
   imageDataUrl: string;
   promptText: string;
@@ -1574,6 +1742,10 @@ export async function executeVisionOcrTask(params: {
   maxTimestampSec: number;
   frameCount: number;
   geminiModel?: GeminiModelOption;
+  githubApiKey?: string;
+  githubApiKeyPool?: string[];
+  geminiApiKey?: string;
+  geminiApiKeyPool?: string[];
   label: string;
   progressPercent?: number;
   onLog?: (message: string, level?: LogLevel) => void;
@@ -1597,16 +1769,46 @@ export async function executeVisionOcrTask(params: {
     signal,
   } = params;
 
-  const githubTokens = loadGitHubTokensOrdered();
+  const githubTokens = Array.from(
+    new Set([
+      ...(params.githubApiKey?.trim() ? [params.githubApiKey.trim()] : []),
+      ...(params.githubApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGitHubTokensOrdered(),
+    ])
+  );
+  const geminiKeys = Array.from(
+    new Set([
+      ...(params.geminiApiKey?.trim() ? [params.geminiApiKey.trim()] : []),
+      ...(params.geminiApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGeminiKeysOrdered(),
+    ])
+  );
   const lockedVisionChain = GITHUB_VISION_MODELS;
+  const estImageTokens = Math.max(450, frameCount * 140 + 300);
 
-  if (githubTokens.length === 0) {
+  if (githubTokens.length === 0 && geminiKeys.length === 0) {
     throw new Error(
-      `STAGE_POOL_EXHAUSTED [GitHub Models Vision OCR (${lockedVisionChain.join(' -> ')})]: Stage 2 Vision OCR အတွက် GitHub Personal Access Token ထည့်သွင်းထားခြင်း မရှိပါ။ GitHub Token (github_pat_... · Models: Read-only) ထည့်သွင်းပြီး Resume နှိပ်ပါ။ (No GitHub Models token configured for Stage 2 Vision OCR. Add a GitHub PAT with Models: Read-only and click Resume.)`
+      `STAGE_POOL_EXHAUSTED [Vision OCR (${lockedVisionChain.join(' -> ')})]: Stage 2 Vision OCR အတွက် GitHub Personal Access Token (သို့မဟုတ် Gemini API Key) ထည့်သွင်းထားခြင်း မရှိပါ။ API Keys ထဲတွင် Token/Key ထည့်သွင်းပြီး ပြန်လည်စတင်ပါ။`
     );
   }
 
-  const estImageTokens = Math.max(450, frameCount * 140 + 300);
+  if (githubTokens.length === 0 && geminiKeys.length > 0) {
+    onLog?.(
+      `[Vision OCR Auto-Fallback] GitHub Token မရှိသေးသဖြင့် Gemini Vision ဖြင့် အလိုအလျောက် ဖတ်ရှုနေပါသည် (${label})...`,
+      'info'
+    );
+    return executeGeminiVisionFallback({
+      imageDataUrl,
+      promptText,
+      geminiKeys,
+      geminiModel: params.geminiModel,
+      estImageTokens,
+      label,
+      onLog,
+      shouldAbort,
+      signal,
+    });
+  }
 
   const visionMessages: OpenAiChatMessage[] = [
     {
@@ -1614,6 +1816,16 @@ export async function executeVisionOcrTask(params: {
       content: [
         { type: 'text', text: promptText },
         { type: 'image_url', image_url: { url: imageDataUrl, detail: 'high' } },
+      ],
+    },
+  ];
+
+  const visionMessagesAutoDetail: OpenAiChatMessage[] = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: promptText },
+        { type: 'image_url', image_url: { url: imageDataUrl, detail: 'auto' } },
       ],
     },
   ];
@@ -1750,6 +1962,7 @@ export async function executeVisionOcrTask(params: {
       } = {};
 
       inFlightKeySet.add(keyId);
+      let usedAutoDetailFallback = false;
       try {
         for (let gwAttempt = 0; gwAttempt <= GATEWAY_RETRY_DELAYS_MS.length; gwAttempt++) {
           const res = await fetchWithAbortTimeout(
@@ -1758,7 +1971,7 @@ export async function executeVisionOcrTask(params: {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                messages: visionMessages,
+                messages: usedAutoDetailFallback ? visionMessagesAutoDetail : visionMessages,
                 mode: 'vision',
                 models: [candidateModel],
                 strictModels: true,
@@ -1793,6 +2006,15 @@ export async function executeVisionOcrTask(params: {
             };
             rateLimits?: LiveProviderRateLimits;
           }>(rawText);
+
+          // If GitHub Models rejects high-detail image size (HTTP 413), retry once with detail: 'auto'
+          if (
+            !usedAutoDetailFallback &&
+            (response.status === 413 || payload.upstreamStatus === 413)
+          ) {
+            usedAutoDetailFallback = true;
+            continue;
+          }
 
           if (payload.isGatewayHtml) {
             if (gwAttempt < GATEWAY_RETRY_DELAYS_MS.length) {
@@ -1848,70 +2070,7 @@ export async function executeVisionOcrTask(params: {
 
       if (response.ok && typeof payload.content === 'string' && payload.content.trim()) {
         const usedModel = payload.modelUsed || candidateModel;
-        let rawItems: Array<Record<string, unknown>> = [];
-        let sceneBeat: string | undefined;
-        let validJson = false;
-
-        const cleanedContent = payload.content
-          .replace(/^```(?:json)?\s*/i, '')
-          .replace(/\s*```$/i, '')
-          .trim();
-
-        // 1. Try parsing Hybrid Unified Vision OCR-First JSON Object: { "captions": [...], "sceneBeat": "..." }
-        const firstBrace = cleanedContent.indexOf('{');
-        const lastBrace = cleanedContent.lastIndexOf('}');
-        const firstBracket = cleanedContent.indexOf('[');
-        if (
-          firstBrace !== -1 &&
-          lastBrace > firstBrace &&
-          (firstBracket === -1 || firstBrace < firstBracket)
-        ) {
-          try {
-            const parsedObj = JSON.parse(
-              cleanedContent.slice(firstBrace, lastBrace + 1)
-            ) as Record<string, unknown>;
-            if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
-              const candidateCaptions =
-                parsedObj.captions ?? parsedObj.items ?? parsedObj.subtitles;
-              if (Array.isArray(candidateCaptions)) {
-                rawItems = candidateCaptions.filter(
-                  (it): it is Record<string, unknown> => Boolean(it && typeof it === 'object')
-                );
-                validJson = true;
-              } else if ('sceneBeat' in parsedObj || 'captions' in parsedObj) {
-                rawItems = [];
-                validJson = true;
-              }
-              if (
-                typeof parsedObj.sceneBeat === 'string' &&
-                parsedObj.sceneBeat.trim().length > 0
-              ) {
-                sceneBeat = parsedObj.sceneBeat.trim().replace(/\s+/g, ' ');
-              }
-            }
-          } catch {
-            // Fall through to resilient array & regex fallback below so OCR captions never fail if sceneBeat had a stray quote
-          }
-        }
-
-        // 2. Graceful fallback: parse captions JSON array directly (handles legacy array output or partial object responses)
-        if (!validJson) {
-          try {
-            rawItems = parseJsonArrayFromLlmText<Record<string, unknown>>(payload.content);
-            validJson = true;
-          } catch {
-            if (payload.content.trim() === '[]' || payload.content.includes('[]')) {
-              rawItems = [];
-              validJson = true;
-            }
-          }
-          if (!sceneBeat) {
-            const beatMatch = cleanedContent.match(/"sceneBeat"\s*:\s*"([^"]+)"/i);
-            if (beatMatch?.[1]?.trim()) {
-              sceneBeat = beatMatch[1].trim().replace(/\s+/g, ' ');
-            }
-          }
-        }
+        const { rawItems, sceneBeat, validJson } = parseVisionOcrContentResponse(payload.content);
 
         if (validJson) {
           persistHealthyKey('github', apiKey);
@@ -2095,6 +2254,33 @@ export async function executeVisionOcrTask(params: {
   }
 
   const conciseDetail = lastError.replace(/\s+/g, ' ').slice(0, 320);
+
+  if (geminiKeys.length > 0) {
+    onLog?.(
+      `[Vision OCR Auto-Fallback] GitHub Models Vision မအောင်မြင်သဖြင့် Gemini Vision သို့ အလိုအလျောက် ပြောင်းလဲဖတ်ရှုနေပါသည် (${label})...`,
+      'warn'
+    );
+    try {
+      return await executeGeminiVisionFallback({
+        imageDataUrl,
+        promptText,
+        geminiKeys,
+        geminiModel: params.geminiModel,
+        estImageTokens,
+        label,
+        onLog,
+        shouldAbort,
+        signal,
+      });
+    } catch (geminiFallbackErr) {
+      const gMsg =
+        geminiFallbackErr instanceof Error ? geminiFallbackErr.message : String(geminiFallbackErr);
+      if (gMsg === 'PIPELINE_PAUSED_BY_USER') {
+        throw geminiFallbackErr;
+      }
+      lastError = `${conciseDetail} | Gemini Vision fallback: ${gMsg}`;
+    }
+  }
 
   if (sawAuthOrPermissionError && !sawQuotaExhausted) {
     throw new Error(

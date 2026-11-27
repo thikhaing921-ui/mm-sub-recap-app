@@ -18,6 +18,7 @@ import {
   applySmartInterBatchPacing,
   executeVisionOcrTask,
   getVisionConcurrencyCapacity,
+  loadGeminiKeysOrdered,
   loadGitHubTokensOrdered,
 } from './aiTaskRouter';
 
@@ -47,6 +48,11 @@ export interface ExtractOnScreenDialogueOptions {
   concurrency?: number;
   /** Legacy optional Gemini model hint */
   geminiModel?: GeminiModelOption;
+  /** Optional key pools forwarded directly from React settings state */
+  githubApiKey?: string;
+  githubApiKeyPool?: string[];
+  geminiApiKey?: string;
+  geminiApiKeyPool?: string[];
   /** Existing captions from an earlier partial scan (merged cleanly on incremental Resume) */
   existingCaptions?: VisualOcrCaption[];
   /** Existing timestamped visual scene log from an earlier partial scan (prepended cleanly on Resume) */
@@ -360,11 +366,24 @@ export async function extractOnScreenDialogue(
   const sameKeyCooldownSec = Math.max(0, Math.min(30, Math.round(options.interBatchDelaySeconds ?? 6)));
   const geminiModel: GeminiModelOption = options.geminiModel ?? 'gemini-4-hydrogen';
 
-  const githubTokenCount = loadGitHubTokensOrdered().length;
+  const githubTokenCount = Array.from(
+    new Set([
+      ...(options.githubApiKey?.trim() ? [options.githubApiKey.trim()] : []),
+      ...(options.githubApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGitHubTokensOrdered(),
+    ])
+  ).length;
+  const geminiKeyCount = Array.from(
+    new Set([
+      ...(options.geminiApiKey?.trim() ? [options.geminiApiKey.trim()] : []),
+      ...(options.geminiApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGeminiKeysOrdered(),
+    ])
+  ).length;
 
-  if (githubTokenCount === 0) {
+  if (githubTokenCount === 0 && geminiKeyCount === 0) {
     throw new Error(
-      'STAGE_POOL_EXHAUSTED [GitHub Models Vision OCR (openai/gpt-4.1-mini -> openai/gpt-4.1)]: Stage 2 Vision OCR အတွက် GitHub Personal Access Token ထည့်သွင်းထားခြင်း မရှိပါ။ GitHub Token (github_pat_... · Models: Read-only) ထည့်သွင်းပြီး Resume နှိပ်ပါ။ (No GitHub Models token configured for Stage 2 Vision OCR. Add a GitHub PAT with Models: Read-only and click Resume.)'
+      'STAGE_POOL_EXHAUSTED [Vision OCR (GitHub Models / Gemini)]: Stage 2 Vision OCR အတွက် GitHub Personal Access Token (သို့မဟုတ် Gemini API Key) ထည့်သွင်းထားခြင်း မရှိပါ။ API Keys ထဲတွင် Token/Key ထည့်သွင်းပြီး Resume နှိပ်ပါ။'
     );
   }
 
@@ -483,6 +502,10 @@ export async function extractOnScreenDialogue(
           maxTimestampSec: sheet.endSec,
           frameCount: sheet.cells.length,
           geminiModel,
+          githubApiKey: options.githubApiKey,
+          githubApiKeyPool: options.githubApiKeyPool,
+          geminiApiKey: options.geminiApiKey,
+          geminiApiKeyPool: options.geminiApiKeyPool,
           label: sheetLabel,
           progressPercent: pct,
           onLog: options.onLog,
@@ -535,9 +558,12 @@ export async function extractOnScreenDialogue(
           // Stop immediately so completed sheets remain saved in MasterAnalysisCache for exact sheet-by-sheet Resume!
           throw sheetErr;
         }
+        if (!lastExhaustedError) {
+          lastExhaustedError = msg;
+        }
         failedSheets++;
         options.onLog?.(
-          `[Unified Vision] Skipped ${sheetLabel} after GitHub Models Vision pool error (${msg.slice(0, 180)}).`,
+          `[Unified Vision] Skipped ${sheetLabel} after Vision OCR error (${msg.slice(0, 180)}).`,
           'warn'
         );
       }
@@ -631,10 +657,23 @@ export async function streamExtractOnScreenDialogueFromVideo(
   const sameKeyCooldownSec = Math.max(0, Math.min(30, Math.round(options.interBatchDelaySeconds ?? 6)));
   const geminiModel: GeminiModelOption = options.geminiModel ?? 'gemini-4-hydrogen';
 
-  const githubTokenCount = loadGitHubTokensOrdered().length;
-  if (githubTokenCount === 0) {
+  const githubTokenCount = Array.from(
+    new Set([
+      ...(options.githubApiKey?.trim() ? [options.githubApiKey.trim()] : []),
+      ...(options.githubApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGitHubTokensOrdered(),
+    ])
+  ).length;
+  const geminiKeyCount = Array.from(
+    new Set([
+      ...(options.geminiApiKey?.trim() ? [options.geminiApiKey.trim()] : []),
+      ...(options.geminiApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGeminiKeysOrdered(),
+    ])
+  ).length;
+  if (githubTokenCount === 0 && geminiKeyCount === 0) {
     throw new Error(
-      'STAGE_POOL_EXHAUSTED [GitHub Models Vision OCR (openai/gpt-4.1-mini -> openai/gpt-4.1)]: Stage 2 Vision OCR အတွက် GitHub Personal Access Token ထည့်သွင်းထားခြင်း မရှိပါ။ GitHub Token (github_pat_... · Models: Read-only) ထည့်သွင်းပြီး Resume နှိပ်ပါ။ (No GitHub Models token configured for Stage 2 Vision OCR. Add a GitHub PAT with Models: Read-only and click Resume.)'
+      'STAGE_POOL_EXHAUSTED [Vision OCR (GitHub Models / Gemini)]: Stage 2 Vision OCR အတွက် GitHub Personal Access Token (သို့မဟုတ် Gemini API Key) ထည့်သွင်းထားခြင်း မရှိပါ။ API Keys ထဲတွင် Token/Key ထည့်သွင်းပြီး Resume နှိပ်ပါ။'
     );
   }
 
@@ -831,6 +870,10 @@ export async function streamExtractOnScreenDialogueFromVideo(
           maxTimestampSec: sheet.endSec,
           frameCount: sheet.cells.length,
           geminiModel,
+          githubApiKey: options.githubApiKey,
+          githubApiKeyPool: options.githubApiKeyPool,
+          geminiApiKey: options.geminiApiKey,
+          geminiApiKeyPool: options.geminiApiKeyPool,
           label: sheetLabel,
           progressPercent: pct,
           onLog: options.onLog,
@@ -893,9 +936,12 @@ export async function streamExtractOnScreenDialogueFromVideo(
           wakeConsumers();
           return;
         }
+        if (!lastExhaustedError) {
+          lastExhaustedError = msg;
+        }
         failedSheets++;
         options.onLog?.(
-          `[Unified Vision] Skipped ${sheetLabel} after GitHub Models Vision pool error (${msg.slice(0, 180)}).`,
+          `[Unified Vision] Skipped ${sheetLabel} after Vision OCR error (${msg.slice(0, 180)}).`,
           'warn'
         );
       }

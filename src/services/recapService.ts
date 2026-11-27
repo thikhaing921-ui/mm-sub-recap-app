@@ -1313,6 +1313,9 @@ export async function generateRecapScriptStream(
       {
         auto6PanelGrid: true,
         intervalSec: 1.75,
+        geminiModel: resolveSupportedGeminiModel(options.preferredModel),
+        geminiApiKey: options.geminiApiKey,
+        geminiApiKeyPool: options.geminiApiKeyPool,
         existingCaptions: resumeExistingCaptions,
         existingSceneLog: resumeExistingSceneLog,
         onSheetCompleted: (partial) => {

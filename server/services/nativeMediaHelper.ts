@@ -311,6 +311,144 @@ export async function runNativeAudioExtractionJob(params: {
   }
 }
 
+export interface NativeVisionFrameItem {
+  timestampSec: number;
+  width: number;
+  height: number;
+  dataUrl: string;
+}
+
+export async function probeVideoStreamInfo(sourcePath: string): Promise<{
+  durationSec: number;
+  width: number;
+  height: number;
+}> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-show_entries',
+        'stream=width,height,duration:format=duration',
+        '-of',
+        'json',
+        sourcePath,
+      ],
+      { timeout: 15_000, maxBuffer: 512 * 1024 }
+    );
+    const parsed = JSON.parse(String(stdout || '{}')) as {
+      streams?: Array<{ width?: number; height?: number; duration?: string | number }>;
+      format?: { duration?: string | number };
+    };
+    const stream = parsed.streams?.[0];
+    const width = Number(stream?.width) || 1280;
+    const height = Number(stream?.height) || 720;
+    const dur =
+      Number(parsed.format?.duration) ||
+      Number(stream?.duration) ||
+      0;
+    return {
+      durationSec: Number.isFinite(dur) && dur > 0 ? dur : 0,
+      width: Math.max(2, width),
+      height: Math.max(2, height),
+    };
+  } catch {
+    return { durationSec: 0, width: 1280, height: 720 };
+  }
+}
+
+export async function extractNativeVisionKeyframes(params: {
+  sourcePath: string;
+  intervalSec?: number;
+  startAfterSec?: number;
+  maxWidth?: number;
+  maxFrames?: number;
+}): Promise<{
+  durationSec: number;
+  width: number;
+  height: number;
+  frames: NativeVisionFrameItem[];
+}> {
+  const probed = await probeVideoStreamInfo(params.sourcePath);
+  const startAfter = Math.max(0, Number(params.startAfterSec) || 0);
+  const remainingDur =
+    probed.durationSec > startAfter
+      ? probed.durationSec - startAfter
+      : probed.durationSec;
+  const maxFrames = Math.max(12, Math.min(260, Math.round(params.maxFrames ?? 200)));
+  let stepSec = Math.max(0.75, Number(params.intervalSec) || 1.75);
+  if (remainingDur > 0 && remainingDur / stepSec > maxFrames) {
+    stepSec = Number((remainingDur / maxFrames).toFixed(2));
+  }
+
+  const maxWidth = Math.max(320, Math.min(1280, Math.round(params.maxWidth ?? 960)));
+  const jobId = `vframes_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const jobDir = resolveNativeTempSubdir(jobId);
+  if (!jobDir) {
+    throw new Error('Failed to create temporary vision frame extraction directory.');
+  }
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  try {
+    const outPattern = path.join(jobDir, 'frame_%04d.jpg');
+    const args = ['-hide_banner', '-y'];
+    if (startAfter > 0.1) {
+      args.push('-ss', String(startAfter));
+    }
+    args.push(
+      '-i',
+      params.sourcePath,
+      '-vf',
+      `fps=1/${stepSec},scale='min(${maxWidth},iw)':-2:flags=lanczos`,
+      '-q:v',
+      '4',
+      '-frames:v',
+      String(maxFrames),
+      outPattern
+    );
+
+    try {
+      await execFileAsync('ffmpeg', args, { timeout: 300_000, maxBuffer: 25 * 1024 * 1024 });
+    } catch (ffErr: unknown) {
+      throw new Error(`Native FFmpeg vision frame extraction failed: ${formatFfmpegStderrError(ffErr)}`);
+    }
+
+    const files = fs
+      .readdirSync(jobDir)
+      .filter((f) => /^frame_\d+\.jpg$/i.test(f))
+      .sort();
+
+    const scaleRatio = probed.width > maxWidth ? maxWidth / probed.width : 1;
+    const outW = Math.max(2, Math.round((probed.width * scaleRatio) / 2) * 2);
+    const outH = Math.max(2, Math.round((probed.height * scaleRatio) / 2) * 2);
+
+    const frames: NativeVisionFrameItem[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const buf = fs.readFileSync(path.join(jobDir, files[i]));
+      const ts = Number((startAfter + (i + 0.5) * stepSec).toFixed(3));
+      frames.push({
+        timestampSec:
+          probed.durationSec > 0 ? Math.min(probed.durationSec, ts) : ts,
+        width: outW,
+        height: outH,
+        dataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`,
+      });
+    }
+
+    return {
+      durationSec: probed.durationSec,
+      width: outW,
+      height: outH,
+      frames,
+    };
+  } finally {
+    safeRemoveNativeTempDir(jobDir);
+  }
+}
+
 export function markNativeAudioChunkDownloaded(jobId: string, index: number): boolean {
   const tracker = audioJobTrackers.get(jobId);
   if (!tracker) return false;

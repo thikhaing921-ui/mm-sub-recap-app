@@ -918,6 +918,10 @@ export function useSubtitlePipeline({
                 concurrency: visionConcurrency,
                 interBatchDelaySeconds: Math.min(12, settings.chunkCooldownSeconds ?? 6),
                 geminiModel: settings.geminiModel,
+                githubApiKey: settings.githubApiKey,
+                githubApiKeyPool: settings.githubApiKeyPool,
+                geminiApiKey: settings.geminiApiKey,
+                geminiApiKeyPool: settings.geminiApiKeyPool,
                 existingCaptions: resumeExistingCaptions,
                 existingSceneLog: resumeExistingSceneLog,
                 onSheetCompleted: (partial) => {
@@ -985,14 +989,28 @@ export function useSubtitlePipeline({
                   },
                 };
               }
+              const noFramesMsg =
+                'ဗီဒီယိုဖရိမ်များ ထုတ်ယူ၍ မရပါ (Browser decoder နှင့် FFmpeg နှစ်ခုလုံး မအောင်မြင်ပါ) — ဗီဒီယိုဖိုင်ကို စစ်ဆေးပါ။';
               appendLog(
                 'Vision OCR',
-                '[Vision OCR] No video frames could be sampled from this file — continuing with audio transcript only.',
-                'warn'
+                `[Vision OCR] ${noFramesMsg}`,
+                'error'
               );
+              if (currentFingerprint && onUpdateMasterCache) {
+                onUpdateMasterCache(
+                  {
+                    videoFingerprint: currentFingerprint,
+                    videoName: targetMediaForCache?.name || activeBaseName,
+                    visualOcrScanned: false,
+                    visualOcrError: noFramesMsg,
+                  },
+                  targetMediaForCache
+                );
+              }
               stage2BPct = 100;
+              stage2BSubText = '0 video frames sampled';
               emitStage2Progress();
-              return { completed: true, captions: [], ocrResult: null };
+              return { completed: false, captions: [], ocrResult: null };
             }
 
             if (ocrResult.visualSceneLog) {
@@ -1015,6 +1033,21 @@ export function useSubtitlePipeline({
             emitStage2Progress();
 
             if (tooManySheetsFailed) {
+              const failNote =
+                settings.uiLanguage === 'my'
+                  ? `Sheet ${ocrResult.succeededSheets}/${ocrResult.contactSheetsCount} ခုသာ အောင်မြင် (Failed: ${ocrResult.failedSheets})`
+                  : `${ocrResult.succeededSheets}/${ocrResult.contactSheetsCount} sheets succeeded (Failed: ${ocrResult.failedSheets})`;
+              if (currentFingerprint && onUpdateMasterCache) {
+                onUpdateMasterCache(
+                  {
+                    videoFingerprint: currentFingerprint,
+                    videoName: targetMediaForCache?.name || activeBaseName,
+                    visualOcrScanned: false,
+                    visualOcrError: failNote,
+                  },
+                  targetMediaForCache
+                );
+              }
               appendLog(
                 'Vision OCR',
                 settings.uiLanguage === 'my'
@@ -1027,6 +1060,17 @@ export function useSubtitlePipeline({
                 captions: ocrResult.captions,
                 ocrResult,
               };
+            }
+
+            if (currentFingerprint && onUpdateMasterCache) {
+              onUpdateMasterCache(
+                {
+                  videoFingerprint: currentFingerprint,
+                  videoName: targetMediaForCache?.name || activeBaseName,
+                  visualOcrError: undefined,
+                },
+                targetMediaForCache
+              );
             }
 
             return {
@@ -1043,10 +1087,21 @@ export function useSubtitlePipeline({
             ) {
               throw visionErr;
             }
+            if (currentFingerprint && onUpdateMasterCache) {
+              onUpdateMasterCache(
+                {
+                  videoFingerprint: currentFingerprint,
+                  videoName: targetMediaForCache?.name || activeBaseName,
+                  visualOcrScanned: false,
+                  visualOcrError: vMsg.slice(0, 180),
+                },
+                targetMediaForCache
+              );
+            }
             appendLog(
               'Vision OCR',
               `[Vision OCR] အမှားကြောင့် Stage 2B ကျော်လွန်ခဲ့သည် (${vMsg}) — Audio transcript ဖြင့် Stage 3 ဆက်လက်လုပ်ဆောင်ပါမည်။`,
-              'warn'
+              'error'
             );
             stage2BPct = 100;
             return { completed: false, captions: [], ocrResult: null };
@@ -2632,6 +2687,10 @@ export function useSubtitlePipeline({
           concurrency: visionConcurrency,
           interBatchDelaySeconds: Math.min(12, settings.chunkCooldownSeconds ?? 6),
           geminiModel: settings.geminiModel,
+          githubApiKey: settings.githubApiKey,
+          githubApiKeyPool: settings.githubApiKeyPool,
+          geminiApiKey: settings.geminiApiKey,
+          geminiApiKeyPool: settings.geminiApiKeyPool,
           onSheetCompleted: (partial) => {
             if (visionFingerprint && onUpdateMasterCache) {
               onUpdateMasterCache(
