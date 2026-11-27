@@ -518,7 +518,7 @@ export const MovieRecapPanel: React.FC<MovieRecapPanelProps> = ({
             activeMasterCache.visualSceneLogMode === 'unified_ocr_2x2' ||
             activeMasterCache.visualSceneLogMode === 'unified_ocr_6panel' ||
             activeMasterCache.visualSceneLogMode === 'unified_master_6panel'
-              ? 'github/gpt-4.1-mini-unified'
+              ? 'gemini-vision-unified'
               : 'master-cache',
           mode: visualAnalysisMode,
           fromCache: true,

@@ -142,8 +142,6 @@ interface PipelinePanelProps {
 const GEMINI_MODEL_OPTIONS: { value: GeminiModelOption; label: string }[] = [
   { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Tier 1 · Flagship)' },
   { value: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Tier 2 · Quality)' },
-  { value: 'gemini-3.6-flash', label: 'gemini-3.6-flash (Tier 3 · Fast)' },
-  { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Tier 4 · Lite Fallback)' },
 ];
 
 const WHISPER_MODEL_OPTIONS: { value: WhisperModelOption; label: string }[] = [
@@ -1554,8 +1552,8 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                   <p className="text-[10px] text-slate-400 font-myanmar leading-snug mt-0.5">
                     {isVisionOcrEnabled
                       ? uiLanguage === 'my'
-                        ? 'GitHub Models Vision (gpt-4.1-mini → gpt-4.1) · စာတန်းမူရင်းနေရာအနီးတွင် ဖော်ပြပေးမည်'
-                        : 'GitHub Models Vision (gpt-4.1-mini → gpt-4.1) · floating captions near on-screen text'
+                        ? 'Gemini Vision (3.6-flash / 3.5-lite) ➔ Groq Qwen Vision · စာတန်းမူရင်းနေရာအနီးတွင် ဖော်ပြပေးမည်'
+                        : 'Gemini Vision (3.6-flash / 3.5-lite) -> Groq Qwen Vision · floating captions near on-screen text'
                       : uiLanguage === 'my'
                       ? 'ပုံမှန် Off (Quota အပို 0) — တိရစ္ဆာန်/အသံတိတ် စာတန်းများအတွက် ဖွင့်ပါ'
                       : 'Default Off (0 extra quota) — enable for animal/silent on-screen text'}

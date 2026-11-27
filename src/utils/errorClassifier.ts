@@ -1,8 +1,8 @@
 import {
   GEMINI_QUALITY_TRANSLATE_MODELS,
-  GITHUB_VISION_MODELS,
+  GEMINI_VISION_OCR_MODELS,
+  GROQ_VISION_OCR_MODELS,
   loadGeminiKeysOrdered,
-  loadGitHubTokensOrdered,
   loadGroqKeysOrdered,
 } from '../services/aiTaskRouter';
 import { GROQ_STT_LOCKED_CHAIN } from '../services/groqService';
@@ -47,22 +47,19 @@ function diagnoseProviderPoolState(
   providerLabel: string,
   stageLabelMy: string,
   stageLabelEn: string,
-  rawMsg: string
+  rawMsg: string,
+  modelsOverride?: readonly string[]
 ): PipelineStopDiagnosis | null {
   const keys =
-    provider === 'gemini'
-      ? loadGeminiKeysOrdered()
-      : provider === 'groq'
-      ? loadGroqKeysOrdered()
-      : loadGitHubTokensOrdered();
+    provider === 'gemini' ? loadGeminiKeysOrdered() : loadGroqKeysOrdered();
   if (keys.length === 0) return null;
 
   const models =
-    provider === 'gemini'
+    modelsOverride && modelsOverride.length > 0
+      ? modelsOverride
+      : provider === 'gemini'
       ? GEMINI_QUALITY_TRANSLATE_MODELS
-      : provider === 'groq'
-      ? GROQ_STT_LOCKED_CHAIN
-      : GITHUB_VISION_MODELS;
+      : GROQ_STT_LOCKED_CHAIN;
   const snap = getPoolHealthSnapshot(provider, keys, models);
   if (snap.readyKeys > 0) return null;
 
@@ -221,24 +218,67 @@ export function classifyPipelineStopReason(
 
   // 1b. Dynamic Fallback Intelligence graceful pause after all API keys hit 429 or STAGE_POOL_EXHAUSTED
   if (msg.startsWith('PIPELINE_PAUSED_RATE_LIMIT') || msg.includes('STAGE_POOL_EXHAUSTED')) {
+    const isVisionExhausted =
+      lower.includes('[vision ocr') ||
+      lower.includes('qwen/qwen3.8') ||
+      lower.includes('gemini-3.6-flash');
     const isGroqExhausted =
-      msg.includes('[Groq') || lower.includes('whisper-large-v3');
-    const isGitHubExhausted =
-      msg.includes('[GitHub') || lower.includes('gpt-4.1') || lower.includes('models.github.ai');
+      !isVisionExhausted && (msg.includes('[Groq') || lower.includes('whisper-large-v3'));
+
+    if (isVisionExhausted) {
+      const gemKeys = loadGeminiKeysOrdered();
+      const groqKeys = loadGroqKeysOrdered();
+      const gemVisionSnap =
+        gemKeys.length > 0 ? getPoolHealthSnapshot('gemini', gemKeys, GEMINI_VISION_OCR_MODELS) : null;
+      const groqVisionSnap =
+        groqKeys.length > 0 ? getPoolHealthSnapshot('groq', groqKeys, GROQ_VISION_OCR_MODELS) : null;
+
+      if (gemVisionSnap && gemVisionSnap.readyKeys === 0 && (!groqVisionSnap || groqVisionSnap.readyKeys === 0)) {
+        const poolDiag = diagnoseProviderPoolState(
+          'gemini',
+          'Gemini Vision (3.6-flash / 3.5-lite)',
+          stageLabelMy,
+          stageLabelEn,
+          msg,
+          GEMINI_VISION_OCR_MODELS
+        );
+        if (poolDiag) return poolDiag;
+      }
+
+      return {
+        category: 'paused_rate_limit_checkpoint',
+        severity: 'warning',
+        badgeMy: 'Vision OCR Checkpoint သိမ်းပြီး ခေတ္တရပ်နားထားသည်',
+        badgeEn: 'Vision OCR Paused · Checkpoint Saved',
+        stageLabelMy,
+        stageLabelEn,
+        titleMy:
+          'Stage 2B Vision OCR (Gemini 3.6/3.5-lite ➔ Groq Qwen Vision) Quota/Key အားလုံး ခေတ္တကုန်သွားသဖြင့် Checkpoint သိမ်းပြီး ရပ်နားထားပါသည်',
+        titleEn: 'Stage 2B Vision OCR Paused Safely at Checkpoint',
+        reasonMy:
+          'Gemini Vision (gemini-3.6-flash -> gemini-3.5-flash-lite) နှင့် Groq Qwen Vision Fallback (qwen/qwen3.8-27b) နှစ်ခုလုံးကို စမ်းသပ်ပြီးနောက် လက်ရှိပြီးစီးသမျှ sheets များကို သိမ်းဆည်းထားပါသည်။',
+        reasonEn:
+          'Both Gemini Vision (gemini-3.6-flash -> gemini-3.5-flash-lite) and Groq Qwen Vision (qwen/qwen3.8-27b) exhausted or failed. Completed sheets are saved.',
+        solutionMy:
+          'Gemini သို့မဟုတ် Groq API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန် (Resume)" ကို နှိပ်ပါ။',
+        solutionEn:
+          'Add another Gemini or Groq API key, or wait briefly and click Resume.',
+        needsKeyAction: 'gemini',
+        canResumeDirectly: true,
+        rawError: msg,
+      };
+    }
+
     const providerNameMy = isGroqExhausted
       ? 'Groq Audio STT (whisper-large-v3 / whisper-large-v3-turbo)'
-      : isGitHubExhausted
-      ? 'GitHub Models Vision OCR (openai/gpt-4.1-mini / openai/gpt-4.1)'
-      : 'Gemini Burmese Writer (gemini-4-hydrogen / gemini-3.1-flash-lite)';
+      : 'Gemini Burmese Writer (gemini-4-hydrogen / gemini-3.8-flash)';
     const providerNameEn = isGroqExhausted
       ? 'Groq Audio STT (whisper-large-v3 -> whisper-large-v3-turbo)'
-      : isGitHubExhausted
-      ? 'GitHub Models Vision OCR (openai/gpt-4.1-mini -> openai/gpt-4.1)'
-      : 'Gemini Burmese Writer (gemini-4-hydrogen -> gemini-3.1-flash-lite)';
+      : 'Gemini Burmese Writer (gemini-4-hydrogen -> gemini-3.8-flash)';
 
     const poolDiag = diagnoseProviderPoolState(
-      isGroqExhausted ? 'groq' : isGitHubExhausted ? 'github' : 'gemini',
-      isGroqExhausted ? 'Groq' : isGitHubExhausted ? 'GitHub Models' : 'Gemini',
+      isGroqExhausted ? 'groq' : 'gemini',
+      isGroqExhausted ? 'Groq' : 'Gemini',
       stageLabelMy,
       stageLabelEn,
       msg
@@ -257,17 +297,13 @@ export function classifyPipelineStopReason(
       titleMy: `${providerNameMy} Token/Key Pool ပြည့်ခြင်း သို့မဟုတ် Auth အခက်အခဲကြောင့် Checkpoint သိမ်းပြီး ခေတ္တရပ်နားထားပါသည်`,
       titleEn: `${providerNameEn} Key Pool Paused Safely at Checkpoint`,
       reasonMy: `${providerNameMy} အတွက် သိမ်းထားသော Key Pool နှင့် Locked 2-Model Chain နှစ်ခုလုံးကို အစဉ်လိုက် စမ်းသပ်ပြီးနောက် လက်ရှိရောက်နေသော Checkpoint တွင် ဘေးကင်းစွာ ခေတ္တရပ်နားပေးထားပါသည်။`,
-      reasonEn: `All configured keys for ${providerNameEn} were tried across both models in the locked 2-model chain. Paused cleanly at the current checkpoint without silent cross-provider downgrade.`,
-      solutionMy: isGitHubExhausted
-        ? 'GitHub Token (PAT — Account Permissions → Models: Read-only ပါဝင်သော github_pat_...) အသစ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန် (Resume)" ကို နှိပ်ပါ။'
-        : `${
-            isGroqExhausted ? 'Groq' : 'Gemini'
-          } API Key အသစ်တစ်ခု ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန် (Resume)" ကို နှိပ်ပါ။`,
-      solutionEn: isGitHubExhausted
-        ? 'Add a valid GitHub Models PAT (github_pat_... with Account Permission: Models = Read-only) or wait briefly and click Resume.'
-        : `Add a new ${
-            isGroqExhausted ? 'Groq' : 'Gemini'
-          } API key or wait briefly and click Resume.`,
+      reasonEn: `All configured keys for ${providerNameEn} were tried across both models in the locked 2-model chain. Paused cleanly at the current checkpoint without silent quality downgrade.`,
+      solutionMy: `${
+        isGroqExhausted ? 'Groq' : 'Gemini'
+      } API Key အသစ်တစ်ခု ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန် (Resume)" ကို နှိပ်ပါ။`,
+      solutionEn: `Add a new ${
+        isGroqExhausted ? 'Groq' : 'Gemini'
+      } API key or wait briefly and click Resume.`,
       needsKeyAction: isGroqExhausted ? 'groq' : 'gemini',
       canResumeDirectly: true,
       rawError: msg,
@@ -287,15 +323,18 @@ export function classifyPipelineStopReason(
     const isExplicitGemini = lower.includes('gemini') || lower.includes('resource_exhausted');
     const isGroqStage =
       !isExplicitGemini && (lower.includes('groq') || lower.includes('whisper'));
-    const isGitHubStage =
-      lower.includes('github') || lower.includes('gpt-4.1') || lower.includes('models.github.ai');
 
     const poolDiag = diagnoseProviderPoolState(
-      isGroqStage ? 'groq' : isGitHubStage ? 'github' : 'gemini',
-      isGroqStage ? 'Groq' : isGitHubStage ? 'GitHub Models' : 'Gemini',
+      isGroqStage ? 'groq' : 'gemini',
+      isGroqStage ? 'Groq' : 'Gemini',
       stageLabelMy,
       stageLabelEn,
-      msg
+      msg,
+      lower.includes('vision') || lower.includes('gemini-3.6')
+        ? isGroqStage
+          ? GROQ_VISION_OCR_MODELS
+          : GEMINI_VISION_OCR_MODELS
+        : undefined
     );
     if (poolDiag) {
       return poolDiag;
@@ -307,17 +346,17 @@ export function classifyPipelineStopReason(
         severity: 'error',
         badgeMy: 'Groq Quota ကုန်သွားသည် (HTTP 429)',
         badgeEn: 'Groq Quota Exhausted (429)',
-        stageLabelMy: 'အဆင့် ၂/၄ (Groq Whisper အသံမှ စာသားဖမ်းခြင်း)',
-        stageLabelEn: 'Stage 2/4 (Groq Whisper STT)',
+        stageLabelMy: 'အဆင့် ၂/၄ (Groq Whisper / Qwen)',
+        stageLabelEn: 'Stage 2/4 (Groq Whisper / Qwen)',
         titleMy:
-          'Groq Whisper API Quota (အခမဲ့ အသံမှစာသားထုတ်ခွင့် ပမာဏ) ကုန်သွားသဖြင့် ရပ်တန့်သွားပါသည်',
-        titleEn: 'Groq Whisper API Quota / Rate Limit Reached',
+          'Groq API Quota (HTTP 429) ကုန်သွားသဖြင့် ရပ်တန့်သွားပါသည်',
+        titleEn: 'Groq API Quota / Rate Limit Reached',
         reasonMy:
-          'လက်ရှိ အသုံးပြုနေသော Groq API Key (gsk_...) ၏ တစ်နာရီအတွင်း သို့မဟုတ် တစ်နေ့တာ အခမဲ့ အသံဖိုင် စာသားထုတ်ခွင့်ပမာဏ (Audio Transcription Quota / HTTP 429) ပြည့်သွားသောကြောင့် ဖြစ်ပါသည်။',
+          'လက်ရှိ အသုံးပြုနေသော Groq API Key (gsk_...) ၏ တစ်နာရီအတွင်း သို့မဟုတ် တစ်နေ့တာ အခမဲ့သုံးစွဲခွင့်ပမာဏ (HTTP 429) ပြည့်သွားသောကြောင့် ဖြစ်ပါသည်။',
         reasonEn:
-          'Your current Groq API Key hit its hourly or daily Whisper audio transcription limit (HTTP 429).',
+          'Your current Groq API Key hit its hourly or daily rate limit (HTTP 429).',
         solutionMy:
-          'အပေါ်ရှိ "မိမိကိုယ်ပိုင် API Key (BYOK)" တွင် Groq API Key အသစ်တစ်ခု လဲလှယ်ထည့်သွင်းပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်ပါ။ (ပြီးစီးပြီးသား အသံအပိုင်းများ မပျက်ဘဲ ကျန်သည့်အပိုင်းမှ တန်းဆက်သွားပါမည်။)',
+          'Keys Modal တွင် Groq API Key အသစ်တစ်ခု ထပ်ထည့်ပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်ပါ။ (ပြီးစီးပြီးသား အပိုင်းများ မပျက်ဘဲ ကျန်သည့်အပိုင်းမှ တန်းဆက်သွားပါမည်။)',
         solutionEn:
           'Enter or switch to a new Groq API Key (gsk_...) and click "Resume from Stopped Point".',
         needsKeyAction: 'groq',
@@ -334,16 +373,16 @@ export function classifyPipelineStopReason(
       stageLabelMy: 'အဆင့် ၃/၄ (Gemini မြန်မာစာတန်းထိုး ဘာသာပြန်ခြင်း)',
       stageLabelEn: 'Stage 3/4 (Gemini Translation)',
       titleMy:
-        'Gemini API Quota (အခမဲ့ ဘာသာပြန်ခွင့် ပမာဏ) ကုန်သွားသဖြင့် လုပ်ငန်းစဉ် ရပ်တန့်သွားပါသည်',
-      titleEn: 'Gemini API Quota / Rate Limit Exhausted (HTTP 429)',
+        'Gemini API Quota (gemini-4-hydrogen / gemini-3.8-flash) ကုန်သွားသဖြင့် လုပ်ငန်းစဉ် ရပ်တန့်သွားပါသည်',
+      titleEn: 'Gemini API Quota Exhausted (gemini-4-hydrogen / gemini-3.8-flash)',
       reasonMy:
-        'လက်ရှိ အသုံးပြုနေသော Gemini API Key (AIza...) ၏ တစ်မိနစ်အတွင်း သို့မဟုတ် တစ်နေ့တာ အခမဲ့ သုံးစွဲခွင့်ပမာဏ (RESOURCE_EXHAUSTED / HTTP 429 Quota) ပြည့်သွားသောကြောင့် ရပ်တန့်သွားခြင်း ဖြစ်ပါသည်။',
+        'လက်ရှိ အသုံးပြုနေသော Gemini API Key (AIza...) ၏ တစ်မိနစ်အတွင်း သို့မဟုတ် တစ်နေ့တာ အခမဲ့ ဘာသာပြန်ခွင့်ပမာဏ (RESOURCE_EXHAUSTED / HTTP 429) ပြည့်သွားသောကြောင့် ဖြစ်ပါသည်။',
       reasonEn:
-        'Your current Gemini API Key reached its per-minute or daily free quota (HTTP 429 / RESOURCE_EXHAUSTED).',
+        'Your Gemini API keys reached their per-minute or daily quota for gemini-4-hydrogen / gemini-3.8-flash (HTTP 429 / RESOURCE_EXHAUSTED).',
       solutionMy:
-        'နည်းလမ်း (၁) — Gemini API Key အသစ်တစ်ခု လဲလှယ်ထည့်သွင်းပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်ပါ။\nနည်းလမ်း (၂) — သို့မဟုတ် ၁ မိနစ်ခန့် စောင့်ဆိုင်းပြီး (Settings တွင် gemini-3.1-flash-lite သို့ပြောင်း၍) "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန်" ကိုနှိပ်ပါ။ ပြန်ပြီးသား စာကြောင်းများ လုံးဝ မပျက်ပါ။',
+        'နည်းလမ်း (၁) — Gemini API Key အသစ်တစ်ခု ထပ်ထည့်ပြီး "ရပ်သွားသည့်နေရာမှ ပြန်ဆက်ရန် (Resume)" ကိုနှိပ်ပါ။\nနည်းလမ်း (၂) — 1-min RPM limit ဖြစ်ပါက ၁ မိနစ်ခန့် စောင့်ပြီး Resume ပြန်နှိပ်ပါ (ပြီးစီးပြီးသား စာကြောင်းများ မပျက်ပါ)။',
       solutionEn:
-        'Switch to another Gemini API Key (AIza...) or wait ~1 minute and click "Resume from Stopped Point". All previously translated lines are preserved.',
+        'Add another Gemini API Key (AIza...) or wait ~1 minute (if RPM limit) and click Resume. All previously translated lines are preserved.',
       needsKeyAction: 'gemini',
       canResumeDirectly: true,
       rawError: msg,

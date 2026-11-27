@@ -28,11 +28,13 @@ import {
   saveUserQuotaTargets,
 } from '../utils/quotaTracker';
 import {
+  ALL_GEMINI_MODELS,
   GEMINI_QUALITY_TRANSLATE_MODELS,
-  GITHUB_VISION_MODELS,
+  GEMINI_VISION_OCR_MODELS,
   GROQ_TEXT_MODELS,
-  resetAllRouterCooldowns,
-} from '../services/aiTaskRouter';
+  GROQ_VISION_OCR_MODELS,
+} from '../config/aiModels';
+import { resetAllRouterCooldowns } from '../services/aiTaskRouter';
 import { GROQ_STT_LOCKED_CHAIN } from '../services/groqService';
 import {
   KeyModelHealthSnapshot,
@@ -50,11 +52,8 @@ interface ApiQuotaTrackerProps {
   groqApiKey: string;
   groqApiKeyPool: string[];
   whisperModel: WhisperModelOption;
-  githubApiKey?: string;
-  githubApiKeyPool?: string[];
   onSelectGeminiKey?: (key: string) => void;
   onSelectGroqKey?: (key: string) => void;
-  onSelectGitHubKey?: (key: string) => void;
 }
 
 function maskKey(key: string): string {
@@ -162,10 +161,8 @@ interface VerifiedKeyResult {
 interface VerifyApiResponse {
   gemini?: VerifiedKeyResult;
   groq?: VerifiedKeyResult;
-  github?: VerifiedKeyResult;
   geminiPool?: VerifiedKeyResult[];
   groqPool?: VerifiedKeyResult[];
-  githubPool?: VerifiedKeyResult[];
   error?: string;
 }
 
@@ -217,11 +214,8 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
   groqApiKey,
   groqApiKeyPool,
   whisperModel,
-  githubApiKey = '',
-  githubApiKeyPool = [],
   onSelectGeminiKey,
   onSelectGroqKey,
-  onSelectGitHubKey,
 }) => {
   const isMy = uiLanguage === 'my';
   const [tick, setTick] = useState<number>(0);
@@ -269,20 +263,8 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
     return list;
   }, [groqApiKey, groqApiKeyPool]);
 
-  const orderedGitHubKeys = useMemo(() => {
-    const list: string[] = [];
-    const add = (k?: string) => {
-      const t = (k || '').trim();
-      if (t && !list.includes(t)) list.push(t);
-    };
-    add(githubApiKey);
-    githubApiKeyPool.forEach(add);
-    return list;
-  }, [githubApiKey, githubApiKeyPool]);
-
   const activeGeminiKey = orderedGeminiKeys[0] || '';
   const activeGroqKey = orderedGroqKeys[0] || '';
-  const activeGitHubKey = orderedGitHubKeys[0] || '';
 
   const nowMs = Date.now();
   const geminiStats: KeyQuotaStats = useMemo(
@@ -295,11 +277,6 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [activeGroqKey, tick]
   );
-  const githubStats: KeyQuotaStats = useMemo(
-    () => getKeyQuotaStats('github', activeGitHubKey),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeGitHubKey, tick]
-  );
 
   const geminiCooldownSec =
     geminiStats.status === 'cooldown_429' && geminiStats.cooldownUntilMs
@@ -309,14 +286,9 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
     groqStats.status === 'cooldown_429' && groqStats.cooldownUntilMs
       ? Math.max(0, Math.ceil((groqStats.cooldownUntilMs - nowMs) / 1000))
       : 0;
-  const githubCooldownSec =
-    githubStats.status === 'cooldown_429' && githubStats.cooldownUntilMs
-      ? Math.max(0, Math.ceil((githubStats.cooldownUntilMs - nowMs) / 1000))
-      : 0;
 
   const geminiRpm = geminiStats.recentTimestamps.length;
   const groqRpm = groqStats.recentTimestamps.length;
-  const githubRpm = githubStats.recentTimestamps.length;
 
   // Gemini optional personal target bar (only shown if user explicitly sets a daily goal)
   const geminiTargetLimit = targets.geminiDailyRequests;
@@ -417,11 +389,11 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
       : 'unknown';
 
   const handleVerifyKeys = async () => {
-    if (!activeGeminiKey && !activeGroqKey && !activeGitHubKey) {
+    if (!activeGeminiKey && !activeGroqKey) {
       setVerifyFeedback(
         isMy
-          ? 'စစ်ဆေးရန် Gemini, Groq သို့မဟုတ် GitHub Models Token အရင်ထည့်သွင်းပါ။'
-          : 'Enter a Gemini, Groq, or GitHub Models token first to verify.'
+          ? 'စစ်ဆေးရန် Gemini သို့မဟုတ် Groq API Key အရင်ထည့်သွင်းပါ။'
+          : 'Enter a Gemini or Groq API key first to verify.'
       );
       return;
     }
@@ -438,8 +410,6 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
           geminiApiKeyPool: orderedGeminiKeys.length > 0 ? orderedGeminiKeys : undefined,
           groqApiKey: activeGroqKey || undefined,
           groqApiKeyPool: orderedGroqKeys.length > 0 ? orderedGroqKeys : undefined,
-          githubApiKey: activeGitHubKey || undefined,
-          githubApiKeyPool: orderedGitHubKeys.length > 0 ? orderedGitHubKeys : undefined,
           probeFreeTier: true,
         }),
       });
@@ -448,7 +418,7 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
       const summaryParts: string[] = [];
 
       const recordProviderPoolResults = (
-        provider: 'gemini' | 'groq' | 'github',
+        provider: 'gemini' | 'groq',
         label: string,
         keys: string[],
         poolResults?: VerifiedKeyResult[],
@@ -523,13 +493,6 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
 
       recordProviderPoolResults('gemini', 'Gemini', orderedGeminiKeys, data.geminiPool, data.gemini);
       recordProviderPoolResults('groq', 'Groq', orderedGroqKeys, data.groqPool, data.groq);
-      recordProviderPoolResults(
-        'github',
-        'GitHub Models',
-        orderedGitHubKeys,
-        data.githubPool,
-        data.github
-      );
 
       setVerifyFeedback(
         summaryParts.length > 0
@@ -575,7 +538,7 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
     setTick((t) => t + 1);
   };
 
-  const handleResetProviderCooldowns = (provider?: 'gemini' | 'groq' | 'github') => {
+  const handleResetProviderCooldowns = (provider?: 'gemini' | 'groq') => {
     clearKeyHealth(provider);
     resetAllRouterCooldowns(true, provider);
     const label =
@@ -583,8 +546,6 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
         ? 'Gemini'
         : provider === 'groq'
         ? 'Groq'
-        : provider === 'github'
-        ? 'GitHub Models'
         : isMy
         ? 'Key အားလုံး'
         : 'All Keys';
@@ -597,7 +558,10 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
   };
 
   const groqHealthModels = useMemo(
-    () => Array.from(new Set([...GROQ_STT_LOCKED_CHAIN, GROQ_TEXT_MODELS[0]])),
+    () =>
+      Array.from(
+        new Set([...GROQ_STT_LOCKED_CHAIN, ...GROQ_VISION_OCR_MODELS, GROQ_TEXT_MODELS[0]])
+      ),
     []
   );
 
@@ -605,11 +569,42 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
     void tick;
     const now = Date.now();
     return {
-      gemini: getPoolHealthSnapshot('gemini', orderedGeminiKeys, GEMINI_QUALITY_TRANSLATE_MODELS, now),
+      gemini: getPoolHealthSnapshot('gemini', orderedGeminiKeys, ALL_GEMINI_MODELS, now),
       groq: getPoolHealthSnapshot('groq', orderedGroqKeys, groqHealthModels, now),
-      github: getPoolHealthSnapshot('github', orderedGitHubKeys, GITHUB_VISION_MODELS, now),
     };
-  }, [tick, orderedGeminiKeys, orderedGroqKeys, orderedGitHubKeys, groqHealthModels]);
+  }, [tick, orderedGeminiKeys, orderedGroqKeys, groqHealthModels]);
+
+  const getModelBucketBadge = (provider: 'gemini' | 'groq', modelName: string) => {
+    if (provider === 'gemini') {
+      const isTranslateBucket = (GEMINI_QUALITY_TRANSLATE_MODELS as readonly string[]).includes(
+        modelName
+      );
+      const isVisionBucket = (GEMINI_VISION_OCR_MODELS as readonly string[]).includes(modelName);
+      if (isTranslateBucket) {
+        return {
+          label: isMy ? 'Translation' : 'Translate',
+          cls: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+        };
+      }
+      if (isVisionBucket) {
+        return {
+          label: isMy ? 'Vision/Text' : 'Vision/Text',
+          cls: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
+        };
+      }
+      return null;
+    }
+    const isStt = (GROQ_STT_LOCKED_CHAIN as readonly string[]).includes(modelName);
+    return isStt
+      ? {
+          label: 'Whisper STT',
+          cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+        }
+      : {
+          label: 'Vision/Text',
+          cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+        };
+  };
 
   const renderLiveModelHealthBadge = (cell: KeyModelHealthSnapshot | undefined) => {
     if (!cell || cell.status === 'ready') {
@@ -660,7 +655,7 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
   };
 
   const renderLiveProviderHealthTable = (opts: {
-    provider: 'gemini' | 'groq' | 'github';
+    provider: 'gemini' | 'groq';
     title: string;
     accentClass: string;
     keys: string[];
@@ -696,12 +691,24 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
           <table className="w-full text-left border-collapse text-[11px]">
             <thead>
               <tr className="border-b border-slate-800 text-[10px] text-slate-400">
-                <th className="py-1 pr-2 font-medium">Key</th>
-                {opts.models.map((m) => (
-                  <th key={m} className="py-1 px-2 font-mono font-medium whitespace-nowrap">
-                    {m}
-                  </th>
-                ))}
+                <th className="py-1 pr-2 font-medium align-bottom">Key</th>
+                {opts.models.map((m) => {
+                  const bucketBadge = getModelBucketBadge(opts.provider, m);
+                  return (
+                    <th key={m} className="py-1 px-2 font-mono font-medium whitespace-nowrap">
+                      <div className="flex flex-col items-start gap-0.5">
+                        {bucketBadge && (
+                          <span
+                            className={`px-1 py-0 rounded text-[9px] font-sans font-semibold border ${bucketBadge.cls}`}
+                          >
+                            {bucketBadge.label}
+                          </span>
+                        )}
+                        <span>{m}</span>
+                      </div>
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
@@ -796,17 +803,15 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
       )}
 
       {/* Live Key × Model Pool Health Dashboard (1s Live Countdown) */}
-      {(orderedGeminiKeys.length > 0 ||
-        orderedGroqKeys.length > 0 ||
-        orderedGitHubKeys.length > 0) && (
+      {(orderedGeminiKeys.length > 0 || orderedGroqKeys.length > 0) && (
         <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
               <span className="text-xs font-semibold text-slate-100 font-myanmar">
                 {isMy
-                  ? 'Live Key × Model Pool အခြေအနေ (အချိန်နှင့်တပြေးညီ)'
-                  : 'Live Key × Model Pool Status'}
+                  ? 'Live Key × Model Pool အခြေအနေ (Split-Bucket Zero-Clash)'
+                  : 'Live Key × Model Pool Status (Split-Bucket Zero-Clash)'}
               </span>
             </div>
             <button
@@ -822,27 +827,19 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
           <div className="space-y-2">
             {renderLiveProviderHealthTable({
               provider: 'gemini',
-              title: 'Gemini',
+              title: 'Gemini (Translate + Vision)',
               accentClass: 'text-indigo-300',
               keys: orderedGeminiKeys,
-              models: GEMINI_QUALITY_TRANSLATE_MODELS,
+              models: ALL_GEMINI_MODELS,
               snapshot: liveHealthSnapshots.gemini,
             })}
             {renderLiveProviderHealthTable({
               provider: 'groq',
-              title: 'Groq',
+              title: 'Groq (Whisper STT + Qwen Vision/Text)',
               accentClass: 'text-amber-300',
               keys: orderedGroqKeys,
               models: groqHealthModels,
               snapshot: liveHealthSnapshots.groq,
-            })}
-            {renderLiveProviderHealthTable({
-              provider: 'github',
-              title: 'GitHub Models',
-              accentClass: 'text-cyan-300',
-              keys: orderedGitHubKeys,
-              models: GITHUB_VISION_MODELS,
-              snapshot: liveHealthSnapshots.github,
             })}
           </div>
         </div>
@@ -861,7 +858,7 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
                     Gemini API
                   </span>
                   <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-myanmar">
-                    {isMy ? 'အဓိက · Audio + ဘာသာပြန်' : 'Primary · Audio + Translate'}
+                    {isMy ? 'Translation (4/3.8) + Vision (3.6/3.5-lite)' : 'Translate (4/3.8) + Vision (3.6/3.5-lite)'}
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-400 font-mono-tabular truncate">
@@ -1119,7 +1116,7 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
                     Groq API
                   </span>
                   <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-myanmar">
-                    {isMy ? 'Whisper + Free Text Pool' : 'Whisper + Free Text'}
+                    {isMy ? 'Whisper STT + Qwen Vision/Text' : 'Whisper STT + Qwen Vision/Text'}
                   </span>
                   {hasGroqLiveHeaders && (
                     <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
@@ -1315,190 +1312,6 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
                               type="button"
                               onClick={() => onSelectGroqKey(k)}
                               className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-amber-600 text-slate-200 text-[10px] font-medium transition-colors cursor-pointer font-myanmar"
-                            >
-                              {isMy ? 'ပြောင်း' : 'Use'}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      {(st.freeTierDetail || st.lastErrorSummary) && (
-                        <div className="text-[10px] text-slate-400 font-myanmar leading-snug">
-                          {st.freeTierDetail || st.lastErrorSummary}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* ================= CARD 3: GITHUB MODELS POOL ================= */}
-        <div className="xl:col-span-2 bg-slate-950/80 border border-slate-800 rounded-xl p-4 flex flex-col justify-between space-y-3.5">
-          <div className="space-y-3">
-            {/* GitHub Models Top Row */}
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="space-y-0.5 min-w-0">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-bold text-cyan-300 uppercase tracking-wide">
-                    GitHub Models Pool
-                  </span>
-                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-myanmar">
-                    {isMy ? 'Stage 2B · 1-Pass Vision OCR (200 RPD/Token)' : 'Stage 2B · Vision OCR (200 RPD/Token)'}
-                  </span>
-                  {orderedGitHubKeys.length > 0 && (
-                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 border border-slate-700 font-mono-tabular">
-                      {orderedGitHubKeys.length} {orderedGitHubKeys.length === 1 ? 'Token' : 'Tokens'}
-                    </span>
-                  )}
-                </div>
-                <div className="text-[11px] text-slate-400 font-mono-tabular truncate">
-                  {activeGitHubKey
-                    ? `Token: ${maskKey(activeGitHubKey)}`
-                    : isMy
-                    ? 'GitHub Token မထည့်ရသေးပါ (Vision OCR အတွက် လိုအပ်သည်)'
-                    : 'No GitHub token configured (Required for Vision OCR)'}
-                  {' · '}
-                  <span className="text-slate-300">
-                    {githubStats.lastModelUsed || 'openai/gpt-4.1-mini'}
-                  </span>
-                </div>
-              </div>
-              {renderStatusBadge(
-                githubStats.status,
-                githubCooldownSec,
-                isMy,
-                Boolean(activeGitHubKey)
-              )}
-            </div>
-
-            {/* 3 Clear Real Stat Tiles */}
-            <div className="grid grid-cols-3 gap-2">
-              <div className="bg-slate-900 border border-slate-800 rounded-lg p-2.5">
-                <div className="text-[11px] text-slate-400 font-myanmar">
-                  {isMy ? 'ယနေ့ Request' : 'Today Calls'}
-                </div>
-                <div className="text-lg font-bold text-slate-100 font-mono-tabular mt-0.5">
-                  {githubStats.dailyRequests}
-                </div>
-                <div className="text-[10px] text-slate-400 font-myanmar truncate">
-                  {isMy
-                    ? `Vision/Text ${githubStats.otherRequests} · ပြန် ${githubStats.translateRequests}`
-                    : `Vision/Text ${githubStats.otherRequests} · Tr ${githubStats.translateRequests}`}
-                </div>
-              </div>
-
-              <div className="bg-slate-900 border border-slate-800 rounded-lg p-2.5">
-                <div className="text-[11px] text-slate-400 font-myanmar">
-                  {isMy ? 'သုံးပြီး Token' : 'Tokens Used'}
-                </div>
-                <div className="text-lg font-bold text-cyan-300 font-mono-tabular mt-0.5">
-                  {formatCompact(
-                    githubStats.hasExactTokens
-                      ? githubStats.exactTotalTokens
-                      : githubStats.dailyEstimatedTokens
-                  )}
-                </div>
-                <div className="text-[10px] text-slate-400 font-myanmar truncate">
-                  {githubStats.hasExactTokens
-                    ? isMy
-                      ? `အမှန် (ဝင် ${formatCompact(githubStats.exactInputTokens)})`
-                      : `Exact (In ${formatCompact(githubStats.exactInputTokens)})`
-                    : isMy
-                    ? 'ယနေ့ မသုံးရသေး'
-                    : 'No calls yet'}
-                </div>
-              </div>
-
-              <div className="bg-slate-900 border border-slate-800 rounded-lg p-2.5">
-                <div className="text-[11px] text-slate-400 font-myanmar">
-                  {isMy ? '၁ မိနစ်နှုန်း (RPM)' : 'Live 1m RPM'}
-                </div>
-                <div className="text-lg font-bold text-slate-100 font-mono-tabular mt-0.5">
-                  {githubRpm}
-                  <span className="text-xs font-normal text-slate-400">/m</span>
-                </div>
-                <div className="text-[10px] font-myanmar truncate">
-                  {githubStats.rateLimitHits > 0 ? (
-                    <span className="text-rose-400 font-semibold">
-                      {isMy
-                        ? `429 ထိ: ${githubStats.rateLimitHits} ကြိမ်`
-                        : `429 hits: ${githubStats.rateLimitHits}`}
-                    </span>
-                  ) : (
-                    <span className="text-emerald-400">
-                      {isMy ? '429 မထိသေး' : '0 rate limits'}
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Locked 2-Model Chain Info + GitHub Token Link */}
-            <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-900/60 border border-slate-800/80 text-[11px] text-slate-400">
-              <span className="font-mono-tabular text-[10px] text-cyan-200/85 truncate">
-                openai/gpt-4.1-mini (150 RPD) → openai/gpt-4.1 (50 RPD) · Models: Read-only
-              </span>
-              <a
-                href="https://github.com/settings/personal-access-tokens/new"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2 font-myanmar shrink-0"
-              >
-                <span>{isMy ? 'GitHub Token ဖန်တီးရန်' : 'Create GitHub Token'}</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
-            </div>
-          </div>
-
-          {/* Multi-Token Pool for GitHub Models */}
-          {orderedGitHubKeys.length > 0 && (
-            <div className="pt-2.5 border-t border-slate-800/80 space-y-1.5">
-              <div className="text-[11px] font-semibold text-slate-400 font-myanmar flex items-center justify-between gap-1.5">
-                <span className="inline-flex items-center gap-1.5">
-                  <KeyRound className="w-3 h-3 text-cyan-400" />
-                  <span>
-                    {isMy
-                      ? `GitHub Token Pool (${orderedGitHubKeys.length} ခု)`
-                      : `GitHub Token Pool (${orderedGitHubKeys.length})`}
-                  </span>
-                </span>
-              </div>
-              <div className="space-y-1.5">
-                {orderedGitHubKeys.map((k, idx) => {
-                  const st = getKeyQuotaStats('github', k);
-                  const isActive = idx === 0;
-                  const isBlocked = st.freeTierEligible === false || st.status === 'invalid_key';
-                  return (
-                    <div
-                      key={k}
-                      className={`px-2.5 py-2 rounded-lg text-[11px] border space-y-1 ${
-                        isBlocked
-                          ? 'bg-rose-950/30 border-rose-500/40 text-rose-100'
-                          : isActive
-                          ? 'bg-cyan-500/10 border-cyan-500/35 text-slate-100'
-                          : 'bg-slate-900/60 border-slate-800 text-slate-300'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0 font-mono-tabular">
-                          <span className="text-[10px] font-bold text-slate-400 shrink-0">
-                            #{idx + 1}
-                          </span>
-                          <span className="truncate">{maskKey(k)}</span>
-                          <span className="text-[10px] text-slate-400 shrink-0">
-                            {st.dailyRequests} req
-                            {st.hasExactTokens ? ` · ${formatCompact(st.exactTotalTokens)} tok` : ''}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {renderPerKeyFreeTierBadge(st, isMy)}
-                          {!isActive && onSelectGitHubKey && (
-                            <button
-                              type="button"
-                              onClick={() => onSelectGitHubKey(k)}
-                              className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-cyan-600 text-slate-200 text-[10px] font-medium transition-colors cursor-pointer font-myanmar"
                             >
                               {isMy ? 'ပြောင်း' : 'Use'}
                             </button>

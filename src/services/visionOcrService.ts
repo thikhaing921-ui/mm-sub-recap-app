@@ -15,11 +15,13 @@ import {
 } from '../utils/dialogueMergeEngine';
 import {
   AiProviderId,
+  GEMINI_VISION_OCR_MODELS,
+  GROQ_VISION_OCR_MODELS,
   applySmartInterBatchPacing,
   executeVisionOcrTask,
   getVisionConcurrencyCapacity,
   loadGeminiKeysOrdered,
-  loadGitHubTokensOrdered,
+  loadGroqKeysOrdered,
 } from './aiTaskRouter';
 
 export interface VisionOcrSheetPartialUpdate {
@@ -32,11 +34,11 @@ export interface VisionOcrSheetPartialUpdate {
 }
 
 export interface ExtractOnScreenDialogueOptions {
-  /** Legacy/fallback batch size hint (contact sheet mode uses auto 6-panel 3x2/2x3 by default) */
+  /** Legacy/fallback batch size hint (contact sheet mode uses auto 4-panel 2x2 by default) */
   batchSize?: number;
-  /** Automatically pick optimal 6-panel orientation grid (3x2 landscape/square, 2x3 portrait; default: true) */
+  /** Automatically pick optimal 4-panel orientation grid (2x2 landscape/portrait; default: true) */
   auto6PanelGrid?: boolean;
-  /** Explicit contact sheet grid columns (used when auto6PanelGrid === false; default: 3) */
+  /** Explicit contact sheet grid columns (used when auto6PanelGrid === false; default: 2) */
   gridCols?: number;
   /** Explicit contact sheet grid rows (used when auto6PanelGrid === false; default: 2) */
   gridRows?: number;
@@ -46,13 +48,13 @@ export interface ExtractOnScreenDialogueOptions {
   interBatchDelaySeconds?: number;
   /** Concurrent Vision sheet workers (default: 1 via Zero-RPM-Hit scheduler) */
   concurrency?: number;
-  /** Legacy optional Gemini model hint */
+  /** Optional Gemini Vision model hint (defaults to gemini-3.6-flash) */
   geminiModel?: GeminiModelOption;
   /** Optional key pools forwarded directly from React settings state */
-  githubApiKey?: string;
-  githubApiKeyPool?: string[];
   geminiApiKey?: string;
   geminiApiKeyPool?: string[];
+  groqApiKey?: string;
+  groqApiKeyPool?: string[];
   /** Existing captions from an earlier partial scan (merged cleanly on incremental Resume) */
   existingCaptions?: VisualOcrCaption[];
   /** Existing timestamped visual scene log from an earlier partial scan (prepended cleanly on Resume) */
@@ -77,7 +79,7 @@ export interface VisionOcrExtractionResult {
   contactSheetsCount: number;
   succeededSheets: number;
   failedSheets: number;
-  providerUsed: 'groq' | 'github' | 'gemini' | 'mixed' | 'none';
+  providerUsed: 'groq' | 'gemini' | 'mixed' | 'none';
   modelsUsed: string[];
 }
 
@@ -348,11 +350,12 @@ function stitchCrossSheetCaptions(
 }
 
 /**
- * High-Recall Spatial Vision OCR + Story Scene Log Engine for Stage 2B (Powered by GitHub Models via `aiTaskRouter.ts`).
+ * High-Recall Spatial Vision OCR + Story Scene Log Engine for Stage 2B.
  *
- * - Sharp 6-Panel Contact Sheets (3x2 landscape / 2x3 portrait, JPEG 0.88)
- * - Extracts normalized `(xPct, yPct)` spatial center coordinates per caption + English `sceneBeat`
- * - Locked 2-model key-first pool: `openai/gpt-4.1-mini` (150 RPD) -> `openai/gpt-4.1` (50 RPD)
+ * - Sharp 4-Panel (2x2) Contact Sheets with normalized `(xPct, yPct)` + English `sceneBeat`
+ * - Zero-Clash Key-First, Model-Second routing via `aiTaskRouter.ts`:
+ *   1) Gemini Vision (`gemini-3.6-flash` -> `gemini-3.5-flash-lite`)
+ *   2) Groq Qwen Vision Fallback (`qwen/qwen3.8-27b` with JSON mode)
  */
 export async function extractOnScreenDialogue(
   frames: ExtractedVideoFrame[],
@@ -375,7 +378,7 @@ export async function extractOnScreenDialogue(
       contactSheetsCount: 0,
       succeededSheets: 0,
       failedSheets: 0,
-      providerUsed: existingCaptions.length > 0 || existingSceneLogLines.length > 0 ? 'github' : 'none',
+      providerUsed: existingCaptions.length > 0 || existingSceneLogLines.length > 0 ? 'gemini' : 'none',
       modelsUsed: [],
     };
   }
@@ -384,15 +387,8 @@ export async function extractOnScreenDialogue(
   const gridCols = Math.max(1, Math.min(4, Math.round(options.gridCols ?? DEFAULT_GRID_COLS)));
   const gridRows = Math.max(1, Math.min(4, Math.round(options.gridRows ?? DEFAULT_GRID_ROWS)));
   const sameKeyCooldownSec = Math.max(0, Math.min(30, Math.round(options.interBatchDelaySeconds ?? 6)));
-  const geminiModel: GeminiModelOption = options.geminiModel ?? 'gemini-4-hydrogen';
+  const geminiModel: GeminiModelOption = options.geminiModel ?? GEMINI_VISION_OCR_MODELS[0];
 
-  const githubTokenCount = Array.from(
-    new Set([
-      ...(options.githubApiKey?.trim() ? [options.githubApiKey.trim()] : []),
-      ...(options.githubApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
-      ...loadGitHubTokensOrdered(),
-    ])
-  ).length;
   const geminiKeyCount = Array.from(
     new Set([
       ...(options.geminiApiKey?.trim() ? [options.geminiApiKey.trim()] : []),
@@ -400,10 +396,17 @@ export async function extractOnScreenDialogue(
       ...loadGeminiKeysOrdered(),
     ])
   ).length;
+  const groqKeyCount = Array.from(
+    new Set([
+      ...(options.groqApiKey?.trim() ? [options.groqApiKey.trim()] : []),
+      ...(options.groqApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGroqKeysOrdered(),
+    ])
+  ).length;
 
-  if (githubTokenCount === 0 && geminiKeyCount === 0) {
+  if (geminiKeyCount === 0 && groqKeyCount === 0) {
     throw new Error(
-      'STAGE_POOL_EXHAUSTED [Vision OCR (GitHub Models / Gemini)]: Stage 2 Vision OCR အတွက် GitHub Personal Access Token (သို့မဟုတ် Gemini API Key) ထည့်သွင်းထားခြင်း မရှိပါ။ API Keys ထဲတွင် Token/Key ထည့်သွင်းပြီး Resume နှိပ်ပါ။'
+      `STAGE_POOL_EXHAUSTED [Vision OCR (${GEMINI_VISION_OCR_MODELS.join(' -> ')} | Groq ${GROQ_VISION_OCR_MODELS[0]})]: Stage 2B Vision OCR အတွက် Gemini API Key (သို့မဟုတ် Groq API Key) ထည့်သွင်းထားခြင်း မရှိပါ။ API Keys ထဲတွင် Key ထည့်သွင်းပြီး Resume နှိပ်ပါ။`
     );
   }
 
@@ -445,7 +448,7 @@ export async function extractOnScreenDialogue(
 
   const firstSheet = contactSheets[0];
   options.onLog?.(
-    `[1-Pass Unified Master Vision] Packed ${frames.length} keyframes into ${contactSheets.length} crisp ${firstSheet.gridCols}×${firstSheet.gridRows} ${firstSheet.aspectMode} 4-Panel Contact Sheet(s) (${firstSheet.width}×${firstSheet.height}, ${firstSheet.cellWidth}×${firstSheet.cellHeight}/cell + ${firstSheet.headerHeight}px header, JPEG 0.85 · GitHub Models Tokens=${githubTokenCount} [openai/gpt-4.1-mini -> openai/gpt-4.1] · concurrency=${resolvedConcurrency}${
+    `[1-Pass Unified Master Vision] Packed ${frames.length} keyframes into ${contactSheets.length} crisp ${firstSheet.gridCols}×${firstSheet.gridRows} ${firstSheet.aspectMode} 4-Panel Contact Sheet(s) (${firstSheet.width}×${firstSheet.height}, ${firstSheet.cellWidth}×${firstSheet.cellHeight}/cell + ${firstSheet.headerHeight}px header, JPEG 0.85 · Gemini Keys=${geminiKeyCount} [${GEMINI_VISION_OCR_MODELS.join(' -> ')}] · Groq Fallback Keys=${groqKeyCount} [${GROQ_VISION_OCR_MODELS[0]}] · concurrency=${resolvedConcurrency}${
       existingSceneLogLines.length > 0 || existingCaptions.length > 0
         ? ` · Resuming from ${existingSceneLogLines.length} cached beat(s)`
         : ''
@@ -522,10 +525,10 @@ export async function extractOnScreenDialogue(
           maxTimestampSec: sheet.endSec,
           frameCount: sheet.cells.length,
           geminiModel,
-          githubApiKey: options.githubApiKey,
-          githubApiKeyPool: options.githubApiKeyPool,
           geminiApiKey: options.geminiApiKey,
           geminiApiKeyPool: options.geminiApiKeyPool,
+          groqApiKey: options.groqApiKey,
+          groqApiKeyPool: options.groqApiKeyPool,
           label: sheetLabel,
           progressPercent: pct,
           onLog: options.onLog,
@@ -655,9 +658,9 @@ export async function extractOnScreenDialogue(
 
 /**
  * Streaming Producer-Consumer Unified 1-Pass Master Vision OCR:
- * Overlaps browser frame seeking + contact sheet stitching with Key-Aware Parallel GitHub Models OCR
- * (1..3 workers strictly bounded by distinct healthy GitHub tokens). Sheet #1 starts scanning within ~0.5s
- * while subsequent frames decode in the background, hiding ~95% of frame extraction latency!
+ * Overlaps browser frame seeking + contact sheet stitching with Key-Aware Parallel Vision OCR
+ * (1..2 workers bounded by distinct healthy Gemini Vision or Groq Vision keys). Sheet #1 starts scanning within ~0.5s
+ * while subsequent frames decode in the background!
  */
 export async function streamExtractOnScreenDialogueFromVideo(
   videoFile: File | Blob,
@@ -675,15 +678,8 @@ export async function streamExtractOnScreenDialogueFromVideo(
   const gridCols = Math.max(1, Math.min(4, Math.round(options.gridCols ?? DEFAULT_GRID_COLS)));
   const gridRows = Math.max(1, Math.min(4, Math.round(options.gridRows ?? DEFAULT_GRID_ROWS)));
   const sameKeyCooldownSec = Math.max(0, Math.min(30, Math.round(options.interBatchDelaySeconds ?? 6)));
-  const geminiModel: GeminiModelOption = options.geminiModel ?? 'gemini-4-hydrogen';
+  const geminiModel: GeminiModelOption = options.geminiModel ?? GEMINI_VISION_OCR_MODELS[0];
 
-  const githubTokenCount = Array.from(
-    new Set([
-      ...(options.githubApiKey?.trim() ? [options.githubApiKey.trim()] : []),
-      ...(options.githubApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
-      ...loadGitHubTokensOrdered(),
-    ])
-  ).length;
   const geminiKeyCount = Array.from(
     new Set([
       ...(options.geminiApiKey?.trim() ? [options.geminiApiKey.trim()] : []),
@@ -691,9 +687,16 @@ export async function streamExtractOnScreenDialogueFromVideo(
       ...loadGeminiKeysOrdered(),
     ])
   ).length;
-  if (githubTokenCount === 0 && geminiKeyCount === 0) {
+  const groqKeyCount = Array.from(
+    new Set([
+      ...(options.groqApiKey?.trim() ? [options.groqApiKey.trim()] : []),
+      ...(options.groqApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGroqKeysOrdered(),
+    ])
+  ).length;
+  if (geminiKeyCount === 0 && groqKeyCount === 0) {
     throw new Error(
-      'STAGE_POOL_EXHAUSTED [Vision OCR (GitHub Models / Gemini)]: Stage 2 Vision OCR အတွက် GitHub Personal Access Token (သို့မဟုတ် Gemini API Key) ထည့်သွင်းထားခြင်း မရှိပါ။ API Keys ထဲတွင် Token/Key ထည့်သွင်းပြီး Resume နှိပ်ပါ။'
+      `STAGE_POOL_EXHAUSTED [Vision OCR (${GEMINI_VISION_OCR_MODELS.join(' -> ')} | Groq ${GROQ_VISION_OCR_MODELS[0]})]: Stage 2B Vision OCR အတွက် Gemini API Key (သို့မဟုတ် Groq API Key) ထည့်သွင်းထားခြင်း မရှိပါ။ API Keys ထဲတွင် Key ထည့်သွင်းပြီး Resume နှိပ်ပါ။`
     );
   }
 
@@ -801,7 +804,7 @@ export async function streamExtractOnScreenDialogueFromVideo(
               sheetEndSecs[i] = 0;
             }
             options.onLog?.(
-              `[1-Pass Streaming Vision Turbo] Streaming ${meta.totalFrames} adaptive keyframes into ${meta.totalSheets} crisp ${meta.gridCols}×${meta.gridRows} ${meta.aspectMode} 4-Panel Contact Sheet(s) (${meta.cellWidth}×${meta.cellHeight}/cell, JPEG 0.85 · GitHub Tokens=${githubTokenCount} · parallel=${Math.min(
+              `[1-Pass Streaming Vision Turbo] Streaming ${meta.totalFrames} adaptive keyframes into ${meta.totalSheets} crisp ${meta.gridCols}×${meta.gridRows} ${meta.aspectMode} 4-Panel Contact Sheet(s) (${meta.cellWidth}×${meta.cellHeight}/cell, JPEG 0.85 · Gemini Keys=${geminiKeyCount} · Groq Fallback Keys=${groqKeyCount} · parallel=${Math.min(
                 targetConcurrency,
                 meta.totalSheets
               )}x${
@@ -890,10 +893,10 @@ export async function streamExtractOnScreenDialogueFromVideo(
           maxTimestampSec: sheet.endSec,
           frameCount: sheet.cells.length,
           geminiModel,
-          githubApiKey: options.githubApiKey,
-          githubApiKeyPool: options.githubApiKeyPool,
           geminiApiKey: options.geminiApiKey,
           geminiApiKeyPool: options.geminiApiKeyPool,
+          groqApiKey: options.groqApiKey,
+          groqApiKeyPool: options.groqApiKeyPool,
           label: sheetLabel,
           progressPercent: pct,
           onLog: options.onLog,
@@ -1017,7 +1020,7 @@ export async function streamExtractOnScreenDialogueFromVideo(
   const providerUsed: VisionOcrExtractionResult['providerUsed'] =
     providerList.length === 0
       ? existingCaptions.length > 0 || existingSceneLogLines.length > 0
-        ? 'github'
+        ? 'gemini'
         : 'none'
       : providerList.length === 1
       ? providerList[0]

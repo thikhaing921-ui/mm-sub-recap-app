@@ -32,7 +32,9 @@ export interface AppSettings {
   groqApiKeyPool?: string[];
   geminiApiKey?: string;
   geminiApiKeyPool?: string[];
+  /** @deprecated Legacy optional field retained only for .mmproj project backup backward compatibility */
   githubApiKey?: string;
+  /** @deprecated Legacy optional field retained only for .mmproj project backup backward compatibility */
   githubApiKeyPool?: string[];
   providerRoutingMode?: ProviderRoutingMode;
   genre: TranslationGenre;

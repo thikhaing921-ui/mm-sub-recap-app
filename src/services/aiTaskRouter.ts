@@ -11,10 +11,8 @@ import {
 import {
   OpenAiChatMessage,
   TranslatedItemOutput,
-  loadCandidateGitHubTokens,
   parseJsonArrayFromLlmText,
-  persistActiveGitHubToken,
-} from './githubModelsService';
+} from '../utils/llmJsonParser';
 import {
   clearKeyHealth,
   getKeyStatus,
@@ -23,29 +21,31 @@ import {
 } from '../utils/keyHealthStore';
 import {
   GEMINI_FAST_FREE_MODELS as GEMINI_FAST_MODELS,
+  GEMINI_GENERAL_TEXT_MODELS,
   GEMINI_QUALITY_TRANSLATE_MODELS,
-  GEMINI_TRANSLATE_LITE_FALLBACK_MODEL,
-  GITHUB_TEXT_MODELS,
-  GITHUB_VISION_MODELS,
+  GEMINI_VISION_OCR_MODELS,
   GROQ_TEXT_MODELS,
   GROQ_VISION_MODELS,
+  GROQ_VISION_OCR_MODELS,
   buildGeminiQualityModelChain,
+  buildGeminiVisionModelChain,
 } from '../config/aiModels';
 
 // ============================================================================
-// Verified $0 Free-Tier Model Roster (Single Source of Truth)
+// Verified $0 Free-Tier Split-Bucket 2-Platform Model Roster (Gemini + Groq)
 // ============================================================================
 
 export type AiTaskProfile = 'burmese_translate' | 'vision_ocr' | 'general_text';
-export type AiProviderId = 'gemini' | 'groq' | 'github';
+export type AiProviderId = 'gemini' | 'groq';
 
 export {
   GEMINI_QUALITY_TRANSLATE_MODELS,
+  GEMINI_VISION_OCR_MODELS,
+  GEMINI_GENERAL_TEXT_MODELS,
   GEMINI_FAST_MODELS,
+  GROQ_VISION_OCR_MODELS,
   GROQ_VISION_MODELS,
   GROQ_TEXT_MODELS,
-  GITHUB_VISION_MODELS,
-  GITHUB_TEXT_MODELS,
 };
 
 export const CLIENT_AI_TIMEOUT_MS = 58_000;
@@ -223,14 +223,9 @@ export function loadGroqKeysOrdered(): string[] {
   return ordered;
 }
 
-export function loadGitHubTokensOrdered(): string[] {
-  return loadCandidateGitHubTokens();
-}
-
 export function loadKeysForProvider(provider: AiProviderId): string[] {
   if (provider === 'gemini') return loadGeminiKeysOrdered();
-  if (provider === 'groq') return loadGroqKeysOrdered();
-  return loadGitHubTokensOrdered();
+  return loadGroqKeysOrdered();
 }
 
 export function loadSavedRoutingMode(): ProviderRoutingMode {
@@ -251,10 +246,8 @@ function persistHealthyKey(provider: AiProviderId, apiKey: string): void {
   try {
     if (provider === 'gemini') {
       localStorage.setItem('gemini_api_key', clean);
-    } else if (provider === 'groq') {
-      localStorage.setItem('groq_api_key', clean);
     } else {
-      persistActiveGitHubToken(clean);
+      localStorage.setItem('groq_api_key', clean);
     }
   } catch {
     // ignore
@@ -268,12 +261,44 @@ const inFlightKeySet = new Set<string>();
 const providerRrCursor: Record<AiProviderId, number> = {
   gemini: 0,
   groq: 0,
-  github: 0,
 };
 const lastSuccessKeyByProfile = new Map<string, { provider: AiProviderId; apiKey: string }>();
 
 function makeKeyId(provider: AiProviderId, apiKey: string): string {
   return `${provider}:${apiKey}`;
+}
+
+function makeCooldownKey(provider: AiProviderId, apiKey: string, modelName = '*'): string {
+  return `${provider}:${apiKey}:${(modelName || '*').trim() || '*'}`;
+}
+
+function getRouterKeyCooldownUntil(
+  provider: AiProviderId,
+  apiKey: string,
+  modelName = '*'
+): number {
+  const wildcard = keyCooldownUntil.get(makeCooldownKey(provider, apiKey, '*')) ?? 0;
+  const cleanModel = (modelName || '*').trim() || '*';
+  if (cleanModel === '*') {
+    return wildcard;
+  }
+  const perModel = keyCooldownUntil.get(makeCooldownKey(provider, apiKey, cleanModel)) ?? 0;
+  return Math.max(wildcard, perModel);
+}
+
+function getMinRemainingCooldownWaitMs(
+  provider: AiProviderId,
+  apiKey: string,
+  models: readonly string[],
+  now: number
+): number {
+  const targets = models.length > 0 ? models : ['*'];
+  let minWait = Number.POSITIVE_INFINITY;
+  for (const m of targets) {
+    const waitMs = Math.max(0, getRouterKeyCooldownUntil(provider, apiKey, m) - now);
+    if (waitMs < minWait) minWait = waitMs;
+  }
+  return Number.isFinite(minWait) ? minWait : 0;
 }
 
 const clientKeyModelTimestamps = new Map<string, number[]>();
@@ -289,19 +314,25 @@ export function getClientRpmPolicy(
       // Official Gemini Pro/Hydrogen Free Tier: 5 RPM -> Safe Cap: 4 RPM, 15s same-key spacing
       return { maxRpm: 4, minIntervalMs: 15_000, bucket: 'gemini-flagship' };
     }
-    // Flash Free Tier: 10-15 RPM -> Safe Cap: 8 RPM, 7.5s same-key spacing
+    if (m.includes('3.8')) {
+      // Stage 3 Translation Flash bucket (isolated from Stage 2B Vision)
+      return { maxRpm: 8, minIntervalMs: 7_500, bucket: 'gemini-translate-flash' };
+    }
+    if (m.includes('3.6')) {
+      // Stage 2B Vision / General Flash bucket
+      return { maxRpm: 8, minIntervalMs: 7_500, bucket: 'gemini-vision-flash' };
+    }
+    if (m.includes('lite')) {
+      return { maxRpm: 12, minIntervalMs: 5_000, bucket: 'gemini-vision-lite' };
+    }
     return { maxRpm: 8, minIntervalMs: 7_500, bucket: 'gemini-flash' };
   }
-  if (provider === 'github') {
-    if (m.includes('mini') || m.includes('nano')) {
-      // GitHub Models Low-Tier Free (gpt-4.1-mini): 15 RPM / 150 RPD -> Safe Cap: 10 RPM, 6s same-key spacing
-      return { maxRpm: 10, minIntervalMs: 6_000, bucket: 'github-low' };
-    }
-    // GitHub Models High-Tier Free (gpt-4.1): 10 RPM / 50 RPD -> Safe Cap: 6 RPM, 10s same-key spacing
-    return { maxRpm: 6, minIntervalMs: 10_000, bucket: 'github-high' };
-  }
-  // Groq Whisper Free Tier: 20 RPM -> Safe Cap: 12 RPM, 5s same-key spacing
-  return { maxRpm: 12, minIntervalMs: 5_000, bucket: 'groq-free' };
+  // Groq Free Tier: 20-30 RPM -> Safe Cap: 12 RPM, 5s same-key spacing (isolated whisper vs qwen)
+  return {
+    maxRpm: 12,
+    minIntervalMs: 5_000,
+    bucket: m.includes('qwen') ? 'groq-vision-text' : 'groq-free',
+  };
 }
 
 function makeClientRpmBucketId(
@@ -438,29 +469,40 @@ async function waitWithRpmCountdown(params: {
 }
 
 /**
- * Returns safe Vision OCR sheet concurrency strictly bounded by distinct healthy GitHub Tokens:
- * - 1 healthy token -> 1 worker (zero burst risk)
- * - 2 healthy tokens -> 2 parallel workers (each locked to a distinct token via inFlightKeySet)
- * - 3+ healthy tokens -> 3 parallel workers (each obeying its own 60s RPM sliding window)
+ * Returns safe Vision OCR sheet concurrency strictly bounded by distinct healthy keys
+ * across Gemini Vision (`gemini-3.6-flash` / `gemini-3.5-flash-lite`) or Groq Vision fallback (`qwen/qwen3.8-27b`).
  */
 export function getVisionConcurrencyCapacity(): number {
-  const tokens = loadGitHubTokensOrdered();
   const now = Date.now();
-  let healthyCount = 0;
-  for (const token of tokens) {
-    const id = makeKeyId('github', token);
-    if (deadKeySet.has(id)) continue;
-    const coolUntil = keyCooldownUntil.get(id) ?? 0;
-    if (coolUntil > now) continue;
-    const allModelsBlocked = GITHUB_VISION_MODELS.every((m) => {
-      const persisted = getKeyStatus('github', token, m, now);
-      return Boolean(persisted) || isClientKeyModelDailyExhausted('github', token, m);
-    });
-    if (allModelsBlocked) continue;
-    healthyCount++;
+  const countHealthyFor = (provider: AiProviderId, keys: string[], models: readonly string[]) => {
+    let count = 0;
+    for (const key of keys) {
+      const id = makeKeyId(provider, key);
+      if (deadKeySet.has(id)) continue;
+      const allModelsBlocked = models.every((m) => {
+        if (getRouterKeyCooldownUntil(provider, key, m) > now) return true;
+        const persisted = getKeyStatus(provider, key, m, now);
+        return Boolean(persisted) || isClientKeyModelDailyExhausted(provider, key, m);
+      });
+      if (!allModelsBlocked) count++;
+    }
+    return count;
+  };
+
+  const healthyGeminiVision = countHealthyFor(
+    'gemini',
+    loadGeminiKeysOrdered(),
+    GEMINI_VISION_OCR_MODELS
+  );
+  if (healthyGeminiVision > 0) {
+    return Math.max(1, Math.min(2, healthyGeminiVision));
   }
-  // Cap at 2 concurrent Vision requests to avoid slamming GitHub Models' 8K/10K TPM ceiling
-  return Math.max(1, Math.min(2, healthyCount));
+  const healthyGroqVision = countHealthyFor(
+    'groq',
+    loadGroqKeysOrdered(),
+    GROQ_VISION_OCR_MODELS
+  );
+  return Math.max(1, Math.min(2, healthyGroqVision));
 }
 
 /**
@@ -475,9 +517,8 @@ export function getGeminiConcurrencyCapacity(): number {
   for (const key of keys) {
     const id = makeKeyId('gemini', key);
     if (deadKeySet.has(id)) continue;
-    const coolUntil = keyCooldownUntil.get(id) ?? 0;
-    if (coolUntil > now) continue;
     const allModelsBlocked = GEMINI_QUALITY_TRANSLATE_MODELS.every((m) => {
+      if (getRouterKeyCooldownUntil('gemini', key, m) > now) return true;
       const persisted = getKeyStatus('gemini', key, m, now);
       return Boolean(persisted) || isClientKeyModelDailyExhausted('gemini', key, m);
     });
@@ -490,9 +531,22 @@ export function getGeminiConcurrencyCapacity(): number {
 export function markRouterKeyCooldown(
   provider: AiProviderId,
   apiKey: string,
-  cooldownMs: number = KEY_COOLDOWN_MS
+  cooldownMs: number = KEY_COOLDOWN_MS,
+  modelName: string = '*'
 ): void {
-  keyCooldownUntil.set(makeKeyId(provider, apiKey), Date.now() + Math.max(5000, cooldownMs));
+  keyCooldownUntil.set(
+    makeCooldownKey(provider, apiKey, modelName),
+    Date.now() + Math.max(5000, cooldownMs)
+  );
+}
+
+function clearRouterKeyCooldowns(provider: AiProviderId, apiKey: string): void {
+  const prefix = `${provider}:${apiKey}:`;
+  for (const k of Array.from(keyCooldownUntil.keys())) {
+    if (k.startsWith(prefix)) {
+      keyCooldownUntil.delete(k);
+    }
+  }
 }
 
 export function markRouterKeyDead(provider: AiProviderId, apiKey: string): void {
@@ -539,13 +593,14 @@ export function resetAllRouterCooldowns(syncServer = true, provider?: AiProvider
 
 /**
  * Picks the next healthy key for a provider using true Round-Robin cursor rotation,
- * skipping dead (401/403), cooling-down (429/402/503/timeout), and Groq Vision TPM-capped keys.
+ * skipping dead (401/403) and cooling-down (429/402/503/timeout) keys for that model bucket.
  */
 function pickNextHealthyKey(
   provider: AiProviderId,
   keys: string[],
   excludeKeys: Set<string>,
-  advanceCursor: boolean
+  advanceCursor: boolean,
+  modelName: string = '*'
 ): { key: string; index: number } | null {
   if (keys.length === 0) return null;
   const now = Date.now();
@@ -557,8 +612,7 @@ function pickNextHealthyKey(
     if (excludeKeys.has(candidate)) continue;
     const id = makeKeyId(provider, candidate);
     if (deadKeySet.has(id)) continue;
-    const coolUntil = keyCooldownUntil.get(id) ?? 0;
-    if (coolUntil > now) continue;
+    if (getRouterKeyCooldownUntil(provider, candidate, modelName) > now) continue;
     if (advanceCursor) {
       providerRrCursor[provider] = (idx + 1) % keys.length;
     }
@@ -568,17 +622,18 @@ function pickNextHealthyKey(
 }
 
 function findSoonestCoolingProviderKey(
-  providers: AiProviderId[]
+  providers: AiProviderId[],
+  modelsByProvider?: Partial<Record<AiProviderId, readonly string[]>>
 ): { provider: AiProviderId; key: string; waitMs: number } | null {
   const now = Date.now();
   let best: { provider: AiProviderId; key: string; waitMs: number } | null = null;
   for (const provider of providers) {
     const keys = loadKeysForProvider(provider);
+    const models = modelsByProvider?.[provider] || ['*'];
     for (const key of keys) {
       const id = makeKeyId(provider, key);
       if (deadKeySet.has(id)) continue;
-      const coolUntil = keyCooldownUntil.get(id) ?? 0;
-      const waitMs = Math.max(0, coolUntil - now);
+      const waitMs = getMinRemainingCooldownWaitMs(provider, key, models, now);
       if (!best || waitMs < best.waitMs) {
         best = { provider, key, waitMs };
       }
@@ -592,25 +647,23 @@ export function resolveProviderOrder(
   routingMode: ProviderRoutingMode = loadSavedRoutingMode()
 ): AiProviderId[] {
   if (profile === 'vision_ocr') {
-    // Stage 2 — Vision OCR & Scene Analysis: GitHub Models Dedicated (0% Gemini Quota)
-    // Locked Chain: ['openai/gpt-4.1-mini', 'openai/gpt-4.1']
-    return ['github'];
+    // Stage 2B — Vision OCR: Gemini Vision (3.6-flash -> 3.5-flash-lite) -> Groq Qwen Vision (qwen/qwen3.8-27b)
+    return ['gemini', 'groq'];
   }
   if (profile === 'burmese_translate') {
-    // Stage 3 — Burmese Writer: Gemini Dedicated (100% Gemini Quota)
-    // Locked Chain: ['gemini-4-hydrogen', 'gemini-3.8-flash'] — zero silent fallback
+    // Stage 3 — Burmese Writer: Gemini Dedicated (['gemini-4-hydrogen', 'gemini-3.8-flash'])
     return ['gemini'];
   }
-  // general_text (Glossary & Chatbot): offload to Groq -> GitHub Models first unless user locked gemini_first
+  // general_text (Glossary & Chatbot): offload to Groq first unless user locked gemini_first
   if (routingMode === 'gemini_first') {
-    return ['gemini', 'groq', 'github'];
+    return ['gemini', 'groq'];
   }
-  return ['groq', 'github', 'gemini'];
+  return ['groq', 'gemini'];
 }
 
 /**
  * Smart Batch Pacing:
- * - If rotating to a DIFFERENT healthy key than the previous batch -> lightweight 1.5s pacing!
+ * - If rotating to a DIFFERENT healthy key than the previous batch -> lightweight 250ms pacing!
  * - Only waits the user's `sameKeyCooldownSeconds` (minus elapsed time since `lastUsedAt`)
  *   when wrapping back around to the exact same API key.
  */
@@ -639,12 +692,27 @@ export async function applySmartInterBatchPacing(params: {
   const sameKeyMs = Math.max(0, Math.min(60, Math.round(sameKeyCooldownSeconds))) * 1000;
   if (sameKeyMs <= 0) return;
 
+  const peekModelForProfile =
+    profile === 'burmese_translate'
+      ? GEMINI_QUALITY_TRANSLATE_MODELS[0]
+      : profile === 'vision_ocr'
+      ? GEMINI_VISION_OCR_MODELS[0]
+      : '*';
+
   // Peek at which key will likely handle the next batch
   const order = resolveProviderOrder(profile);
   let nextCandidate: { provider: AiProviderId; key: string } | null = null;
   for (const prov of order) {
     const keys = loadKeysForProvider(prov);
-    const peek = pickNextHealthyKey(prov, keys, new Set(), false);
+    const peek = pickNextHealthyKey(
+      prov,
+      keys,
+      new Set(),
+      false,
+      prov === 'groq' && profile === 'vision_ocr'
+        ? GROQ_VISION_OCR_MODELS[0]
+        : peekModelForProfile
+    );
     if (peek) {
       nextCandidate = { provider: prov, key: peek.key };
       break;
@@ -658,7 +726,7 @@ export async function applySmartInterBatchPacing(params: {
   if (isDifferentKey) {
     onProgress?.(
       progressPercent,
-      `⚡ Key Rotation Pacing (1.5s) → ${nextLabel} (${providerDisplayName(nextCandidate!.provider)})...`
+      `⚡ Key Rotation Pacing → ${nextLabel} (${providerDisplayName(nextCandidate!.provider)})...`
     );
     await abortableSleep(DIFFERENT_KEY_PACING_MS, shouldAbort, signal);
     return;
@@ -695,9 +763,7 @@ export async function applySmartInterBatchPacing(params: {
 }
 
 function providerDisplayName(provider: AiProviderId): string {
-  if (provider === 'gemini') return 'Gemini';
-  if (provider === 'groq') return 'Groq';
-  return 'GitHub Models';
+  return provider === 'gemini' ? 'Gemini' : 'Groq';
 }
 
 function extractRetryHintSeconds(msg: string, liveRateLimits?: LiveProviderRateLimits): number | undefined {
@@ -859,11 +925,16 @@ function findSoonestTransientWaitMs(
         continue;
       }
       hasNonExhaustedCandidate = true;
-      if (!persisted) {
+      const inMemCooldownUntil = getRouterKeyCooldownUntil(provider, key, model);
+      if (!persisted && inMemCooldownUntil <= now) {
         minWaitMs = 0;
         continue;
       }
-      const remMs = Math.max(0, persisted.expiresAtMs - now);
+      const remMs = Math.max(
+        0,
+        (persisted ? persisted.expiresAtMs : now) - now,
+        inMemCooldownUntil - now
+      );
       if (remMs < minWaitMs) {
         minWaitMs = remMs;
       }
@@ -915,7 +986,7 @@ async function executeAcrossProviders<T>(params: {
 
   if (configuredProviders.length === 0) {
     throw new Error(
-      'မိမိကိုယ်ပိုင် API Key (Gemini, Groq, သို့မဟုတ် GitHub Models) အနည်းဆုံး တစ်ခု ထည့်သွင်းရန် လိုအပ်ပါသည် — Settings (AI Key & စနစ်) တွင် ထည့်သွင်းပေးပါ။'
+      'မိမိကိုယ်ပိုင် API Key (Gemini သို့မဟုတ် Groq) အနည်းဆုံး တစ်ခု ထည့်သွင်းရန် လိုအပ်ပါသည် — Settings (AI Key & စနစ်) တွင် ထည့်သွင်းပေးပါ။'
     );
   }
 
@@ -942,7 +1013,13 @@ async function executeAcrossProviders<T>(params: {
             throw new Error('PIPELINE_PAUSED_BY_USER');
           }
 
-          const picked = pickNextHealthyKey(provider, keys, triedKeysThisModel, true);
+          const picked = pickNextHealthyKey(
+            provider,
+            keys,
+            triedKeysThisModel,
+            true,
+            candidateModel
+          );
           if (!picked) {
             break;
           }
@@ -1005,7 +1082,7 @@ async function executeAcrossProviders<T>(params: {
               ttlMs: 6 * 60 * 60 * 1000,
               detail: errText,
             });
-            markRouterKeyCooldown(provider, activeKey, 6 * 60 * 60 * 1000);
+            markRouterKeyCooldown(provider, activeKey, 6 * 60 * 60 * 1000, candidateModel);
           } else if (outcome.isAuthOrCredit) {
             markKeyStatus({
               provider,
@@ -1040,7 +1117,7 @@ async function executeAcrossProviders<T>(params: {
                 detail: errText,
               });
               const coolMs = entry ? Math.max(15_000, entry.expiresAtMs - Date.now()) : 65_000;
-              markRouterKeyCooldown(provider, activeKey, coolMs);
+              markRouterKeyCooldown(provider, activeKey, coolMs, candidateModel);
             }
             onLog?.(
               `[AI Router] ${keyBadge} hit HTTP 429 rate limit on ${label} (${candidateModel}). Rotating...`,
@@ -1054,25 +1131,25 @@ async function executeAcrossProviders<T>(params: {
               status: 'busy_503',
               detail: errText,
             });
-            markRouterKeyCooldown(provider, activeKey, 20_000);
+            markRouterKeyCooldown(provider, activeKey, 20_000, candidateModel);
             onLog?.(
               `[AI Router] ${keyBadge} hit ${outcome.isTimeout ? 'timeout (504)' : 'HTTP 503'} on ${label}. Cooling 20s & rotating...`,
               'warn'
             );
           } else if (outcome.isTransient) {
             const coolMs = outcome.status === 404 || outcome.status === 400 ? 10_000 : 20_000;
-            markRouterKeyCooldown(provider, activeKey, coolMs);
+            markRouterKeyCooldown(provider, activeKey, coolMs, candidateModel);
             onLog?.(
               `[AI Router] ${keyBadge} hit HTTP ${outcome.status} on ${label}. Rotating...`,
               'warn'
             );
           } else {
-            markRouterKeyCooldown(provider, activeKey, 15_000);
+            markRouterKeyCooldown(provider, activeKey, 15_000, candidateModel);
             onLog?.(`[AI Router] ${keyBadge} failed on ${label}: ${errText.slice(0, 160)}`, 'warn');
           }
 
           const hasMoreHealthyInModel = Boolean(
-            pickNextHealthyKey(provider, keys, triedKeysThisModel, false)
+            pickNextHealthyKey(provider, keys, triedKeysThisModel, false, candidateModel)
           );
           if (hasMoreHealthyInModel) {
             onProgress?.(
@@ -1108,7 +1185,11 @@ async function executeAcrossProviders<T>(params: {
   // Pass 2: if every key across all tiers is cooling down, wait if the soonest key unlocks within <= 35s (Burmese) or <= 20s
   const maxShortWaitMs =
     profile === 'burmese_translate' ? 35_000 : MAX_SHORT_COOLDOWN_WAIT_MS;
-  const soonest = findSoonestCoolingProviderKey(configuredProviders);
+  const modelsByProvider: Partial<Record<AiProviderId, readonly string[]>> | undefined =
+    params.getModelsForProvider
+      ? Object.fromEntries(configuredProviders.map((p) => [p, params.getModelsForProvider!(p)]))
+      : undefined;
+  const soonest = findSoonestCoolingProviderKey(configuredProviders, modelsByProvider);
   if (soonest && soonest.waitMs > 0 && soonest.waitMs <= maxShortWaitMs) {
     const waitSec = Math.ceil(soonest.waitMs / 1000);
     onLog?.(
@@ -1127,7 +1208,7 @@ async function executeAcrossProviders<T>(params: {
       );
       await abortableSleep(1000, shouldAbort, signal);
     }
-    keyCooldownUntil.delete(makeKeyId(soonest.provider, soonest.key));
+    clearRouterKeyCooldowns(soonest.provider, soonest.key);
     const secondPass = await runPass(2);
     if (secondPass) return secondPass;
   }
@@ -1227,18 +1308,8 @@ export async function executeBurmeseTranslateTask(params: {
 
   for (let mIdx = 0; mIdx < lockedGeminiChain.length; mIdx++) {
     const candidateModel = lockedGeminiChain[mIdx];
-    if (
-      candidateModel === GEMINI_TRANSLATE_LITE_FALLBACK_MODEL &&
-      mIdx > 0 &&
-      pass === 1
-    ) {
-      onLog?.(
-        '⚠️ High-tier Gemini models ကုန်သွားသဖြင့် gemini-3.5-flash-lite (Lite Mode) ဖြင့် ဆက်လက်ဘာသာပြန်နေသည်',
-        'warn'
-      );
-    }
-    // Strictly per-model scope: rotate across ALL Gemini keys for Model 1 first;
-    // only if ALL Gemini keys fail/429 on Model 1, reset rateLimitedKeyIndices and rotate across ALL keys for Model 2.
+    // Strictly per-model scope: rotate across ALL Gemini keys for Model 1 (gemini-4-hydrogen) first;
+    // only if ALL Gemini keys fail/429 on Model 1, reset rateLimitedKeyIndices and rotate across ALL keys for Model 2 (gemini-3.8-flash).
     const rateLimitedKeyIndices = new Set<number>();
 
     // Order keys by Round-Robin cursor, prioritizing idle (not in-flight) keys with immediately open 60s RPM slot
@@ -1352,7 +1423,7 @@ export async function executeBurmeseTranslateTask(params: {
           status: 'busy_503',
           detail: lastError,
         });
-        markRouterKeyCooldown('gemini', apiKey, 20_000);
+        markRouterKeyCooldown('gemini', apiKey, 20_000, candidateModel);
         if (orderPos < orderedGeminiIndices.length - 1) {
           onLog?.(
             `[Gemini Pool] Key #${keyIdx + 1}/${geminiKeys.length} timed out on ${candidateModel} (${label}). Rotating to next Gemini key...`,
@@ -1421,7 +1492,7 @@ export async function executeBurmeseTranslateTask(params: {
           ttlMs: 6 * 60 * 60 * 1000,
           detail: errMsg,
         });
-        markRouterKeyCooldown('gemini', apiKey, 6 * 60 * 60 * 1000);
+        markRouterKeyCooldown('gemini', apiKey, 6 * 60 * 60 * 1000, candidateModel);
         recordApiQuotaUsage({
           provider: 'gemini',
           apiKey,
@@ -1462,7 +1533,7 @@ export async function executeBurmeseTranslateTask(params: {
           status: 'busy_503',
           detail: errMsg,
         });
-        markRouterKeyCooldown('gemini', apiKey, 20_000);
+        markRouterKeyCooldown('gemini', apiKey, 20_000, candidateModel);
         onLog?.(
           `[Gemini Server Busy 503] Key #${keyIdx + 1}/${geminiKeys.length} တွင် Google Server ခေတ္တကျပ်နေသည် (${candidateModel} — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ 2.5s စောင့်ပြီး နောက် Key ဖြင့် စမ်းပါမည်...`,
           'warn'
@@ -1486,7 +1557,7 @@ export async function executeBurmeseTranslateTask(params: {
             detail: errMsg,
           });
           const coolMs = entry ? Math.max(15_000, entry.expiresAtMs - Date.now()) : 65_000;
-          markRouterKeyCooldown('gemini', apiKey, coolMs);
+          markRouterKeyCooldown('gemini', apiKey, coolMs, candidateModel);
           const coolSec = Math.ceil(coolMs / 1000);
           minTransientRetrySec =
             minTransientRetrySec === undefined ? coolSec : Math.min(minTransientRetrySec, coolSec);
@@ -1513,7 +1584,7 @@ export async function executeBurmeseTranslateTask(params: {
           status: 'busy_503',
           detail: errMsg,
         });
-        markRouterKeyCooldown('gemini', apiKey, 20_000);
+        markRouterKeyCooldown('gemini', apiKey, 20_000, candidateModel);
       } else {
         rateLimitedKeyIndices.add(keyIdx);
       }
@@ -1560,10 +1631,9 @@ export async function executeBurmeseTranslateTask(params: {
 
 // ============================================================================
 // Task Profile 2: On-Screen Vision OCR (`vision_ocr`)
-// Stage 2 — Vision OCR & Scene Analysis (GitHub Models Dedicated, 0% Gemini Quota)
-// Locked Chain: ['openai/gpt-4.1-mini', 'openai/gpt-4.1']
-// Strictly Key-First, Model-Second with per-model rateLimitedKeyIndices scope
-// and ZERO fallback to OpenRouter, Gemini Vision, or Groq Vision.
+// Stage 2B — Split-Bucket Primary: Gemini Vision ('gemini-3.6-flash' -> 'gemini-3.5-flash-lite')
+//            -> Automatic Fallback: Groq Qwen Vision ('qwen/qwen3.8-27b' JSON mode)
+// Strictly Key-First, Model-Second with per-model health/cooldown isolation (0% Stage 3 clash)
 // ============================================================================
 
 function parseVisionOcrContentResponse(rawContent: string): {
@@ -1637,115 +1707,23 @@ function parseVisionOcrContentResponse(rawContent: string): {
   return { rawItems, sceneBeat, validJson };
 }
 
-async function executeGeminiVisionFallback(params: {
-  imageDataUrl: string;
-  promptText: string;
-  geminiKeys: string[];
-  geminiModel?: GeminiModelOption;
-  estImageTokens: number;
-  label: string;
-  onLog?: (message: string, level?: LogLevel) => void;
-  shouldAbort?: () => boolean;
-  signal?: AbortSignal;
-}): Promise<{
-  rawItems: Array<Record<string, unknown>>;
-  sceneBeat?: string;
-  providerUsed: AiProviderId;
-  modelUsed: string;
-  keyUsed: string;
-}> {
-  const { geminiKeys, imageDataUrl, promptText, estImageTokens, label, onLog, shouldAbort, signal } =
-    params;
-  const preferredModel = params.geminiModel || 'gemini-4-hydrogen';
-  let lastGeminiErr = 'All Gemini API keys failed for Vision OCR fallback.';
-
-  for (let idx = 0; idx < geminiKeys.length; idx++) {
-    if (shouldAbort?.() || signal?.aborted) {
-      throw new Error('PIPELINE_PAUSED_BY_USER');
-    }
-    const apiKey = geminiKeys[idx];
-    const { response, timedOut, networkError } = await fetchWithAbortTimeout(
-      '/api/gemini/vision',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: preferredModel,
-          promptText,
-          imageDataUrl,
-          geminiApiKey: apiKey,
-          geminiApiKeyPool: geminiKeys,
-          timeoutMs: SERVER_VISION_TIMEOUT_MS,
-        }),
-      },
-      CLIENT_VISION_TIMEOUT_MS,
-      shouldAbort,
-      signal
-    );
-
-    if (timedOut || !response) {
-      lastGeminiErr = networkError || `Gemini Vision timed out (${label}).`;
-      continue;
-    }
-
-    const rawText = await response.text();
-    const parsed = parseJsonBodySafe<{
-      content?: string;
-      modelUsed?: string;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-        totalTokenCount?: number;
-      };
-    }>(rawText);
-
-    if (response.ok && typeof parsed.content === 'string' && parsed.content.trim()) {
-      const { rawItems, sceneBeat, validJson } = parseVisionOcrContentResponse(parsed.content);
-      if (validJson) {
-        const usedModel = parsed.modelUsed || preferredModel;
-        persistHealthyKey('gemini', apiKey);
-        recordApiQuotaUsage({
-          provider: 'gemini',
-          apiKey,
-          category: 'other',
-          modelUsed: usedModel,
-          usageMetadata: parsed.usageMetadata,
-          estimatedTokens: estImageTokens + rawItems.length * 25 + (sceneBeat ? 30 : 0),
-        });
-        return {
-          rawItems,
-          ...(sceneBeat ? { sceneBeat } : {}),
-          providerUsed: 'gemini',
-          modelUsed: usedModel,
-          keyUsed: apiKey,
-        };
-      }
-      lastGeminiErr = 'Gemini Vision returned non-JSON OCR output.';
-      continue;
-    }
-
-    lastGeminiErr = parsed.error || `Gemini Vision HTTP ${response.status}`;
-    onLog?.(
-      `[Gemini Vision Fallback] Key #${idx + 1}/${geminiKeys.length} failed (${label}): ${lastGeminiErr.slice(0, 180)}`,
-      'warn'
-    );
-  }
-
-  throw new Error(lastGeminiErr);
+interface VisionPayloadResponse {
+  content?: string;
+  modelUsed?: string;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  };
+  rateLimits?: LiveProviderRateLimits;
+  error?: string;
+  isGatewayHtml?: boolean;
+  upstreamStatus?: number;
 }
 
-export async function executeVisionOcrTask(params: {
-  imageDataUrl: string;
-  promptText: string;
-  intervalSec: number;
-  minTimestampSec: number;
-  maxTimestampSec: number;
-  frameCount: number;
-  geminiModel?: GeminiModelOption;
-  githubApiKey?: string;
-  githubApiKeyPool?: string[];
-  geminiApiKey?: string;
-  geminiApiKeyPool?: string[];
+async function postJsonWithGatewayRetry(params: {
+  url: string;
+  bodyBuilder: (useReducedDetail: boolean) => string;
   label: string;
   progressPercent?: number;
   onLog?: (message: string, level?: LogLevel) => void;
@@ -1753,314 +1731,248 @@ export async function executeVisionOcrTask(params: {
   shouldAbort?: () => boolean;
   signal?: AbortSignal;
 }): Promise<{
-  rawItems: Array<Record<string, unknown>>;
-  sceneBeat?: string;
-  providerUsed: AiProviderId;
-  modelUsed: string;
-  keyUsed: string;
+  response: Response | null;
+  timedOut: boolean;
+  networkError?: string;
+  payload: VisionPayloadResponse;
 }> {
+  const GATEWAY_RETRY_DELAYS_MS = [4_000, 6_000, 8_000];
+  let response: Response | null = null;
+  let timedOut = false;
+  let networkError: string | undefined;
+  let payload: VisionPayloadResponse = {};
+  let useReducedDetail = false;
+
+  for (let gwAttempt = 0; gwAttempt <= GATEWAY_RETRY_DELAYS_MS.length; gwAttempt++) {
+    const res = await fetchWithAbortTimeout(
+      params.url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: params.bodyBuilder(useReducedDetail),
+      },
+      CLIENT_VISION_TIMEOUT_MS,
+      params.shouldAbort,
+      params.signal
+    );
+    response = res.response;
+    timedOut = res.timedOut;
+    networkError = res.networkError;
+
+    if (timedOut || !response) {
+      break;
+    }
+
+    const rawText = await response.text();
+    payload = parseJsonBodySafe<VisionPayloadResponse>(rawText);
+
+    if (
+      !useReducedDetail &&
+      (response.status === 413 || payload.upstreamStatus === 413)
+    ) {
+      useReducedDetail = true;
+      continue;
+    }
+
+    if (payload.isGatewayHtml) {
+      if (gwAttempt < GATEWAY_RETRY_DELAYS_MS.length) {
+        const waitMs = GATEWAY_RETRY_DELAYS_MS[gwAttempt];
+        const waitSec = Math.round(waitMs / 1000);
+        params.onLog?.(
+          `[Server Restart Guard] App Server ခေတ္တပြန်စနေသည် ("Starting Server...") — ${waitSec}s စောင့်ပြီး အလိုအလျောက် ပြန်ချိတ်ဆက်မည် (${gwAttempt + 1}/${GATEWAY_RETRY_DELAYS_MS.length})...`,
+          'warn'
+        );
+        params.onProgress?.(
+          params.progressPercent ?? 50,
+          `🔄 App Server ခေတ္တပြန်စနေသည် — ${waitSec}s အကြာတွင် အလိုအလျောက် ပြန်ချိတ်ဆက်မည် (${params.label})...`
+        );
+        await abortableSleep(waitMs, params.shouldAbort, params.signal);
+        continue;
+      }
+      throw new Error(
+        `GATEWAY_HTML_ERROR: App Server ခေတ္တပြန်စနေပါသည် ("Starting Server..." — Quota ပြည့်ခြင်း မဟုတ်ပါ)။ စက္ကန့်အနည်းငယ်စောင့်ပြီး Resume ပြန်နှိပ်ပါ။`
+      );
+    }
+    break;
+  }
+
+  return { response, timedOut, networkError, payload };
+}
+
+interface VisionTierOutcome {
+  succeeded?: {
+    rawItems: Array<Record<string, unknown>>;
+    sceneBeat?: string;
+    providerUsed: AiProviderId;
+    modelUsed: string;
+    keyUsed: string;
+  };
+  deadIndices: Set<number>;
+  sawQuotaExhausted: boolean;
+  sawServerOverload: boolean;
+  sawTimeout: boolean;
+  sawAuthOrPermissionError: boolean;
+  lastError?: string;
+}
+
+async function runVisionProviderTier(params: {
+  provider: AiProviderId;
+  keys: string[];
+  models: readonly string[];
+  estImageTokens: number;
+  label: string;
+  progressPercent?: number;
+  deadIndices: Set<number>;
+  onLog?: (message: string, level?: LogLevel) => void;
+  onProgress?: (percent: number, subText: string) => void;
+  shouldAbort?: () => boolean;
+  signal?: AbortSignal;
+  performCall: (
+    apiKey: string,
+    candidateModel: string
+  ) => Promise<{
+    response: Response | null;
+    timedOut: boolean;
+    networkError?: string;
+    payload: VisionPayloadResponse;
+  }>;
+}): Promise<VisionTierOutcome> {
   const {
-    imageDataUrl,
-    promptText,
-    frameCount,
+    provider,
+    keys,
+    models,
+    estImageTokens,
     label,
+    progressPercent,
+    deadIndices,
     onLog,
+    onProgress,
     shouldAbort,
     signal,
+    performCall,
   } = params;
 
-  const githubTokens = Array.from(
-    new Set([
-      ...(params.githubApiKey?.trim() ? [params.githubApiKey.trim()] : []),
-      ...(params.githubApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
-      ...loadGitHubTokensOrdered(),
-    ])
-  );
-  const geminiKeys = Array.from(
-    new Set([
-      ...(params.geminiApiKey?.trim() ? [params.geminiApiKey.trim()] : []),
-      ...(params.geminiApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
-      ...loadGeminiKeysOrdered(),
-    ])
-  );
-  const lockedVisionChain = GITHUB_VISION_MODELS;
-  const estImageTokens = Math.max(450, frameCount * 140 + 300);
+  const provName = providerDisplayName(provider);
+  const startKeyIdx = providerRrCursor[provider] % keys.length;
+  providerRrCursor[provider] = (providerRrCursor[provider] + 1) % keys.length;
 
-  if (githubTokens.length === 0 && geminiKeys.length === 0) {
-    throw new Error(
-      `STAGE_POOL_EXHAUSTED [Vision OCR (${lockedVisionChain.join(' -> ')})]: Stage 2 Vision OCR အတွက် GitHub Personal Access Token (သို့မဟုတ် Gemini API Key) ထည့်သွင်းထားခြင်း မရှိပါ။ API Keys ထဲတွင် Token/Key ထည့်သွင်းပြီး ပြန်လည်စတင်ပါ။`
-    );
-  }
-
-  if (githubTokens.length === 0 && geminiKeys.length > 0) {
-    onLog?.(
-      `[Vision OCR Auto-Fallback] GitHub Token မရှိသေးသဖြင့် Gemini Vision ဖြင့် အလိုအလျောက် ဖတ်ရှုနေပါသည် (${label})...`,
-      'info'
-    );
-    return executeGeminiVisionFallback({
-      imageDataUrl,
-      promptText,
-      geminiKeys,
-      geminiModel: params.geminiModel,
-      estImageTokens,
-      label,
-      onLog,
-      shouldAbort,
-      signal,
-    });
-  }
-
-  const visionMessages: OpenAiChatMessage[] = [
-    {
-      role: 'user',
-      content: [
-        { type: 'text', text: promptText },
-        { type: 'image_url', image_url: { url: imageDataUrl, detail: 'high' } },
-      ],
-    },
-  ];
-
-  const visionMessagesAutoDetail: OpenAiChatMessage[] = [
-    {
-      role: 'user',
-      content: [
-        { type: 'text', text: promptText },
-        { type: 'image_url', image_url: { url: imageDataUrl, detail: 'auto' } },
-      ],
-    },
-  ];
-
-  const startKeyIdx = providerRrCursor.github % githubTokens.length;
-  providerRrCursor.github = (providerRrCursor.github + 1) % githubTokens.length;
-
-  const deadGitHubKeyIndices = new Set<number>();
   let sawQuotaExhausted = false;
   let sawServerOverload = false;
   let sawTimeout = false;
   let sawAuthOrPermissionError = false;
-  let sawExplicitDailyRpdOnly = true;
-  let minTransientRetrySec: number | undefined;
-  let lastError = 'All GitHub Models tokens and vision models exhausted.';
+  let lastError: string | undefined;
 
-  for (let pass = 1; pass <= 2; pass++) {
-    if (pass === 2) {
-      const { hasNonExhaustedCandidate, minWaitMs } = findSoonestTransientWaitMs(
-        'github',
-        githubTokens,
-        lockedVisionChain,
-        deadGitHubKeyIndices
-      );
-      if (!hasNonExhaustedCandidate || minWaitMs > 90_000) {
-        break;
-      }
-      if (minWaitMs > 0) {
-        await waitWithRpmCountdown({
-          waitMs: minWaitMs,
-          label,
-          providerLabel: 'GitHub Vision (Transient Cooldown Auto-Retry)',
-          progressPercent: params.progressPercent,
-          onLog,
-          onProgress: params.onProgress,
-          shouldAbort,
-          signal,
-        });
-      }
-    }
-
-  for (const candidateModel of lockedVisionChain) {
-    // Strictly per-model scope: rotate across ALL GitHub tokens for openai/gpt-4.1-mini (150 RPD) first;
-    // only if ALL GitHub tokens exhaust/fail on it, reset rateLimitedKeyIndices and rotate across ALL healthy tokens for openai/gpt-4.1 (50 RPD).
+  for (let mIdx = 0; mIdx < models.length; mIdx++) {
+    const candidateModel = models[mIdx];
     const rateLimitedKeyIndices = new Set<number>();
 
-    // Order tokens by Round-Robin cursor, prioritizing idle (not in-flight) tokens with immediately open 60s RPM slot
-    const orderedGhIndices: number[] = [];
-    for (let kOffset = 0; kOffset < githubTokens.length; kOffset++) {
-      orderedGhIndices.push((startKeyIdx + kOffset) % githubTokens.length);
+    const orderedIndices: number[] = [];
+    for (let kOffset = 0; kOffset < keys.length; kOffset++) {
+      orderedIndices.push((startKeyIdx + kOffset) % keys.length);
     }
-    orderedGhIndices.sort((a, b) => {
-      const busyA = inFlightKeySet.has(makeKeyId('github', githubTokens[a])) ? 1 : 0;
-      const busyB = inFlightKeySet.has(makeKeyId('github', githubTokens[b])) ? 1 : 0;
+    orderedIndices.sort((a, b) => {
+      const busyA = inFlightKeySet.has(makeKeyId(provider, keys[a])) ? 1 : 0;
+      const busyB = inFlightKeySet.has(makeKeyId(provider, keys[b])) ? 1 : 0;
       if (busyA !== busyB) return busyA - busyB;
-      const waitA = getClientKeyRpmWaitMs('github', githubTokens[a], candidateModel);
-      const waitB = getClientKeyRpmWaitMs('github', githubTokens[b], candidateModel);
-      return waitA - waitB;
+      return (
+        getClientKeyRpmWaitMs(provider, keys[a], candidateModel) -
+        getClientKeyRpmWaitMs(provider, keys[b], candidateModel)
+      );
     });
 
-    for (let orderPos = 0; orderPos < orderedGhIndices.length; orderPos++) {
+    for (let orderPos = 0; orderPos < orderedIndices.length; orderPos++) {
       if (shouldAbort?.() || signal?.aborted) {
         throw new Error('PIPELINE_PAUSED_BY_USER');
       }
 
-      const keyIdx = orderedGhIndices[orderPos];
-      if (deadGitHubKeyIndices.has(keyIdx) || rateLimitedKeyIndices.has(keyIdx)) {
+      const keyIdx = orderedIndices[orderPos];
+      if (deadIndices.has(keyIdx) || rateLimitedKeyIndices.has(keyIdx)) {
         continue;
       }
 
-      const apiKey = githubTokens[keyIdx];
-      const keyId = makeKeyId('github', apiKey);
+      const apiKey = keys[keyIdx];
+      const keyId = makeKeyId(provider, apiKey);
       if (deadKeySet.has(keyId)) {
-        deadGitHubKeyIndices.add(keyIdx);
+        deadIndices.add(keyIdx);
         continue;
       }
 
-      const persisted = getKeyStatus('github', apiKey, candidateModel);
+      const persisted = getKeyStatus(provider, apiKey, candidateModel);
       if (persisted?.status === 'dead_key') {
         deadKeySet.add(keyId);
-        deadGitHubKeyIndices.add(keyIdx);
+        deadIndices.add(keyIdx);
         continue;
       }
       if (
         persisted?.status === 'rpd_exhausted' ||
-        isClientKeyModelDailyExhausted('github', apiKey, candidateModel)
+        isClientKeyModelDailyExhausted(provider, apiKey, candidateModel)
       ) {
         sawQuotaExhausted = true;
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
-      if (persisted?.status === 'rpm_cooldown' || persisted?.status === 'busy_503') {
-        if (persisted.status === 'rpm_cooldown') sawQuotaExhausted = true;
-        else sawServerOverload = true;
+      if (
+        persisted?.status === 'rpm_cooldown' ||
+        persisted?.status === 'busy_503' ||
+        getRouterKeyCooldownUntil(provider, apiKey, candidateModel) > Date.now()
+      ) {
+        if (persisted?.status === 'busy_503') sawServerOverload = true;
+        else sawQuotaExhausted = true;
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
 
-      // Zero-RPM-Hit Pre-Flight Guard for GitHub Models Vision (gpt-4.1-mini: 10 RPM/6s · gpt-4.1: 6 RPM/10s)
-      const rpmWaitMs = getClientKeyRpmWaitMs('github', apiKey, candidateModel);
+      const rpmWaitMs = getClientKeyRpmWaitMs(provider, apiKey, candidateModel);
       if (rpmWaitMs > 0) {
         await waitWithRpmCountdown({
           waitMs: rpmWaitMs,
           label,
-          providerLabel: `GitHub Token #${keyIdx + 1}`,
-          progressPercent: params.progressPercent,
+          providerLabel: `${provName} Vision Key #${keyIdx + 1} (${candidateModel})`,
+          progressPercent,
           onLog,
-          onProgress: params.onProgress,
+          onProgress,
           shouldAbort,
           signal,
         });
       }
 
-      recordClientKeyCall('github', apiKey, candidateModel);
-
-      // Auto-recover if the preview container temporarily returns "Starting Server..." HTML while waking/restarting
-      const GATEWAY_RETRY_DELAYS_MS = [4_000, 6_000, 8_000];
-      let response: Response | null = null;
-      let timedOut = false;
-      let networkError: string | undefined;
-      let rawText = '';
-      let payload: {
-        content?: string;
-        modelUsed?: string;
-        usageMetadata?: {
-          promptTokenCount?: number;
-          candidatesTokenCount?: number;
-          totalTokenCount?: number;
-        };
-        rateLimits?: LiveProviderRateLimits;
-        error?: string;
-        isGatewayHtml?: boolean;
-        upstreamStatus?: number;
-      } = {};
-
+      recordClientKeyCall(provider, apiKey, candidateModel);
       inFlightKeySet.add(keyId);
-      let usedAutoDetailFallback = false;
+
+      let callOutcome: {
+        response: Response | null;
+        timedOut: boolean;
+        networkError?: string;
+        payload: VisionPayloadResponse;
+      };
       try {
-        for (let gwAttempt = 0; gwAttempt <= GATEWAY_RETRY_DELAYS_MS.length; gwAttempt++) {
-          const res = await fetchWithAbortTimeout(
-            '/api/github-models/chat',
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                messages: usedAutoDetailFallback ? visionMessagesAutoDetail : visionMessages,
-                mode: 'vision',
-                models: [candidateModel],
-                strictModels: true,
-                timeoutMs: SERVER_VISION_TIMEOUT_MS,
-                maxModelAttempts: 1,
-                temperature: 0.1,
-                maxTokens: 2048,
-                pinnedApiKey: apiKey,
-                githubApiKey: apiKey,
-              }),
-            },
-            CLIENT_VISION_TIMEOUT_MS,
-            shouldAbort,
-            signal
-          );
-          response = res.response;
-          timedOut = res.timedOut;
-          networkError = res.networkError;
-
-          if (timedOut || !response) {
-            break;
-          }
-
-          rawText = await response.text();
-          payload = parseJsonBodySafe<{
-            content?: string;
-            modelUsed?: string;
-            usageMetadata?: {
-              promptTokenCount?: number;
-              candidatesTokenCount?: number;
-              totalTokenCount?: number;
-            };
-            rateLimits?: LiveProviderRateLimits;
-          }>(rawText);
-
-          // If GitHub Models rejects high-detail image size (HTTP 413), retry once with detail: 'auto'
-          if (
-            !usedAutoDetailFallback &&
-            (response.status === 413 || payload.upstreamStatus === 413)
-          ) {
-            usedAutoDetailFallback = true;
-            continue;
-          }
-
-          if (payload.isGatewayHtml) {
-            if (gwAttempt < GATEWAY_RETRY_DELAYS_MS.length) {
-              const waitMs = GATEWAY_RETRY_DELAYS_MS[gwAttempt];
-              const waitSec = Math.round(waitMs / 1000);
-              onLog?.(
-                `[Server Restart Guard] App Server ခေတ္တပြန်စနေသည် ("Starting Server...") — ${waitSec}s စောင့်ပြီး အလိုအလျောက် ပြန်ချိတ်ဆက်မည် (${gwAttempt + 1}/${GATEWAY_RETRY_DELAYS_MS.length})...`,
-                'warn'
-              );
-              params.onProgress?.(
-                params.progressPercent ?? 50,
-                `🔄 App Server ခေတ္တပြန်စနေသည် — ${waitSec}s အကြာတွင် အလိုအလျောက် ပြန်ချိတ်ဆက်မည် (${label})...`
-              );
-              await abortableSleep(waitMs, shouldAbort, signal);
-              continue;
-            }
-            // All gateway retries exhausted: abort immediately so we never falsely burn tokens or claim RPD exhaustion!
-            throw new Error(
-              `GATEWAY_HTML_ERROR: App Server ခေတ္တပြန်စနေပါသည် ("Starting Server..." — GitHub Token RPD/Quota ပြည့်ခြင်း မဟုတ်ပါ)။ စက္ကန့်အနည်းငယ်စောင့်ပြီး Resume ပြန်နှိပ်ပါ။`
-            );
-          }
-          break;
-        }
+        callOutcome = await performCall(apiKey, candidateModel);
       } finally {
         inFlightKeySet.delete(keyId);
       }
 
-      markRouterKeyUsed('github', apiKey);
+      markRouterKeyUsed(provider, apiKey);
+      const { response, timedOut, networkError, payload } = callOutcome;
 
       if (timedOut || !response) {
         sawTimeout = true;
         lastError =
           networkError ||
-          `GitHub Models Vision (${candidateModel}) timed out after ${Math.round(CLIENT_VISION_TIMEOUT_MS / 1000)}s.`;
+          `${provName} Vision (${candidateModel}) timed out after ${Math.round(
+            CLIENT_VISION_TIMEOUT_MS / 1000
+          )}s.`;
         rateLimitedKeyIndices.add(keyIdx);
         markKeyStatus({
-          provider: 'github',
+          provider,
           apiKey,
           model: candidateModel,
           status: 'busy_503',
           detail: lastError,
         });
-        markRouterKeyCooldown('github', apiKey, 20_000);
-        if (orderPos < orderedGhIndices.length - 1) {
+        markRouterKeyCooldown(provider, apiKey, 20_000, candidateModel);
+        if (orderPos < orderedIndices.length - 1) {
           onLog?.(
-            `[GitHub Vision Pool] Token #${keyIdx + 1}/${githubTokens.length} timed out on ${candidateModel} (${label}). Rotating to next GitHub token...`,
+            `[${provName} Vision Pool] Key #${keyIdx + 1}/${keys.length} timed out on ${candidateModel} (${label}). Rotating...`,
             'warn'
           );
           await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
@@ -2073,13 +1985,10 @@ export async function executeVisionOcrTask(params: {
         const { rawItems, sceneBeat, validJson } = parseVisionOcrContentResponse(payload.content);
 
         if (validJson) {
-          persistHealthyKey('github', apiKey);
-          lastSuccessKeyByProfile.set('vision_ocr', {
-            provider: 'github',
-            apiKey,
-          });
+          persistHealthyKey(provider, apiKey);
+          lastSuccessKeyByProfile.set('vision_ocr', { provider, apiKey });
           recordApiQuotaUsage({
-            provider: 'github',
+            provider,
             apiKey,
             category: 'other',
             modelUsed: usedModel,
@@ -2088,24 +1997,32 @@ export async function executeVisionOcrTask(params: {
             liveRateLimits: payload.rateLimits,
           });
           return {
-            rawItems,
-            ...(sceneBeat ? { sceneBeat } : {}),
-            providerUsed: 'github',
-            modelUsed: usedModel,
-            keyUsed: apiKey,
+            succeeded: {
+              rawItems,
+              ...(sceneBeat ? { sceneBeat } : {}),
+              providerUsed: provider,
+              modelUsed: usedModel,
+              keyUsed: apiKey,
+            },
+            deadIndices,
+            sawQuotaExhausted,
+            sawServerOverload,
+            sawTimeout,
+            sawAuthOrPermissionError,
           };
         }
 
-        lastError = `GitHub Models Vision (${usedModel}) returned non-JSON OCR output.`;
+        lastError = `${provName} Vision (${usedModel}) returned non-JSON OCR output.`;
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
 
       const effectiveStatus =
         typeof payload.upstreamStatus === 'number' ? payload.upstreamStatus : response.status;
-      const errMsg = payload.error || `GitHub Models Vision HTTP ${effectiveStatus}`;
+      const errMsg = payload.error || `${provName} Vision HTTP ${effectiveStatus}`;
       const lowerErr = errMsg.toLowerCase();
       lastError = errMsg;
+
       const flags = classifyHttpFailure(effectiveStatus, errMsg, false);
       const retrySec = extractRetryHintSeconds(errMsg, payload.rateLimits);
       const isTimeoutResp = effectiveStatus === 504 || flags.isTimeout;
@@ -2129,77 +2046,81 @@ export async function executeVisionOcrTask(params: {
         sawQuotaExhausted = true;
         rateLimitedKeyIndices.add(keyIdx);
         markKeyStatus({
-          provider: 'github',
+          provider,
           apiKey,
           model: candidateModel,
           status: 'rpd_exhausted',
           ttlMs: 6 * 60 * 60 * 1000,
           detail: errMsg,
         });
-        markRouterKeyCooldown('github', apiKey, 6 * 60 * 60 * 1000);
+        markRouterKeyCooldown(provider, apiKey, 6 * 60 * 60 * 1000, candidateModel);
         recordApiQuotaUsage({
-          provider: 'github',
+          provider,
           apiKey,
           category: 'other',
           modelUsed: candidateModel,
           estimatedTokens: estImageTokens,
           isRateLimitHit: true,
           retryAfterSeconds: 3600,
-          errorSummary: `GitHub Models Credit Limit (HTTP 402 · ${candidateModel})`,
+          errorSummary: `${provName} Vision Limit (HTTP 402 · ${candidateModel})`,
           liveRateLimits: payload.rateLimits,
         });
-      } else if (flags.isAuthOrCredit) {
+      } else if (
+        flags.isAuthOrCredit ||
+        lowerErr.includes('free tier is not available')
+      ) {
         sawAuthOrPermissionError = true;
-        deadGitHubKeyIndices.add(keyIdx);
-        markRouterKeyDead('github', apiKey);
+        deadIndices.add(keyIdx);
+        markRouterKeyDead(provider, apiKey);
         markKeyStatus({
-          provider: 'github',
+          provider,
           apiKey,
           model: '*',
           status: 'dead_key',
           detail: errMsg,
         });
         recordApiQuotaUsage({
-          provider: 'github',
+          provider,
           apiKey,
           category: 'other',
           modelUsed: candidateModel,
           isInvalidKey: true,
-          errorSummary: `GitHub Token Auth/Permission Error (HTTP ${effectiveStatus} · Models: Read-only စစ်ပါ)`,
+          errorSummary: lowerErr.includes('free tier is not available')
+            ? 'Free Tier သုံးခွင့်မရှိသော Project (HTTP 403)'
+            : `${provName} Key Auth Error (HTTP ${effectiveStatus})`,
         });
       } else if (isTimeoutResp) {
         sawTimeout = true;
         rateLimitedKeyIndices.add(keyIdx);
         markKeyStatus({
-          provider: 'github',
+          provider,
           apiKey,
           model: candidateModel,
           status: 'busy_503',
           detail: errMsg,
         });
-        markRouterKeyCooldown('github', apiKey, 20_000);
+        markRouterKeyCooldown(provider, apiKey, 20_000, candidateModel);
       } else if (isServer5xx) {
         sawServerOverload = true;
         rateLimitedKeyIndices.add(keyIdx);
         markKeyStatus({
-          provider: 'github',
+          provider,
           apiKey,
           model: candidateModel,
           status: 'busy_503',
           detail: errMsg,
         });
-        markRouterKeyCooldown('github', apiKey, 20_000);
+        markRouterKeyCooldown(provider, apiKey, 20_000, candidateModel);
         await abortableSleep(SERVER_503_BACKOFF_MS, shouldAbort, signal);
         continue;
       } else if (isTrueRateLimit) {
         sawQuotaExhausted = true;
         rateLimitedKeyIndices.add(keyIdx);
         if (isExplicitDailyRpd) {
-          markClientKeyModelDailyExhausted('github', apiKey, candidateModel);
+          markClientKeyModelDailyExhausted(provider, apiKey, candidateModel);
         } else {
-          sawExplicitDailyRpdOnly = false;
           const entry = markKeyStatus({
-            provider: 'github',
+            provider,
             apiKey,
             model: candidateModel,
             status: 'rpm_cooldown',
@@ -2207,13 +2128,10 @@ export async function executeVisionOcrTask(params: {
             detail: errMsg,
           });
           const coolMs = entry ? Math.max(15_000, entry.expiresAtMs - Date.now()) : 65_000;
-          markRouterKeyCooldown('github', apiKey, coolMs);
-          const coolSec = Math.ceil(coolMs / 1000);
-          minTransientRetrySec =
-            minTransientRetrySec === undefined ? coolSec : Math.min(minTransientRetrySec, coolSec);
+          markRouterKeyCooldown(provider, apiKey, coolMs, candidateModel);
         }
         recordApiQuotaUsage({
-          provider: 'github',
+          provider,
           apiKey,
           category: 'other',
           modelUsed: candidateModel,
@@ -2221,8 +2139,8 @@ export async function executeVisionOcrTask(params: {
           isRateLimitHit: true,
           retryAfterSeconds: retrySec,
           errorSummary: isExplicitDailyRpd
-            ? `GitHub Models RPD နေ့စဉ် Quota ပြည့် (${candidateModel})`
-            : `GitHub Models Vision HTTP 429 (${candidateModel})`,
+            ? `${provName} RPD နေ့စဉ် Quota ပြည့် (${candidateModel})`
+            : `${provName} Vision HTTP 429 (${candidateModel})`,
           liveRateLimits: payload.rateLimits,
         });
       } else {
@@ -2230,84 +2148,326 @@ export async function executeVisionOcrTask(params: {
       }
 
       onLog?.(
-        `[GitHub Vision Pool] Token #${keyIdx + 1}/${githubTokens.length} failed (HTTP ${effectiveStatus}) on ${candidateModel} (${label}): ${errMsg.slice(0, 220)}`,
+        `[${provName} Vision Pool] Key #${keyIdx + 1}/${keys.length} failed (HTTP ${effectiveStatus}) on ${candidateModel} (${label}): ${errMsg.slice(
+          0,
+          200
+        )}`,
         'warn'
       );
 
-      if (orderPos < orderedGhIndices.length - 1) {
+      if (orderPos < orderedIndices.length - 1) {
         await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
       }
     }
 
-    if (deadGitHubKeyIndices.size >= githubTokens.length) {
+    if (deadIndices.size >= keys.length) {
       break;
     }
 
-    if (candidateModel !== lockedVisionChain[lockedVisionChain.length - 1]) {
+    if (mIdx < models.length - 1) {
       onLog?.(
-        `[GitHub Vision Pool] All ${githubTokens.length} GitHub token(s) exhausted/busy on ${candidateModel}. Switching to ${lockedVisionChain[1]} across healthy tokens...`,
+        `[${provName} Vision Pool] All ${keys.length} key(s) exhausted/busy on ${candidateModel}. Switching to ${models[mIdx + 1]} across healthy keys...`,
         'warn'
       );
       await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
     }
   }
+
+  return {
+    deadIndices,
+    sawQuotaExhausted,
+    sawServerOverload,
+    sawTimeout,
+    sawAuthOrPermissionError,
+    lastError,
+  };
+}
+
+export async function executeVisionOcrTask(params: {
+  imageDataUrl: string;
+  promptText: string;
+  intervalSec: number;
+  minTimestampSec: number;
+  maxTimestampSec: number;
+  frameCount: number;
+  geminiModel?: GeminiModelOption;
+  geminiApiKey?: string;
+  geminiApiKeyPool?: string[];
+  groqApiKey?: string;
+  groqApiKeyPool?: string[];
+  label: string;
+  progressPercent?: number;
+  onLog?: (message: string, level?: LogLevel) => void;
+  onProgress?: (percent: number, subText: string) => void;
+  shouldAbort?: () => boolean;
+  signal?: AbortSignal;
+}): Promise<{
+  rawItems: Array<Record<string, unknown>>;
+  sceneBeat?: string;
+  providerUsed: AiProviderId;
+  modelUsed: string;
+  keyUsed: string;
+}> {
+  const {
+    imageDataUrl,
+    promptText,
+    frameCount,
+    label,
+    onLog,
+    onProgress,
+    shouldAbort,
+    signal,
+  } = params;
+
+  const geminiKeys = Array.from(
+    new Set([
+      ...(params.geminiApiKey?.trim() ? [params.geminiApiKey.trim()] : []),
+      ...(params.geminiApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGeminiKeysOrdered(),
+    ])
+  );
+  const groqKeys = Array.from(
+    new Set([
+      ...(params.groqApiKey?.trim() ? [params.groqApiKey.trim()] : []),
+      ...(params.groqApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
+      ...loadGroqKeysOrdered(),
+    ])
+  );
+
+  const geminiVisionChain = buildGeminiVisionModelChain(params.geminiModel);
+  const groqVisionChain = GROQ_VISION_OCR_MODELS;
+  const estImageTokens = Math.max(450, frameCount * 140 + 300);
+
+  if (geminiKeys.length === 0 && groqKeys.length === 0) {
+    throw new Error(
+      `STAGE_POOL_EXHAUSTED [Vision OCR (${geminiVisionChain.join(' -> ')} | Groq ${groqVisionChain.join(' -> ')})]: Stage 2B Vision OCR အတွက် Gemini API Key (သို့မဟုတ် Groq API Key) ထည့်သွင်းထားခြင်း မရှိပါ။ API Keys ထဲတွင် Key ထည့်သွင်းပြီး Resume နှိပ်ပါ။`
+    );
   }
 
-  const conciseDetail = lastError.replace(/\s+/g, ' ').slice(0, 320);
+  const deadGeminiIndices = new Set<number>();
+  const deadGroqIndices = new Set<number>();
+  let sawQuotaExhausted = false;
+  let sawServerOverload = false;
+  let sawTimeout = false;
+  let sawAuthOrPermissionError = false;
+  let lastError = 'All Vision OCR providers and models exhausted.';
 
-  if (geminiKeys.length > 0) {
-    onLog?.(
-      `[Vision OCR Auto-Fallback] GitHub Models Vision မအောင်မြင်သဖြင့် Gemini Vision သို့ အလိုအလျောက် ပြောင်းလဲဖတ်ရှုနေပါသည် (${label})...`,
-      'warn'
-    );
-    try {
-      return await executeGeminiVisionFallback({
-        imageDataUrl,
-        promptText,
-        geminiKeys,
-        geminiModel: params.geminiModel,
+  for (let pass = 1; pass <= 2; pass++) {
+    if (pass === 2) {
+      let bestWaitMs = Number.POSITIVE_INFINITY;
+      let hasCandidate = false;
+
+      if (geminiKeys.length > 0) {
+        const gWait = findSoonestTransientWaitMs(
+          'gemini',
+          geminiKeys,
+          geminiVisionChain,
+          deadGeminiIndices
+        );
+        if (gWait.hasNonExhaustedCandidate) {
+          hasCandidate = true;
+          bestWaitMs = Math.min(bestWaitMs, gWait.minWaitMs);
+        }
+      }
+      if (groqKeys.length > 0) {
+        const qWait = findSoonestTransientWaitMs(
+          'groq',
+          groqKeys,
+          groqVisionChain,
+          deadGroqIndices
+        );
+        if (qWait.hasNonExhaustedCandidate) {
+          hasCandidate = true;
+          bestWaitMs = Math.min(bestWaitMs, qWait.minWaitMs);
+        }
+      }
+
+      if (!hasCandidate || !Number.isFinite(bestWaitMs) || bestWaitMs > 45_000) {
+        break;
+      }
+      if (bestWaitMs > 0) {
+        await waitWithRpmCountdown({
+          waitMs: bestWaitMs,
+          label,
+          providerLabel: 'Vision OCR (Transient Cooldown Auto-Retry)',
+          progressPercent: params.progressPercent,
+          onLog,
+          onProgress,
+          shouldAbort,
+          signal,
+        });
+      }
+    }
+
+    if (geminiKeys.length > 0 && deadGeminiIndices.size < geminiKeys.length) {
+      const gemOutcome = await runVisionProviderTier({
+        provider: 'gemini',
+        keys: geminiKeys,
+        models: geminiVisionChain,
         estImageTokens,
         label,
+        progressPercent: params.progressPercent,
+        deadIndices: deadGeminiIndices,
         onLog,
+        onProgress,
         shouldAbort,
         signal,
+        performCall: (apiKey, candidateModel) =>
+          postJsonWithGatewayRetry({
+            url: '/api/gemini/vision',
+            bodyBuilder: () =>
+              JSON.stringify({
+                model: candidateModel,
+                promptText,
+                imageDataUrl,
+                geminiApiKey: apiKey,
+                pinnedApiKey: apiKey,
+                timeoutMs: SERVER_VISION_TIMEOUT_MS,
+                maxModelAttempts: 1,
+              }),
+            label,
+            progressPercent: params.progressPercent,
+            onLog,
+            onProgress,
+            shouldAbort,
+            signal,
+          }),
       });
-    } catch (geminiFallbackErr) {
-      const gMsg =
-        geminiFallbackErr instanceof Error ? geminiFallbackErr.message : String(geminiFallbackErr);
-      if (gMsg === 'PIPELINE_PAUSED_BY_USER') {
-        throw geminiFallbackErr;
+
+      if (gemOutcome.succeeded) {
+        return gemOutcome.succeeded;
       }
-      lastError = `${conciseDetail} | Gemini Vision fallback: ${gMsg}`;
+      sawQuotaExhausted = sawQuotaExhausted || gemOutcome.sawQuotaExhausted;
+      sawServerOverload = sawServerOverload || gemOutcome.sawServerOverload;
+      sawTimeout = sawTimeout || gemOutcome.sawTimeout;
+      sawAuthOrPermissionError = sawAuthOrPermissionError || gemOutcome.sawAuthOrPermissionError;
+      if (gemOutcome.lastError) {
+        lastError = gemOutcome.lastError;
+      }
+    }
+
+    if (groqKeys.length > 0 && deadGroqIndices.size < groqKeys.length) {
+      if (pass === 1) {
+        onLog?.(
+          geminiKeys.length > 0
+            ? `[Vision OCR Fallback] Gemini Vision (${geminiVisionChain.join(
+                ' -> '
+              )}) မအောင်မြင်/Quota ပြည့်သဖြင့် Groq Qwen Vision (${groqVisionChain.join(
+                ' -> '
+              )}) သို့ အလိုအလျောက် ပြောင်းလဲဖတ်ရှုနေပါသည် (${label})...`
+            : `[Vision OCR] Groq Qwen Vision (${groqVisionChain.join(
+                ' -> '
+              )}) ဖြင့် ဖတ်ရှုနေပါသည် (${label})...`,
+          geminiKeys.length > 0 ? 'warn' : 'info'
+        );
+      }
+
+      const groqOutcome = await runVisionProviderTier({
+        provider: 'groq',
+        keys: groqKeys,
+        models: groqVisionChain,
+        estImageTokens,
+        label,
+        progressPercent: params.progressPercent,
+        deadIndices: deadGroqIndices,
+        onLog,
+        onProgress,
+        shouldAbort,
+        signal,
+        performCall: (apiKey, candidateModel) =>
+          postJsonWithGatewayRetry({
+            url: '/api/groq/chat',
+            bodyBuilder: (useReducedDetail) => {
+              const messages: OpenAiChatMessage[] = [
+                {
+                  role: 'user',
+                  content: [
+                    { type: 'text', text: promptText },
+                    {
+                      type: 'image_url',
+                      image_url: {
+                        url: imageDataUrl,
+                        detail: useReducedDetail ? 'auto' : 'high',
+                      },
+                    },
+                  ],
+                },
+              ];
+              return JSON.stringify({
+                messages,
+                mode: 'vision',
+                models: [candidateModel],
+                strictModels: true,
+                responseFormat: 'json_object',
+                temperature: 0.1,
+                maxTokens: 2048,
+                timeoutMs: SERVER_VISION_TIMEOUT_MS,
+                maxModelAttempts: 1,
+                pinnedApiKey: apiKey,
+                groqApiKey: apiKey,
+              });
+            },
+            label,
+            progressPercent: params.progressPercent,
+            onLog,
+            onProgress,
+            shouldAbort,
+            signal,
+          }),
+      });
+
+      if (groqOutcome.succeeded) {
+        return groqOutcome.succeeded;
+      }
+      sawQuotaExhausted = sawQuotaExhausted || groqOutcome.sawQuotaExhausted;
+      sawServerOverload = sawServerOverload || groqOutcome.sawServerOverload;
+      sawTimeout = sawTimeout || groqOutcome.sawTimeout;
+      sawAuthOrPermissionError = sawAuthOrPermissionError || groqOutcome.sawAuthOrPermissionError;
+      if (groqOutcome.lastError) {
+        lastError = groqOutcome.lastError;
+      }
     }
   }
 
+  const conciseDetail = lastError.replace(/\s+/g, ' ').slice(0, 320);
+  const visionChainLabel = `Gemini: ${geminiVisionChain.join(' -> ')} | Groq: ${groqVisionChain.join(
+    ' -> '
+  )}`;
+
   if (sawAuthOrPermissionError && !sawQuotaExhausted) {
     throw new Error(
-      `STAGE_POOL_EXHAUSTED [GitHub Models Vision OCR (${lockedVisionChain.join(' -> ')})]: ${label} အတွက် GitHub Token မှားနေသည် သို့မဟုတ် Models: Read-only ခွင့်ပြုချက် မပါသေးပါ (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ GitHub PAT (Account permissions → Models: Read-only) ကို စစ်ဆေးပြီး Resume နှိပ်ပါ။ [${conciseDetail}]`
+      `STAGE_POOL_EXHAUSTED [Vision OCR (${visionChainLabel})]: ${label} အတွက် Gemini / Groq API Key မှားနေသည် သို့မဟုတ် Free Tier ခွင့်ပြုချက် မပါသေးပါ (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ Keys Modal တွင် စစ်ဆေးပြီး Resume နှိပ်ပါ။ [${conciseDetail}]`
     );
   }
 
   if ((sawServerOverload || sawTimeout) && !sawQuotaExhausted) {
     throw new Error(
-      `GitHub Models Vision Server ${sawTimeout ? 'အချိန်ကျော်သွားပါသည် (HTTP 504 Timeout' : 'ခေတ္တဝန်အားများနေပါသည် (HTTP 502/503'} — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ စက္ကန့်အနည်းငယ်စောင့်ပြီး Resume ပြန်နှိပ်ပါ။ [${conciseDetail}]`
+      `Vision OCR Server ${
+        sawTimeout
+          ? 'အချိန်ကျော်သွားပါသည် (HTTP 504 Timeout'
+          : 'ခေတ္တဝန်အားများနေပါသည် (HTTP 502/503'
+      } — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ စက္ကန့်အနည်းငယ်စောင့်ပြီး Resume ပြန်နှိပ်ပါ။ [${conciseDetail}]`
     );
   }
 
   if (sawQuotaExhausted) {
     throw new Error(
-      `STAGE_POOL_EXHAUSTED [GitHub Models Vision OCR (${lockedVisionChain.join(' -> ')})]: ${label} အတွက် GitHub Token အားလုံး (${lockedVisionChain.join(' နှင့် ')}) တွင် နေ့စဉ် RPD/Quota ပြည့်သွားပါပြီ။ GitHub Token အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး Resume နှိပ်ပါ။ (All GitHub Models tokens exhausted across ${lockedVisionChain.join(' -> ')}. Add a new GitHub PAT or wait briefly and click Resume.) [${conciseDetail}]`
+      `STAGE_POOL_EXHAUSTED [Vision OCR (${visionChainLabel})]: ${label} အတွက် Gemini Vision (${geminiVisionChain.join(
+        ', '
+      )}) နှင့် Groq Vision (${groqVisionChain.join(
+        ', '
+      )}) နှစ်ခုလုံးတွင် Quota ပြည့်သွားပါပြီ။ API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး Resume နှိပ်ပါ။ [${conciseDetail}]`
     );
   }
 
   throw new Error(
-    `GitHub Models Vision OCR (${lockedVisionChain.join(' -> ')}) ${label} တွင် ယာယီအမှားဖြစ်ပွားပါသည် (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ ခေတ္တစောင့်ပြီး Resume ပြန်နှိပ်ပါ။ [${conciseDetail}]`
+    `Vision OCR (${visionChainLabel}) ${label} တွင် ယာယီအမှားဖြစ်ပွားပါသည် (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ ခေတ္တစောင့်ပြီး Resume ပြန်နှိပ်ပါ။ [${conciseDetail}]`
   );
 }
 
 // ============================================================================
 // Task Profile 3: General Text (`general_text` — Glossary Extraction & Chatbot)
-// Groq -> GitHub Models -> Gemini (unless user explicitly forces a Gemini model)
+// Groq (qwen/qwen3.8-27b -> openai/gpt-oss-120b -> openai/gpt-oss-20b) -> Gemini (3.6-flash -> 3.5-flash-lite)
 // ============================================================================
 
 export async function executeGeneralTextTask(params: {
@@ -2332,7 +2492,7 @@ export async function executeGeneralTextTask(params: {
     systemInstruction,
     message,
     history = [],
-    geminiModel = 'gemini-4-hydrogen',
+    geminiModel = GEMINI_GENERAL_TEXT_MODELS[0],
     preferGeminiFirst = false,
     temperature = 0.35,
     label,
@@ -2348,7 +2508,7 @@ export async function executeGeneralTextTask(params: {
     history.reduce((s, h) => s + estimateTextTokens(h.text), 0);
 
   const providerOrder: AiProviderId[] = preferGeminiFirst
-    ? ['gemini', 'groq', 'github']
+    ? ['gemini', 'groq']
     : resolveProviderOrder('general_text');
 
   const openAiMessages: OpenAiChatMessage[] = [
@@ -2366,12 +2526,9 @@ export async function executeGeneralTextTask(params: {
     providerOrder,
     getModelsForProvider: (provider) => {
       if (provider === 'gemini') {
-        return Array.from(new Set([geminiModel, ...GEMINI_FAST_MODELS])).slice(0, 2);
+        return Array.from(new Set([geminiModel, ...GEMINI_GENERAL_TEXT_MODELS])).slice(0, 3);
       }
-      if (provider === 'groq') {
-        return [...GROQ_TEXT_MODELS].slice(0, 2);
-      }
-      return [...GITHUB_TEXT_MODELS].slice(0, 2);
+      return [...GROQ_TEXT_MODELS];
     },
     onLog,
     onProgress,
@@ -2481,16 +2638,11 @@ export async function executeGeneralTextTask(params: {
         };
       }
 
-      const endpoint = provider === 'groq' ? '/api/groq/chat' : '/api/github-models/chat';
       const activeModel =
-        candidateModel && candidateModel !== '*'
-          ? candidateModel
-          : provider === 'groq'
-          ? GROQ_TEXT_MODELS[0]
-          : GITHUB_TEXT_MODELS[0];
+        candidateModel && candidateModel !== '*' ? candidateModel : GROQ_TEXT_MODELS[0];
 
       const { response, timedOut, networkError } = await fetchWithAbortTimeout(
-        endpoint,
+        '/api/groq/chat',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2503,7 +2655,7 @@ export async function executeGeneralTextTask(params: {
             timeoutMs: SERVER_AI_TIMEOUT_MS,
             maxModelAttempts: 1,
             pinnedApiKey: apiKey,
-            ...(provider === 'groq' ? { groqApiKey: apiKey } : { githubApiKey: apiKey }),
+            groqApiKey: apiKey,
           }),
         },
         CLIENT_AI_TIMEOUT_MS,
@@ -2515,7 +2667,7 @@ export async function executeGeneralTextTask(params: {
         return {
           ok: false,
           status: timedOut ? 504 : 502,
-          error: networkError || `${providerDisplayName(provider)} chat timed out.`,
+          error: networkError || 'Groq chat timed out.',
           isRateLimit: false,
           isAuthOrCredit: false,
           isTimeout: timedOut,
@@ -2538,7 +2690,7 @@ export async function executeGeneralTextTask(params: {
       if (response.ok && typeof payload.content === 'string' && payload.content.trim()) {
         const usedModel = payload.modelUsed || activeModel;
         recordApiQuotaUsage({
-          provider,
+          provider: 'groq',
           apiKey,
           category: 'other',
           modelUsed: usedModel,
@@ -2560,29 +2712,29 @@ export async function executeGeneralTextTask(params: {
 
       const effectiveStatus =
         typeof payload.upstreamStatus === 'number' ? payload.upstreamStatus : response.status;
-      const errMsg = payload.error || `${providerDisplayName(provider)} HTTP ${effectiveStatus}`;
+      const errMsg = payload.error || `Groq HTTP ${effectiveStatus}`;
       const flags = classifyHttpFailure(effectiveStatus, errMsg, false);
       const retrySec = extractRetryHintSeconds(errMsg, payload.rateLimits);
       if (flags.isRateLimit) {
         recordApiQuotaUsage({
-          provider,
+          provider: 'groq',
           apiKey,
           category: 'other',
           modelUsed: activeModel,
           estimatedTokens: estInputTokens,
           isRateLimitHit: true,
           retryAfterSeconds: retrySec,
-          errorSummary: `${providerDisplayName(provider)} HTTP 429 Rate Limit`,
+          errorSummary: 'Groq HTTP 429 Rate Limit',
           liveRateLimits: payload.rateLimits,
         });
       } else if (flags.isAuthOrCredit && effectiveStatus !== 402) {
         recordApiQuotaUsage({
-          provider,
+          provider: 'groq',
           apiKey,
           category: 'other',
           modelUsed: activeModel,
           isInvalidKey: true,
-          errorSummary: `${providerDisplayName(provider)} Auth Error (HTTP ${effectiveStatus})`,
+          errorSummary: `Groq Auth Error (HTTP ${effectiveStatus})`,
         });
       }
       return {

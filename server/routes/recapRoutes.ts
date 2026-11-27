@@ -28,7 +28,7 @@ import {
   markServerKeyModelDailyExhausted,
   nextServerRrStartIndex,
   recordServerKeyCall,
-  resolveSupportedModel,
+  resolveSupportedTranslationModel,
   sleepServerAbortable,
   withHardTimeout,
 } from '../shared';
@@ -954,7 +954,7 @@ function buildProviderPoolsFromBody(body: {
     Array.isArray(body.groqApiKeyPool) ? body.groqApiKeyPool : []
   );
 
-  const preferredResolved = resolveSupportedModel(
+  const preferredResolved = resolveSupportedTranslationModel(
     body.preferredModel || GEMINI_QUALITY_TRANSLATE_MODELS[0]
   );
   const geminiModelChain = Array.from(

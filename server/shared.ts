@@ -12,12 +12,13 @@ import {
 } from '../companion-template.ts';
 import {
   GEMINI_FAST_FREE_MODELS,
+  GEMINI_GENERAL_TEXT_MODELS,
   GEMINI_QUALITY_TRANSLATE_MODELS,
-  GITHUB_TEXT_MODELS,
-  GITHUB_VISION_MODELS,
+  GEMINI_VISION_OCR_MODELS,
   GROQ_TEXT_MODELS as GROQ_TEXT_FREE_MODELS,
-  GROQ_VISION_MODELS as GROQ_VISION_FREE_MODELS,
+  GROQ_VISION_OCR_MODELS as GROQ_VISION_FREE_MODELS,
   resolveSupportedGeminiModel,
+  resolveSupportedGeminiTranslationModel,
 } from '../src/config/aiModels.ts';
 
 export { detectNativeFfmpegCapabilities, ensurePadaukFontDir };
@@ -358,7 +359,7 @@ export function isPermanentModelNotFoundError(msg: string): boolean {
 // Server-Side Zero-RPM-Hit Scheduler (Round-Robin + 60s Sliding Window + RPD/Dead Cache)
 // ============================================================================
 
-export type ServerQuotaProvider = 'gemini' | 'github' | 'groq';
+export type ServerQuotaProvider = 'gemini' | 'groq';
 
 const SERVER_RPM_WINDOW_MS = 60_000;
 const SERVER_DEAD_KEY_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
@@ -366,7 +367,6 @@ const SERVER_RPD_EXHAUSTED_TTL_MS = 30 * 60 * 1000; // 30 minutes per (key, mode
 
 const serverRrCursor: Record<ServerQuotaProvider, number> = {
   gemini: 0,
-  github: 0,
   groq: 0,
 };
 
@@ -384,19 +384,25 @@ export function getServerRpmPolicy(
       // Official Free Tier: 5 RPM -> Safe Cap: 4 RPM, min 15s same-key spacing
       return { maxRpm: 4, minIntervalMs: 15_000, bucket: 'gemini-flagship' };
     }
-    // Flash Free Tier: 10-15 RPM -> Safe Cap: 8 RPM, min 7.5s same-key spacing
+    if (m.includes('3.8')) {
+      // Translation Flash tier isolated from Vision 3.6 / 3.5-lite
+      return { maxRpm: 8, minIntervalMs: 7_500, bucket: 'gemini-translate-flash' };
+    }
+    if (m.includes('3.6')) {
+      // Stage 2B Vision / General Flash bucket
+      return { maxRpm: 8, minIntervalMs: 7_500, bucket: 'gemini-vision-flash' };
+    }
+    if (m.includes('lite')) {
+      return { maxRpm: 12, minIntervalMs: 5_000, bucket: 'gemini-vision-lite' };
+    }
     return { maxRpm: 8, minIntervalMs: 7_500, bucket: 'gemini-flash' };
   }
-  if (provider === 'github') {
-    if (m.includes('mini')) {
-      // GitHub Models Low-tier (gpt-4.1-mini): 15 RPM / 150 RPD -> Safe Cap: 10 RPM, min 6s same-key spacing
-      return { maxRpm: 10, minIntervalMs: 6_000, bucket: 'github-low' };
-    }
-    // GitHub Models High-tier (gpt-4.1): 10 RPM / 50 RPD -> Safe Cap: 6 RPM, min 10s same-key spacing
-    return { maxRpm: 6, minIntervalMs: 10_000, bucket: 'github-high' };
-  }
-  // Groq Whisper Free Tier: 20 RPM -> Safe Cap: 12 RPM, min 5s same-key spacing
-  return { maxRpm: 12, minIntervalMs: 5_000, bucket: 'groq-free' };
+  // Groq Free Tier: 20-30 RPM -> Safe Cap: 12 RPM, min 5s same-key spacing (separate whisper vs qwen buckets)
+  return {
+    maxRpm: 12,
+    minIntervalMs: 5_000,
+    bucket: m.includes('qwen') ? 'groq-vision-text' : 'groq-free',
+  };
 }
 
 function makeServerRpmKey(
@@ -542,11 +548,11 @@ export async function sleepServerAbortable(
 
 export {
   GEMINI_QUALITY_TRANSLATE_MODELS,
+  GEMINI_VISION_OCR_MODELS,
+  GEMINI_GENERAL_TEXT_MODELS,
   GEMINI_FAST_FREE_MODELS,
   GROQ_VISION_FREE_MODELS,
   GROQ_TEXT_FREE_MODELS,
-  GITHUB_VISION_MODELS,
-  GITHUB_TEXT_MODELS,
 };
 
 export const DEFAULT_SERVER_AI_TIMEOUT_MS = 45_000;
@@ -651,6 +657,10 @@ export function resolveSupportedModel(requestedModel?: string): string {
   return resolveSupportedGeminiModel(requestedModel);
 }
 
+export function resolveSupportedTranslationModel(requestedModel?: string): string {
+  return resolveSupportedGeminiTranslationModel(requestedModel);
+}
+
 export function buildOrderedGeminiFastModels(
   preferredModel?: string,
   maxModelAttempts = GEMINI_FAST_FREE_MODELS.length,
@@ -693,6 +703,7 @@ export interface GeminiJsonFallbackOptions {
   timeoutMs?: number;
   maxModelAttempts?: number;
   pinnedApiKey?: string;
+  modelChain?: readonly string[];
   disableThinking?: boolean;
   /** 'light' = fast 512-token/LOW budget for Burmese translation nuance; 'none' = 0-budget for fast JSON/OCR */
   thinkingMode?: 'light' | 'none' | 'default';
@@ -716,10 +727,17 @@ export async function generateJsonWithModelFallback(
     typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
       ? Math.max(5000, Math.min(55_000, Math.round(options.timeoutMs)))
       : DEFAULT_SERVER_AI_TIMEOUT_MS;
+  const activeBucketChain =
+    options.modelChain && options.modelChain.length > 0
+      ? options.modelChain
+      : options.thinkingMode === 'light'
+      ? GEMINI_QUALITY_TRANSLATE_MODELS
+      : GEMINI_FAST_FREE_MODELS;
+  const resolvedPreferred = resolveSupportedModel(preferredModel);
   const fullChain = Array.from(
     new Set([
-      resolveSupportedModel(preferredModel),
-      ...(options.thinkingMode === 'light' ? GEMINI_QUALITY_TRANSLATE_MODELS : GEMINI_FAST_FREE_MODELS),
+      ...(activeBucketChain.includes(resolvedPreferred) ? [resolvedPreferred] : []),
+      ...activeBucketChain,
     ])
   );
   // Allow traversing the full Gemini quality chain (up to all 5 models) so unavailable/404 preview models

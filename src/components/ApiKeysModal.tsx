@@ -57,11 +57,9 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
 
   const [geminiKeyInput, setGeminiKeyInput] = useState<string>('');
   const [groqKeyInput, setGroqKeyInput] = useState<string>('');
-  const [githubKeyInput, setGithubKeyInput] = useState<string>('');
 
   const [showGeminiKey, setShowGeminiKey] = useState<boolean>(false);
   const [showGroqKey, setShowGroqKey] = useState<boolean>(false);
-  const [showGitHubKey, setShowGitHubKey] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   useEffect(() => {
@@ -88,15 +86,13 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
 
   const geminiPool = settings.geminiApiKeyPool || [];
   const groqPool = settings.groqApiKeyPool || [];
-  const githubPool = settings.githubApiKeyPool || [];
   const keyCounts = getTotalConfiguredApiKeys(settings);
 
   const handleSaveInputsToPool = () => {
     const parsedGemini = parseMultiApiKeys(geminiKeyInput);
     const parsedGroq = parseMultiApiKeys(groqKeyInput);
-    const parsedGitHub = parseMultiApiKeys(githubKeyInput);
 
-    const totalNew = parsedGemini.length + parsedGroq.length + parsedGitHub.length;
+    const totalNew = parsedGemini.length + parsedGroq.length;
     if (totalNew === 0) {
       showTempFeedback(
         'ထည့်သွင်းရန် API Key အသစ် ရိုက်ထည့်ပါ သို့မဟုတ် Paste လုပ်ပါ။',
@@ -107,16 +103,12 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
 
     const nextGeminiPool = Array.from(new Set([...parsedGemini, ...geminiPool]));
     const nextGroqPool = Array.from(new Set([...parsedGroq, ...groqPool]));
-    const nextGitHubPool = Array.from(new Set([...parsedGitHub, ...githubPool]));
 
     const activeGemini = parsedGemini[0] || settings.geminiApiKey || nextGeminiPool[0] || '';
     const activeGroq = parsedGroq[0] || settings.groqApiKey || nextGroqPool[0] || '';
-    const activeGitHub =
-      parsedGitHub[0] || settings.githubApiKey || nextGitHubPool[0] || '';
 
     setGeminiKeyInput('');
     setGroqKeyInput('');
-    setGithubKeyInput('');
 
     onSaveSettings({
       ...settings,
@@ -124,8 +116,6 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
       geminiApiKeyPool: nextGeminiPool,
       groqApiKey: activeGroq,
       groqApiKeyPool: nextGroqPool,
-      githubApiKey: activeGitHub,
-      githubApiKeyPool: nextGitHubPool,
     });
     resetAllRouterCooldowns(true);
 
@@ -135,14 +125,12 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
     );
   };
 
-  const handleSelectKey = (provider: 'gemini' | 'groq' | 'github', key: string) => {
-    const providerLabel = provider === 'github' ? 'GITHUB MODELS' : provider.toUpperCase();
+  const handleSelectKey = (provider: 'gemini' | 'groq', key: string) => {
+    const providerLabel = provider.toUpperCase();
     if (provider === 'gemini') {
       onSaveSettings({ ...settings, geminiApiKey: key });
-    } else if (provider === 'groq') {
-      onSaveSettings({ ...settings, groqApiKey: key });
     } else {
-      onSaveSettings({ ...settings, githubApiKey: key });
+      onSaveSettings({ ...settings, groqApiKey: key });
     }
     resetAllRouterCooldowns(true);
     showTempFeedback(
@@ -151,28 +139,17 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
     );
   };
 
-  const handleRemoveKey = (provider: 'gemini' | 'groq' | 'github', keyToRemove: string) => {
+  const handleRemoveKey = (provider: 'gemini' | 'groq', keyToRemove: string) => {
     if (provider === 'gemini') {
       const remaining = geminiPool.filter((k) => k !== keyToRemove);
       const nextActive =
         settings.geminiApiKey === keyToRemove ? remaining[0] || '' : settings.geminiApiKey || '';
       onSaveSettings({ ...settings, geminiApiKey: nextActive, geminiApiKeyPool: remaining });
-    } else if (provider === 'groq') {
+    } else {
       const remaining = groqPool.filter((k) => k !== keyToRemove);
       const nextActive =
         settings.groqApiKey === keyToRemove ? remaining[0] || '' : settings.groqApiKey || '';
       onSaveSettings({ ...settings, groqApiKey: nextActive, groqApiKeyPool: remaining });
-    } else {
-      const remaining = githubPool.filter((k) => k !== keyToRemove);
-      const nextActive =
-        settings.githubApiKey === keyToRemove
-          ? remaining[0] || ''
-          : settings.githubApiKey || '';
-      onSaveSettings({
-        ...settings,
-        githubApiKey: nextActive,
-        githubApiKeyPool: remaining,
-      });
     }
     clearKeyHealth(provider, keyToRemove);
     resetAllRouterCooldowns(true, provider);
@@ -182,17 +159,14 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
     );
   };
 
-  const handleClearProvider = (provider: 'gemini' | 'groq' | 'github') => {
-    const providerLabel = provider === 'github' ? 'GitHub Models' : provider.toUpperCase();
+  const handleClearProvider = (provider: 'gemini' | 'groq') => {
+    const providerLabel = provider.toUpperCase();
     if (provider === 'gemini') {
       setGeminiKeyInput('');
       onSaveSettings({ ...settings, geminiApiKey: '', geminiApiKeyPool: [] });
-    } else if (provider === 'groq') {
+    } else {
       setGroqKeyInput('');
       onSaveSettings({ ...settings, groqApiKey: '', groqApiKeyPool: [] });
-    } else {
-      setGithubKeyInput('');
-      onSaveSettings({ ...settings, githubApiKey: '', githubApiKeyPool: [] });
     }
     clearKeyHealth(provider);
     resetAllRouterCooldowns(true, provider);
@@ -205,7 +179,6 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
   const handleClearAll = () => {
     setGeminiKeyInput('');
     setGroqKeyInput('');
-    setGithubKeyInput('');
     if (onClearKeys) {
       onClearKeys();
     } else {
@@ -215,8 +188,6 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
         geminiApiKeyPool: [],
         groqApiKey: '',
         groqApiKeyPool: [],
-        githubApiKey: '',
-        githubApiKeyPool: [],
       });
     }
     clearKeyHealth();
@@ -228,7 +199,7 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
   };
 
   const renderProviderPoolSection = (opts: {
-    provider: 'gemini' | 'groq' | 'github';
+    provider: 'gemini' | 'groq';
     title: string;
     roleNote: string;
     placeholder: string;
@@ -384,8 +355,8 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
               </h2>
               <p className="text-[11px] text-slate-400 font-myanmar tabular-nums truncate">
                 {isMy
-                  ? `Gemini ${keyCounts.geminiCount} · Groq ${keyCounts.groqCount} · GitHub ${keyCounts.githubCount} · Browser ထဲတွင်သာ လုံခြုံစွာသိမ်းသည်`
-                  : `Gemini ${keyCounts.geminiCount} · Groq ${keyCounts.groqCount} · GitHub ${keyCounts.githubCount} · Stored locally in browser`}
+                  ? `Gemini ${keyCounts.geminiCount} · Groq ${keyCounts.groqCount} · Browser ထဲတွင်သာ လုံခြုံစွာသိမ်းသည်`
+                  : `Gemini ${keyCounts.geminiCount} · Groq ${keyCounts.groqCount} · Stored locally in browser`}
               </p>
             </div>
           </div>
@@ -467,8 +438,8 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
                 provider: 'gemini',
                 title: 'Gemini API',
                 roleNote: isMy
-                  ? 'Stage 3 · မြန်မာဘာသာပြန် & Recap (gemini-4-hydrogen → gemini-3.1-flash-lite)'
-                  : 'Stage 3 · Burmese Translation & Recap (gemini-4-hydrogen → gemini-3.1-flash-lite)',
+                  ? 'Stage 3 ဘာသာပြန် (4-hydrogen → 3.8-flash) · Stage 2B Vision (3.6-flash → 3.5-lite)'
+                  : 'Stage 3 Translate (4-hydrogen → 3.8-flash) · Stage 2B Vision (3.6-flash → 3.5-lite)',
                 placeholder: 'AIzaSy... (Paste 1 or multiple Gemini keys)',
                 inputValue: geminiKeyInput,
                 onChangeInput: setGeminiKeyInput,
@@ -486,8 +457,8 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
                 provider: 'groq',
                 title: 'Groq API',
                 roleNote: isMy
-                  ? 'Stage 1/2A · အသံဖမ်း Whisper STT & Free Text'
-                  : 'Stage 1/2A · Whisper Audio STT & Free Text',
+                  ? 'Stage 1/2A Whisper STT · Stage 2B Qwen Vision & Free Text'
+                  : 'Stage 1/2A Whisper STT · Stage 2B Qwen Vision & Free Text',
                 placeholder: 'gsk_... (Paste 1 or multiple Groq keys)',
                 inputValue: groqKeyInput,
                 onChangeInput: setGroqKeyInput,
@@ -499,25 +470,6 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
                 activeBg: 'bg-amber-500/10 border-amber-500/40',
                 helpUrl: 'https://console.groq.com/keys',
                 helpLabel: isMy ? 'Groq Key ယူရန်' : 'Get Groq Key',
-              })}
-
-              {renderProviderPoolSection({
-                provider: 'github',
-                title: 'GitHub Models API',
-                roleNote: isMy
-                  ? 'Stage 2B · 1-Pass Vision OCR (gpt-4.1-mini → gpt-4.1 · Models: Read-only)'
-                  : 'Stage 2B · 1-Pass Vision OCR (gpt-4.1-mini → gpt-4.1 · Models: Read-only)',
-                placeholder: 'github_pat_... (Paste 1 or multiple GitHub Tokens with Models: Read-only)',
-                inputValue: githubKeyInput,
-                onChangeInput: setGithubKeyInput,
-                showPassword: showGitHubKey,
-                onToggleShow: () => setShowGitHubKey((v) => !v),
-                activeKey: settings.githubApiKey || '',
-                pool: githubPool,
-                accentText: 'text-cyan-300',
-                activeBg: 'bg-cyan-500/10 border-cyan-500/40',
-                helpUrl: 'https://github.com/settings/personal-access-tokens/new',
-                helpLabel: isMy ? 'GitHub Token ယူရန်' : 'Get GitHub Token',
               })}
 
               <div className="flex items-center justify-end gap-2 pt-1">
@@ -542,11 +494,8 @@ export const ApiKeysModal: React.FC<ApiKeysModalProps> = ({
               groqApiKey={settings.groqApiKey || ''}
               groqApiKeyPool={groqPool}
               whisperModel={settings.whisperModel}
-              githubApiKey={settings.githubApiKey || ''}
-              githubApiKeyPool={githubPool}
               onSelectGeminiKey={(k) => handleSelectKey('gemini', k)}
               onSelectGroqKey={(k) => handleSelectKey('groq', k)}
-              onSelectGitHubKey={(k) => handleSelectKey('github', k)}
             />
           )}
         </div>

@@ -20,13 +20,15 @@ import {
   type SubtitleSegment,
 } from '../types/subtitle';
 import type { EpisodeContinuityPromptContext } from '../types/episode';
-import { resolveSupportedGeminiModel } from '../config/aiModels';
+import {
+  GEMINI_VISION_OCR_MODELS,
+  resolveSupportedGeminiTranslationModel,
+} from '../config/aiModels';
 import { snapSegmentsToSpeechVAD } from '../utils/audioVadSync';
 import {
   abortableSleep,
   executeBurmeseTranslateTask,
   loadGeminiKeysOrdered,
-  loadGitHubTokensOrdered,
   loadGroqKeysOrdered,
 } from './aiTaskRouter';
 import { extractAndChunkAudio } from './ffmpegService';
@@ -657,7 +659,7 @@ async function generateChunkViaAiTaskRouter(params: {
     .join('\n');
 
   const resolvedGeminiModel: GeminiModelOption =
-    resolveSupportedGeminiModel(preferredModel);
+    resolveSupportedGeminiTranslationModel(preferredModel);
 
   const routerRes = await executeBurmeseTranslateTask({
     geminiModel: resolvedGeminiModel,
@@ -1060,16 +1062,12 @@ export async function generateRecapScriptStream(
     options.groqApiKeyPool,
     loadGroqKeysOrdered()
   );
-  const githubTokens = loadGitHubTokensOrdered();
-
   const hasAnyApiKey =
-    geminiMerged.poolKeys.length > 0 ||
-    groqMerged.poolKeys.length > 0 ||
-    githubTokens.length > 0;
+    geminiMerged.poolKeys.length > 0 || groqMerged.poolKeys.length > 0;
 
   if (!hasAnyApiKey && !hasSubtitles) {
     throw new Error(
-      'မိမိကိုယ်ပိုင် API Key (Gemini, Groq, သို့မဟုတ် GitHub Models) အနည်းဆုံး တစ်ခု ထည့်သွင်းရန် လိုအပ်ပါသည် — အပေါ်ညာဘက်ရှိ Keys ခလုတ်တွင် ထည့်သွင်းပေးပါ။'
+      'မိမိကိုယ်ပိုင် API Key (Gemini သို့မဟုတ် Groq) အနည်းဆုံး တစ်ခု ထည့်သွင်းရန် လိုအပ်ပါသည် — အပေါ်ညာဘက်ရှိ Keys ခလုတ်တွင် ထည့်သွင်းပေးပါ။'
     );
   }
 
@@ -1296,7 +1294,7 @@ export async function generateRecapScriptStream(
       pct: 18,
       message:
         resumeStartAfterSec > 0
-          ? `👁️ [1-Pass Unified Vision · Resume] Resuming 6-panel scan after ${resumeStartAfterSec.toFixed(1)}s (0 duplicate sheets)...`
+          ? `👁️ [1-Pass Unified Vision · Resume] Resuming 4-panel scan after ${resumeStartAfterSec.toFixed(1)}s (0 duplicate sheets)...`
           : `👁️ [1-Pass Unified Master Vision] Audio-guided sampling (1.5s silent / 2.0s spoken) for Spatial OCR + Story Scene Log...`,
     });
 
@@ -1313,9 +1311,11 @@ export async function generateRecapScriptStream(
       {
         auto6PanelGrid: true,
         intervalSec: 1.75,
-        geminiModel: resolveSupportedGeminiModel(options.preferredModel),
+        geminiModel: GEMINI_VISION_OCR_MODELS[0],
         geminiApiKey: options.geminiApiKey,
         geminiApiKeyPool: options.geminiApiKeyPool,
+        groqApiKey: options.groqApiKey,
+        groqApiKeyPool: options.groqApiKeyPool,
         existingCaptions: resumeExistingCaptions,
         existingSceneLog: resumeExistingSceneLog,
         onSheetCompleted: (partial) => {
@@ -1400,8 +1400,8 @@ export async function generateRecapScriptStream(
         ocrResult.visualSceneLog,
         chunkBoundaries,
         'dense_storyboard',
-        `${ocrResult.providerUsed || 'github'}/${
-          ocrResult.modelsUsed?.[0] || 'openai/gpt-4.1-mini'
+        `${ocrResult.providerUsed || 'gemini'}/${
+          ocrResult.modelsUsed?.[0] || GEMINI_VISION_OCR_MODELS[0]
         }`
       );
       for (const entry of slicedUnifiedLogs) {

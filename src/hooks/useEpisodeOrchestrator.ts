@@ -66,7 +66,7 @@ import {
 } from '../services/recapService';
 import {
   loadGeminiKeysOrdered,
-  loadGitHubTokensOrdered,
+  loadGroqKeysOrdered,
   resetAllRouterCooldowns,
 } from '../services/aiTaskRouter';
 import { buildSrtContent, downloadSrtFile } from '../utils/srt';
@@ -139,11 +139,11 @@ function isQuotaExhaustedError(err: unknown): boolean {
 
 function detectQuotaProviderLabel(errMsg: string, isMy: boolean): string {
   const lower = (errMsg || '').toLowerCase();
+  if (lower.includes('[vision ocr') || lower.includes('qwen/qwen3.8') || lower.includes('gemini-3.6-flash')) {
+    return isMy ? 'Vision OCR (Gemini / Groq Qwen)' : 'Vision OCR (Gemini / Groq Qwen)';
+  }
   if (errMsg.includes('[Groq') || lower.includes('whisper-large-v3') || lower.includes('groq')) {
     return isMy ? 'Groq Audio STT' : 'Groq Audio STT';
-  }
-  if (errMsg.includes('[GitHub') || lower.includes('gpt-4.1') || lower.includes('models.github.ai') || lower.includes('github')) {
-    return isMy ? 'GitHub Models Vision OCR' : 'GitHub Models Vision OCR';
   }
   return isMy ? 'Gemini API (ဘာသာပြန်/Recap)' : 'Gemini API (Translate/Recap)';
 }
@@ -838,19 +838,18 @@ export function useEpisodeOrchestrator({
         const wantsVisionForMode =
           Boolean(curSettings.enableVisionOcr) ||
           (needsRecap && preset.visualAnalysisMode !== 'srt_only');
-        const hasGitHubTokens = loadGitHubTokensOrdered().length > 0;
         const hasAnyVisionKeys =
-          hasGitHubTokens ||
-          Boolean(curSettings.githubApiKey?.trim()) ||
+          loadGeminiKeysOrdered().length > 0 ||
           Boolean(curSettings.geminiApiKey?.trim()) ||
-          loadGeminiKeysOrdered().length > 0;
+          loadGroqKeysOrdered().length > 0 ||
+          Boolean(curSettings.groqApiKey?.trim());
 
         if (wantsVisionForMode && !curSettings.enableVisionOcr && !hasAnyVisionKeys) {
           appendLog(
             `Part ${partNumber} · Vision`,
             isMy
-              ? 'GitHub Models Token မထည့်ရသေးသဖြင့် Vision Scene Scan ကို ကျော်ပြီး SRT Ground-Truth Recap မုဒ်ဖြင့် ဘေးကင်းစွာ ဆက်လုပ်ပါမည်။'
-              : 'No GitHub Models token configured — skipping optional Vision Scene Scan and continuing with SRT Ground-Truth Recap.',
+              ? 'Gemini သို့မဟုတ် Groq API Key မထည့်ရသေးသဖြင့် Vision Scene Scan ကို ကျော်ပြီး SRT Ground-Truth Recap မုဒ်ဖြင့် ဘေးကင်းစွာ ဆက်လုပ်ပါမည်။'
+              : 'No Gemini or Groq API key configured — skipping optional Vision Scene Scan and continuing with SRT Ground-Truth Recap.',
             'info'
           );
           await persistPartialCheckpoint({ visualCompleted: true });
@@ -865,14 +864,14 @@ export function useEpisodeOrchestrator({
             );
             appendLog(
               `Part ${partNumber} · Vision`,
-              `Resumed saved Vision checkpoint (${visualOcrSegments.length} OCR lines · 0 GitHub quota spent).`,
+              `Resumed saved Vision checkpoint (${visualOcrSegments.length} OCR lines · 0 extra Vision quota spent).`,
               'success'
             );
           } else {
             const isOcrPriority = Boolean(curSettings.enableVisionOcr);
             // Quota-Smart frame sampling:
             // - OCR ON: 2.0s silent / 2.5s dialogue (~42 sheets max per 10m part)
-            // - Recap Scene Log only (OCR OFF): 3.5s silent / 4.5s dialogue (~25 sheets per 10m part, saves ~58% GitHub quota!)
+            // - Recap Scene Log only (OCR OFF): 3.5s silent / 4.5s dialogue
             const silentIntervalSec = isOcrPriority ? 2.0 : 3.5;
             const dialogueIntervalSec = isOcrPriority ? 2.5 : 4.5;
 
@@ -902,10 +901,10 @@ export function useEpisodeOrchestrator({
                 {
                   auto6PanelGrid: true,
                   intervalSec: isOcrPriority ? 2.25 : 4.0,
-                  githubApiKey: curSettings.githubApiKey,
-                  githubApiKeyPool: curSettings.githubApiKeyPool,
                   geminiApiKey: curSettings.geminiApiKey,
                   geminiApiKeyPool: curSettings.geminiApiKeyPool,
+                  groqApiKey: curSettings.groqApiKey,
+                  groqApiKeyPool: curSettings.groqApiKeyPool,
                   existingCaptions:
                     visualOcrSegments.length > 0
                       ? segmentsToVisualOcrCaptions(visualOcrSegments)
@@ -1192,7 +1191,11 @@ export function useEpisodeOrchestrator({
               masterAnalysisCache: partMasterCache,
               visualAnalysisMode:
                 trimmedSceneLog ||
-                (preset.visualAnalysisMode !== 'srt_only' && hasGitHubTokens)
+                (preset.visualAnalysisMode !== 'srt_only' &&
+                  (loadGeminiKeysOrdered().length > 0 ||
+                    Boolean(curSettings.geminiApiKey?.trim()) ||
+                    loadGroqKeysOrdered().length > 0 ||
+                    Boolean(curSettings.groqApiKey?.trim())))
                   ? 'dense_storyboard'
                   : 'srt_only',
               startFromChunkIndex: checkpoint.recapCompletedChunks || 0,

@@ -24,10 +24,10 @@ import {
   hasSavedGroqApiKey,
   transcribeSingleAudioChunkWithGroq,
 } from './groqService';
-import { resolveSupportedGeminiModel } from '../config/aiModels';
+import { resolveSupportedGeminiTranslationModel } from '../config/aiModels';
 import {
   parseJsonArrayFromLlmText,
-} from './githubModelsService';
+} from '../utils/llmJsonParser';
 import {
   applySmartInterBatchPacing,
   executeBurmeseTranslateTask,
@@ -931,7 +931,7 @@ export async function translateSubtitlesInBatches(
           JSON.stringify(cleanupPayload),
         ].join('\n');
 
-        const cleanupModel: GeminiModelOption = resolveSupportedGeminiModel(model);
+        const cleanupModel: GeminiModelOption = resolveSupportedGeminiTranslationModel(model);
 
         try {
           const cleanupRes = await executeBurmeseTranslateTask({
@@ -1144,8 +1144,8 @@ export async function retranslateSingleSubtitleLine(
 
 /**
  * Automatically extracts recurring character names, honorifics, titles, and special terms.
- * Offloads to Groq Free Text Pool and GitHub Models Pool first to preserve Gemini daily quota
- * for Stage 3 Burmese translation, seamlessly falling back to Gemini if needed.
+ * Offloads to Groq Free Text Pool first to preserve Gemini daily quota, falling back to
+ * Gemini's Vision/General bucket (`gemini-3.6-flash` -> `gemini-3.5-flash-lite`) if needed.
  */
 export async function extractGlossaryFromTranscript(
   segments: SubtitleSegment[],
@@ -1166,7 +1166,7 @@ export async function extractGlossaryFromTranscript(
     `[AI Router · Glossary] Analyzing ${Math.min(
       segments.length,
       250
-    )} transcript lines (Groq → GitHub Models → Gemini) to auto-detect character names & terms...`,
+    )} transcript lines (Groq → Gemini) to auto-detect character names & terms...`,
     'info'
   );
 

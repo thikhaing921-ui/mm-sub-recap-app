@@ -1125,7 +1125,7 @@ export default function App() {
               }`}
               title={
                 settings.uiLanguage === 'my'
-                  ? 'Gemini / Groq / GitHub Models API Keys နှင့် Quota စစ်ဆေးရန်'
+                  ? 'Gemini / Groq API Keys နှင့် Quota စစ်ဆေးရန်'
                   : 'Manage API Keys Pool & Verify Quota'
               }
             >

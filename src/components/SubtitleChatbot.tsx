@@ -21,7 +21,6 @@ import {
   loadSavedProviderRoutingMode,
 } from '../services/geminiService';
 import { hasSavedGroqApiKey } from '../services/groqService';
-import { hasSavedGitHubToken } from '../services/githubModelsService';
 import { executeGeneralTextTask } from '../services/aiTaskRouter';
 
 export type ChatbotModelId = 'auto_smart' | GeminiModelOption;
@@ -55,24 +54,31 @@ const MODEL_OPTIONS: Array<{
 }> = [
   {
     id: 'auto_smart',
-    labelMy: 'Auto Smart Load-Balanced (Groq → GitHub Models → Gemini)',
-    labelEn: 'Auto Smart Load-Balanced (Groq → GitHub Models → Gemini)',
-    descMy: 'Gemini Quota ချွေတာရန် Groq / GitHub Models Free Pool ဖြင့် ဦးစားပေးဖြေပြီး မရမှ Gemini သို့ ပြောင်းပေးသည်',
-    descEn: 'Offloads chat to Groq & GitHub Models free pools first to save Gemini quota for Stage 3 translation',
+    labelMy: 'Auto Smart Load-Balanced (Groq → Gemini Vision/Text)',
+    labelEn: 'Auto Smart Load-Balanced (Groq → Gemini Vision/Text)',
+    descMy: 'Stage 3 ဘာသာပြန် Quota မထိစေရန် Groq Free Pool ဖြင့် ဦးစားပေးဖြေပြီး မရမှ Gemini 3.6 Flash / 3.5 Flash-Lite သို့ ပြောင်းပေးသည်',
+    descEn: 'Offloads chat to Groq free text pool first, falling back to Gemini 3.6 Flash / 3.5 Flash-Lite without touching Stage 3 translation quota',
   },
   {
-    id: 'gemini-4-hydrogen',
-    labelMy: 'Gemini 4 Hydrogen (Primary · Flagship)',
-    labelEn: 'Gemini 4 Hydrogen (Primary · Flagship)',
-    descMy: 'အရည်အသွေးအမြင့်ဆုံး မြန်မာစာတန်းထိုးနှင့် ဇာတ်လမ်းအနုစိတ် ဘာသာပြန်မှုအတွက်',
-    descEn: 'Flagship quality model for nuanced Burmese localization and dialogue',
+    id: 'gemini-3.6-flash',
+    labelMy: 'Gemini 3.6 Flash (General / Fast)',
+    labelEn: 'Gemini 3.6 Flash (General / Fast)',
+    descMy: 'မြန်ဆန်ပြီး Stage 3 Translation Quota နှင့် သီးခြားခွဲထားသော မော်ဒယ်',
+    descEn: 'Fast model isolated from Stage 3 Burmese translation quota',
   },
   {
     id: 'gemini-3.5-flash-lite',
-    labelMy: 'Gemini 3.5 Flash-Lite (Tier 4 · Lite Free)',
-    labelEn: 'Gemini 3.5 Flash-Lite (Tier 4 · Lite Free)',
-    descMy: 'မြန်ဆန်ပြီး Free Tier RPD ခံနိုင်ရည်မြင့်သော အရန်မော်ဒယ်',
-    descEn: 'Fast free-tier fallback model for dialogue polish and translation checks',
+    labelMy: 'Gemini 3.5 Flash-Lite (Lite Free)',
+    labelEn: 'Gemini 3.5 Flash-Lite (Lite Free)',
+    descMy: 'Free Tier RPD ခံနိုင်ရည်မြင့်သော အရန်မော်ဒယ်',
+    descEn: 'Lightweight free-tier model for quick localization questions',
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    labelMy: 'Gemini 4 Hydrogen (Flagship)',
+    labelEn: 'Gemini 4 Hydrogen (Flagship)',
+    descMy: 'အရည်အသွေးအမြင့်ဆုံး ဇာတ်လမ်းအနုစိတ် ဘာသာပြန် ဆွေးနွေးမှုအတွက်',
+    descEn: 'Flagship quality model for nuanced Burmese localization discussions',
   },
 ];
 
@@ -230,20 +236,19 @@ export const SubtitleChatbot: React.FC<SubtitleChatbotProps> = ({
       const { geminiApiKey, geminiApiKeyPool } = loadSavedGeminiKeyConfig();
       const hasGemini = Boolean(geminiApiKey || geminiApiKeyPool.length > 0);
       const hasGroq = hasSavedGroqApiKey();
-      const hasGitHub = hasSavedGitHubToken();
       const routingMode = loadSavedProviderRoutingMode();
 
-      if (!hasGemini && !hasGroq && !hasGitHub) {
+      if (!hasGemini && !hasGroq) {
         throw new Error(
           uiLanguage === 'my'
-            ? 'မိမိကိုယ်ပိုင် API Key (Gemini, Groq, သို့မဟုတ် GitHub Models) အနည်းဆုံး တစ်ခု ထည့်သွင်းရန် လိုအပ်ပါသည် — Keys ခလုတ်တွင် ဦးစွာ ထည့်သွင်းပါ။'
-            : 'Please enter at least one personal API key (Gemini, Groq, or GitHub Models) in Keys first.'
+            ? 'မိမိကိုယ်ပိုင် API Key (Gemini သို့မဟုတ် Groq) အနည်းဆုံး တစ်ခု ထည့်သွင်းရန် လိုအပ်ပါသည် — Keys ခလုတ်တွင် ဦးစွာ ထည့်သွင်းပါ။'
+            : 'Please enter at least one personal API key (Gemini or Groq) in Keys first.'
         );
       }
 
       const sysInst = buildContextualSystemInstruction();
       const effectiveGeminiModel: GeminiModelOption =
-        selectedModel === 'auto_smart' ? 'gemini-4-hydrogen' : selectedModel;
+        selectedModel === 'auto_smart' ? 'gemini-3.6-flash' : selectedModel;
       const preferGeminiFirst =
         hasGemini &&
         selectedModel !== 'auto_smart' &&
@@ -259,12 +264,7 @@ export const SubtitleChatbot: React.FC<SubtitleChatbotProps> = ({
         label: 'Subtitle Co-Pilot Chat',
       });
 
-      const providerPrefix =
-        routed.providerUsed === 'groq'
-          ? 'Groq · '
-          : routed.providerUsed === 'github'
-          ? 'GitHub Models · '
-          : '';
+      const providerPrefix = routed.providerUsed === 'groq' ? 'Groq · ' : '';
 
       const botMsg: ChatMessage = {
         id: `model-${Date.now()}`,

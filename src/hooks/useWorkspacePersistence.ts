@@ -292,16 +292,12 @@ function loadInitialSettings(): AppSettings {
   const VALID_GEMINI_MODELS: GeminiModelOption[] = [
     'gemini-4-hydrogen',
     'gemini-3.8-flash',
-    'gemini-3.6-flash',
-    'gemini-3.5-flash-lite',
   ];
   let resolvedGeminiModel: GeminiModelOption =
-    savedGeminiModel === 'gemini-3.1-flash-lite'
-      ? 'gemini-3.5-flash-lite'
-      : savedGeminiModel && VALID_GEMINI_MODELS.includes(savedGeminiModel)
+    savedGeminiModel && VALID_GEMINI_MODELS.includes(savedGeminiModel)
       ? savedGeminiModel
       : 'gemini-4-hydrogen';
-  if (!alreadyMigratedV3 && resolvedGeminiModel === 'gemini-3.5-flash-lite') {
+  if (!alreadyMigratedV3 && !VALID_GEMINI_MODELS.includes(resolvedGeminiModel)) {
     resolvedGeminiModel = 'gemini-4-hydrogen';
   }
   if (
@@ -1343,7 +1339,7 @@ export function useWorkspacePersistence() {
       githubApiKey: '',
       githubApiKeyPool: [],
     }));
-    appendLog('Settings', 'Cleared saved personal Gemini, Groq, and GitHub Models API keys.', 'warn');
+    appendLog('Settings', 'Cleared saved personal Gemini and Groq API keys.', 'warn');
   };
 
   const handleChangeSrtStylingConfig = (next: SrtStylingConfig) => {

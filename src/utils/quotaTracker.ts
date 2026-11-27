@@ -1,4 +1,4 @@
-export type QuotaProvider = 'gemini' | 'groq' | 'github';
+export type QuotaProvider = 'gemini' | 'groq';
 
 export type ApiKeyLiveStatus = 'ready' | 'cooldown_429' | 'invalid_key' | 'unknown';
 

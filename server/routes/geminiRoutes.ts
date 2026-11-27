@@ -4,8 +4,7 @@ import {
   DEFAULT_SERVER_AI_TIMEOUT_MS,
   DEFAULT_SERVER_STT_TIMEOUT_MS,
   GEMINI_QUALITY_TRANSLATE_MODELS,
-  GITHUB_TEXT_MODELS,
-  GITHUB_VISION_MODELS,
+  GEMINI_VISION_OCR_MODELS,
   GROQ_TEXT_FREE_MODELS,
   GROQ_VISION_FREE_MODELS,
   TranslateRequestBody,
@@ -218,6 +217,7 @@ export function createGeminiRouter(): Router {
         geminiApiKeyPool,
         {
           pinnedApiKey,
+          modelChain: GEMINI_QUALITY_TRANSLATE_MODELS,
           timeoutMs: safeTimeoutMs,
           maxModelAttempts: safeMaxModels,
           thinkingMode: 'light',
@@ -572,345 +572,8 @@ export function createGeminiRouter(): Router {
   });
 
   // ============================================================================
-  // Server-Side GitHub Models Key Pool Vision / Text Chat Proxy
-  // Locked 2-Model Key-First Chain: openai/gpt-4.1-mini -> openai/gpt-4.1
-  // ============================================================================
-
-  router.post('/api/github-models/chat', async (req: Request, res: Response) => {
-    try {
-      const {
-        messages,
-        mode = 'text',
-        models,
-        strictModels = false,
-        timeoutMs,
-        maxModelAttempts,
-        responseFormat,
-        temperature,
-        maxTokens,
-        githubApiKey,
-        githubApiKeyPool,
-        pinnedApiKey,
-      } = req.body as {
-        messages?: unknown;
-        mode?: 'text' | 'vision';
-        models?: string[];
-        strictModels?: boolean;
-        timeoutMs?: number;
-        maxModelAttempts?: number;
-        responseFormat?: 'json_object' | 'text';
-        temperature?: number;
-        maxTokens?: number;
-        githubApiKey?: string;
-        githubApiKeyPool?: string[];
-        pinnedApiKey?: string;
-      };
-
-      const sanitizedMessages = validateChatMessagesPayload(messages);
-      if (!sanitizedMessages) {
-        res.status(400).json({ error: 'Valid non-empty messages array is required.' });
-        return;
-      }
-
-      const orderedKeys = buildOrderedApiKeys(
-        githubApiKey,
-        githubApiKeyPool,
-        20,
-        pinnedApiKey
-      );
-      if (orderedKeys.length === 0) {
-        res.status(400).json({
-          error:
-            'မိမိကိုယ်ပိုင် GitHub Models Token (PAT) ထည့်သွင်းရန် လိုအပ်ပါသည် — Settings တွင် GitHub Token (github_pat_...) ကို ထည့်သွင်းပါ။',
-        });
-        return;
-      }
-
-      const defaultChain =
-        mode === 'vision' ? [...GITHUB_VISION_MODELS] : [...GITHUB_TEXT_MODELS];
-      const allowedSet = new Set([
-        ...GITHUB_TEXT_MODELS,
-        ...GITHUB_VISION_MODELS,
-      ]);
-      const requestedModels = Array.isArray(models)
-        ? models
-            .map((m) => (typeof m === 'string' ? m.trim() : ''))
-            .filter((m) => m && allowedSet.has(m))
-        : [];
-      const safeMaxModels =
-        typeof maxModelAttempts === 'number' && Number.isFinite(maxModelAttempts)
-          ? Math.max(1, Math.min(2, Math.round(maxModelAttempts)))
-          : 2;
-      const mergedModels =
-        strictModels && requestedModels.length > 0
-          ? Array.from(new Set(requestedModels))
-          : Array.from(new Set([...requestedModels, ...defaultChain]));
-      const candidateModels = mergedModels.slice(0, safeMaxModels);
-
-      const safeTemp =
-        typeof temperature === 'number' && Number.isFinite(temperature)
-          ? Math.max(0, Math.min(2, temperature))
-          : 0.2;
-      const safeMaxTokens =
-        typeof maxTokens === 'number' && Number.isFinite(maxTokens)
-          ? Math.max(64, Math.min(4096, Math.round(maxTokens)))
-          : undefined;
-      const maxAllowedTimeoutMs = mode === 'vision' ? 65_000 : 35_000;
-      const defaultModeTimeoutMs = mode === 'vision' ? 55_000 : DEFAULT_SERVER_AI_TIMEOUT_MS;
-      const safeTimeoutMs =
-        typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
-          ? Math.max(5000, Math.min(maxAllowedTimeoutMs, Math.round(timeoutMs)))
-          : defaultModeTimeoutMs;
-
-      const extractConciseGitHubError = (raw: string, status: number): string => {
-        const trimmed = (raw || '').trim();
-        if (!trimmed) return `GitHub Models HTTP ${status}`;
-        try {
-          const parsed = JSON.parse(trimmed) as {
-            error?: { message?: string; code?: string | number; details?: string } | string;
-            message?: string;
-          };
-          if (typeof parsed?.error === 'string' && parsed.error.trim()) {
-            return parsed.error.trim().replace(/\s+/g, ' ').slice(0, 320);
-          }
-          if (parsed?.error && typeof parsed.error === 'object') {
-            const msg = typeof parsed.error.message === 'string' ? parsed.error.message.trim() : '';
-            const details =
-              typeof parsed.error.details === 'string' ? parsed.error.details.trim() : '';
-            const parts = [msg, details].filter(Boolean);
-            if (parts.length > 0) {
-              return parts.join(' — ').replace(/\s+/g, ' ').slice(0, 320);
-            }
-          }
-          if (typeof parsed?.message === 'string' && parsed.message.trim()) {
-            return parsed.message.trim().replace(/\s+/g, ' ').slice(0, 320);
-          }
-        } catch {
-          // Non-JSON body
-        }
-        return trimmed.replace(/\s+/g, ' ').slice(0, 320);
-      };
-
-      const deadKeyIndices = new Set<number>();
-      let lastStatus = 500;
-      let lastErrorText = 'GitHub Models request failed across all models and tokens.';
-      let lastRateLimits: ReturnType<typeof extractGroqLiveRateLimits> | undefined;
-      let sawRateLimit = false;
-      let sawAuthOrCreditError = false;
-
-      for (const candidateModel of candidateModels) {
-        // Strictly per-model scope: rotate across ALL GitHub tokens for Model 1 first,
-        // then reset rateLimitedKeyIndices and rotate across ALL GitHub tokens for Model 2.
-        const rateLimitedKeyIndices = new Set<number>();
-        for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
-          if (deadKeyIndices.has(keyIdx) || rateLimitedKeyIndices.has(keyIdx)) {
-            continue;
-          }
-          const currentKey = orderedKeys[keyIdx];
-          const keyFp = getProviderKeyFingerprint('github', currentKey);
-          if (isModelUnsupportedForKey(keyFp, candidateModel)) {
-            continue;
-          }
-
-          const tryFormats: Array<boolean> =
-            responseFormat === 'json_object' ? [true, false] : [false];
-
-          let advanceToNextKey = false;
-          let advanceToNextModel = false;
-
-          for (let vIdx = 0; vIdx < tryFormats.length; vIdx++) {
-            const useJsonObject = tryFormats[vIdx];
-            const hasMoreVariants = vIdx < tryFormats.length - 1;
-            const upstreamController = new AbortController();
-            const timeoutHandle = setTimeout(() => upstreamController.abort(), safeTimeoutMs);
-            try {
-              const payload: Record<string, unknown> = {
-                model: candidateModel,
-                messages: sanitizedMessages,
-                temperature: safeTemp,
-                ...(safeMaxTokens ? { max_tokens: safeMaxTokens } : {}),
-                ...(useJsonObject ? { response_format: { type: 'json_object' } } : {}),
-              };
-
-              const upstream = await fetch('https://models.github.ai/inference/chat/completions', {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer ${currentKey}`,
-                  'Content-Type': 'application/json',
-                  Accept: 'application/vnd.github+json',
-                  'X-GitHub-Api-Version': '2022-11-28',
-                },
-                body: JSON.stringify(payload),
-                signal: upstreamController.signal,
-              });
-
-              const rawBody = await upstream.text();
-              const rateLimits = extractGroqLiveRateLimits(upstream.headers);
-              if (rateLimits) {
-                lastRateLimits = rateLimits;
-              }
-
-              if (upstream.ok) {
-                let parsedJson: unknown = {};
-                try {
-                  parsedJson = JSON.parse(rawBody);
-                } catch {
-                  lastStatus = 502;
-                  lastErrorText = 'GitHub Models returned malformed JSON response.';
-                  rateLimitedKeyIndices.add(keyIdx);
-                  advanceToNextKey = true;
-                  break;
-                }
-
-                const { content, usageMetadata } = extractOpenAiCompatibleContent(parsedJson);
-                if (!content) {
-                  lastStatus = 502;
-                  lastErrorText = `GitHub Models (${candidateModel}) returned empty content.`;
-                  rateLimitedKeyIndices.add(keyIdx);
-                  advanceToNextKey = true;
-                  break;
-                }
-
-                const returnedModel =
-                  typeof (parsedJson as { model?: unknown }).model === 'string' &&
-                  (parsedJson as { model?: string }).model!.trim()
-                    ? (parsedJson as { model: string }).model.trim()
-                    : candidateModel;
-
-                res.json({
-                  content,
-                  modelUsed: returnedModel,
-                  keyIndexUsed: keyIdx,
-                  usageMetadata,
-                  rateLimits,
-                });
-                return;
-              }
-
-              lastStatus = upstream.status;
-              lastErrorText = extractConciseGitHubError(rawBody, upstream.status);
-              const lowerErr = lastErrorText.toLowerCase();
-
-              // 401 / 403: bad PAT or missing `models:read` account permission
-              if (upstream.status === 401 || upstream.status === 403) {
-                sawAuthOrCreditError = true;
-                deadKeyIndices.add(keyIdx);
-                advanceToNextKey = true;
-                break;
-              }
-
-              // 429 rate limit: rotate to next GitHub token on current model first;
-              // only if ALL tokens hit 429 on Model 1 does outer loop move to Model 2.
-              if (
-                upstream.status === 429 ||
-                lowerErr.includes('rate limit') ||
-                lowerErr.includes('too many requests') ||
-                lowerErr.includes('ratelimitreached')
-              ) {
-                sawRateLimit = true;
-                rateLimitedKeyIndices.add(keyIdx);
-                advanceToNextKey = true;
-                break;
-              }
-
-              // 400 when json_object response_format is unsupported -> retry without it
-              if (upstream.status === 400 && hasMoreVariants) {
-                continue;
-              }
-
-              // 404 model unavailable
-              if (
-                upstream.status === 404 ||
-                lowerErr.includes('unknown_model') ||
-                lowerErr.includes('model not found')
-              ) {
-                markModelUnsupportedForKey(keyFp, candidateModel);
-                advanceToNextModel = true;
-                break;
-              }
-
-              // 413 payload / token cap exceeded
-              if (upstream.status === 413 || lowerErr.includes('tokens_limit_reached')) {
-                rateLimitedKeyIndices.add(keyIdx);
-                advanceToNextKey = true;
-                break;
-              }
-
-              if (upstream.status >= 500) {
-                rateLimitedKeyIndices.add(keyIdx);
-                advanceToNextKey = true;
-                break;
-              }
-
-              rateLimitedKeyIndices.add(keyIdx);
-              advanceToNextKey = true;
-              break;
-            } catch (fetchErr) {
-              const isAbortTimeout =
-                upstreamController.signal.aborted ||
-                (fetchErr instanceof Error && fetchErr.name === 'AbortError');
-              lastStatus = isAbortTimeout ? 504 : 502;
-              lastErrorText = isAbortTimeout
-                ? `SERVER_TIMEOUT: GitHub Models timed out after ${Math.round(safeTimeoutMs / 1000)}s.`
-                : fetchErr instanceof Error
-                ? fetchErr.message
-                : String(fetchErr);
-              rateLimitedKeyIndices.add(keyIdx);
-              advanceToNextKey = true;
-              break;
-            } finally {
-              clearTimeout(timeoutHandle);
-            }
-          }
-
-          if (deadKeyIndices.size >= orderedKeys.length) {
-            res.status(sawAuthOrCreditError ? lastStatus : 403).json({
-              error: `GitHub Models HTTP ${lastStatus} (${candidateModel}): ${lastErrorText}`,
-              rawError: lastErrorText,
-              rateLimited: false,
-            });
-            return;
-          }
-          if (advanceToNextKey) {
-            continue;
-          }
-          if (advanceToNextModel) {
-            break;
-          }
-        }
-      }
-
-      const finalStatus = sawRateLimit
-        ? 429
-        : sawAuthOrCreditError
-        ? lastStatus === 401
-          ? 401
-          : 403
-        : lastStatus >= 400 && lastStatus < 600
-        ? lastStatus
-        : 500;
-      const responseMessage =
-        finalStatus === 429
-          ? `GitHub Models HTTP 429 (${candidateModels.join(' -> ')}): ${lastErrorText}`
-          : finalStatus === 504
-          ? lastErrorText
-          : `GitHub Models HTTP ${finalStatus} (${candidateModels.join(' -> ')}): ${lastErrorText}`;
-      res.status(finalStatus).json({
-        error: responseMessage,
-        rawError: lastErrorText,
-        rateLimited: sawRateLimit,
-        rateLimits: lastRateLimits,
-      });
-    } catch (err: unknown) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  });
-
-  // ============================================================================
-  // Server-Side Groq Free Text Chat Completions Proxy
-  // Uses 2026 free production text models + forwards live token/request headers
+  // Server-Side Groq Free Vision / Text Chat Completions Proxy
+  // Supports Qwen 3.8 Multimodal Vision (`image_url` + `json_object`) & Free Text
   // ============================================================================
 
   router.post('/api/groq/chat', async (req: Request, res: Response) => {
@@ -971,8 +634,8 @@ export function createGeminiRouter(): Router {
         : [];
       const safeMaxModels =
         typeof maxModelAttempts === 'number' && Number.isFinite(maxModelAttempts)
-          ? Math.max(1, Math.min(2, Math.round(maxModelAttempts)))
-          : 2;
+          ? Math.max(1, Math.min(3, Math.round(maxModelAttempts)))
+          : 3;
       const mergedGroqModels =
         strictModels && requestedModels.length > 0
           ? Array.from(new Set(requestedModels))
@@ -982,15 +645,19 @@ export function createGeminiRouter(): Router {
       const safeTemp =
         typeof temperature === 'number' && Number.isFinite(temperature)
           ? Math.max(0, Math.min(2, temperature))
+          : mode === 'vision'
+          ? 0.1
           : 0.3;
       const safeMaxTokens =
         typeof maxTokens === 'number' && Number.isFinite(maxTokens)
           ? Math.max(64, Math.min(16384, Math.round(maxTokens)))
           : undefined;
+      const maxAllowedTimeoutMs = mode === 'vision' ? 65_000 : 35_000;
+      const defaultModeTimeoutMs = mode === 'vision' ? 55_000 : DEFAULT_SERVER_AI_TIMEOUT_MS;
       const safeTimeoutMs =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
-          ? Math.max(5000, Math.min(35_000, Math.round(timeoutMs)))
-          : DEFAULT_SERVER_AI_TIMEOUT_MS;
+          ? Math.max(5000, Math.min(maxAllowedTimeoutMs, Math.round(timeoutMs)))
+          : defaultModeTimeoutMs;
 
       const deadKeyIndices = new Set<number>();
       let lastStatus = 500;
@@ -1000,9 +667,10 @@ export function createGeminiRouter(): Router {
 
       for (const candidateModel of candidateModels) {
         const isQwen38 = candidateModel === 'qwen/qwen3.8-27b';
+        const rateLimitedKeyIndices = new Set<number>();
 
         for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
-          if (deadKeyIndices.has(keyIdx)) {
+          if (deadKeyIndices.has(keyIdx) || rateLimitedKeyIndices.has(keyIdx)) {
             continue;
           }
           const currentKey = orderedKeys[keyIdx];
@@ -1011,11 +679,12 @@ export function createGeminiRouter(): Router {
             continue;
           }
 
-          // For qwen/qwen3.8-27b, ALWAYS pass reasoning_effort: "none" so it runs at 450+ tps without thinking stalls.
+          // For qwen/qwen3.8-27b, prefer reasoning_effort: "none" + json_object; gracefully step down on HTTP 400.
           const attemptConfigs: Array<{ useJsonObject: boolean; disableReasoning: boolean }> =
             responseFormat === 'json_object'
               ? [
                   { useJsonObject: true, disableReasoning: isQwen38 },
+                  ...(isQwen38 ? [{ useJsonObject: true, disableReasoning: false }] : []),
                   { useJsonObject: false, disableReasoning: isQwen38 },
                   ...(isQwen38 ? [{ useJsonObject: false, disableReasoning: false }] : []),
                 ]
@@ -1065,7 +734,8 @@ export function createGeminiRouter(): Router {
                 } catch {
                   lastStatus = 502;
                   lastErrorText = 'Groq returned malformed JSON response.';
-                  advanceToNextModel = true;
+                  rateLimitedKeyIndices.add(keyIdx);
+                  advanceToNextKey = true;
                   break;
                 }
 
@@ -1073,7 +743,8 @@ export function createGeminiRouter(): Router {
                 if (!content) {
                   lastStatus = 502;
                   lastErrorText = `Groq model ${candidateModel} returned empty content.`;
-                  advanceToNextModel = true;
+                  rateLimitedKeyIndices.add(keyIdx);
+                  advanceToNextKey = true;
                   break;
                 }
 
@@ -1103,12 +774,19 @@ export function createGeminiRouter(): Router {
                 lowerErr.includes('rate limit')
               ) {
                 sawRateLimit = true;
+                rateLimitedKeyIndices.add(keyIdx);
                 advanceToNextKey = true;
                 break;
               }
 
               if (upstream.status === 400 && cfgIdx < attemptConfigs.length - 1) {
                 continue;
+              }
+
+              if (upstream.status === 413) {
+                rateLimitedKeyIndices.add(keyIdx);
+                advanceToNextKey = true;
+                break;
               }
 
               if (
@@ -1122,7 +800,8 @@ export function createGeminiRouter(): Router {
                 break;
               }
 
-              advanceToNextModel = true;
+              rateLimitedKeyIndices.add(keyIdx);
+              advanceToNextKey = true;
               break;
             } catch (fetchErr) {
               const isAbortTimeout =
@@ -1136,7 +815,8 @@ export function createGeminiRouter(): Router {
                 : fetchErr instanceof Error
                 ? fetchErr.message
                 : String(fetchErr);
-              advanceToNextModel = true;
+              rateLimitedKeyIndices.add(keyIdx);
+              advanceToNextKey = true;
               break;
             } finally {
               clearTimeout(timeoutHandle);
@@ -1144,7 +824,12 @@ export function createGeminiRouter(): Router {
           }
 
           if (deadKeyIndices.size >= orderedKeys.length) {
-            res.status(403).json({ error: lastErrorText, rateLimits: lastRateLimits });
+            res.status(403).json({
+              error: lastErrorText,
+              upstreamStatus: lastStatus,
+              rateLimited: false,
+              rateLimits: lastRateLimits,
+            });
             return;
           }
           if (advanceToNextKey) {
@@ -1161,7 +846,12 @@ export function createGeminiRouter(): Router {
         : lastStatus >= 400 && lastStatus < 600
         ? lastStatus
         : 500;
-      res.status(finalStatus).json({ error: lastErrorText, rateLimits: lastRateLimits });
+      res.status(finalStatus).json({
+        error: lastErrorText,
+        upstreamStatus: finalStatus,
+        rateLimited: sawRateLimit,
+        rateLimits: lastRateLimits,
+      });
     } catch (err: unknown) {
       res.status(500).json({
         error: err instanceof Error ? err.message : String(err),
@@ -1170,7 +860,7 @@ export function createGeminiRouter(): Router {
   });
 
   // ============================================================================
-  // Live API Key Pool Verification (Gemini + Groq + GitHub Models)
+  // Live API Key Pool Verification (Gemini + Groq — Split-Bucket 2-Platform)
   // ============================================================================
 
   router.post('/api/quota/verify-keys', async (req: Request, res: Response) => {
@@ -1180,16 +870,12 @@ export function createGeminiRouter(): Router {
         geminiApiKeyPool,
         groqApiKey,
         groqApiKeyPool,
-        githubApiKey,
-        githubApiKeyPool,
         probeFreeTier = true,
       } = req.body as {
         geminiApiKey?: string;
         geminiApiKeyPool?: string[];
         groqApiKey?: string;
         groqApiKeyPool?: string[];
-        githubApiKey?: string;
-        githubApiKeyPool?: string[];
         probeFreeTier?: boolean;
       };
 
@@ -1213,15 +899,16 @@ export function createGeminiRouter(): Router {
         rateLimits?: ReturnType<typeof extractGroqLiveRateLimits>;
       };
 
-      const TRACKED_GEMINI_QUALITY_MODELS: readonly string[] = GEMINI_QUALITY_TRANSLATE_MODELS;
+      const TRACKED_GEMINI_MODELS: readonly string[] = [
+        ...GEMINI_QUALITY_TRANSLATE_MODELS,
+        ...GEMINI_VISION_OCR_MODELS,
+      ];
 
       const result: {
         gemini?: KeyVerifyItem;
         groq?: KeyVerifyItem;
-        github?: KeyVerifyItem;
         geminiPool?: KeyVerifyItem[];
         groqPool?: KeyVerifyItem[];
-        githubPool?: KeyVerifyItem[];
       } = {};
 
       const probeGeminiModel = async (
@@ -1321,7 +1008,7 @@ export function createGeminiRouter(): Router {
                 )
                 .map((m) => m.name!.replace(/^models\//i, '').trim())
             );
-            availableQualityModels = TRACKED_GEMINI_QUALITY_MODELS.filter((id) =>
+            availableQualityModels = TRACKED_GEMINI_MODELS.filter((id) =>
               liveGenerateContentIds.has(id)
             );
           } catch {
@@ -1377,7 +1064,7 @@ export function createGeminiRouter(): Router {
           }
 
           const liteModel =
-            GEMINI_QUALITY_TRANSLATE_MODELS[GEMINI_QUALITY_TRANSLATE_MODELS.length - 1] ||
+            GEMINI_VISION_OCR_MODELS[GEMINI_VISION_OCR_MODELS.length - 1] ||
             'gemini-3.5-flash-lite';
           const fProbe = await probeGeminiModel(client, liteModel);
           modelStatuses[liteModel] = fProbe.status;
@@ -1502,21 +1189,28 @@ export function createGeminiRouter(): Router {
           if (qResp.ok) {
             clearServerKeyHealth('groq', keyFp);
             let whisperReady = true;
+            let qwenVisionReady = false;
             try {
               const qData = (await qResp.json()) as { data?: Array<{ id?: string }> };
               const ids = new Set((qData.data || []).map((m) => m.id || ''));
               whisperReady = ids.has('whisper-large-v3') || ids.has('whisper-large-v3-turbo');
+              qwenVisionReady = GROQ_VISION_FREE_MODELS.some((vm) => ids.has(vm));
             } catch {
               // ignore parse error
             }
+            const detailLabel = whisperReady
+              ? qwenVisionReady
+                ? 'Free Tier ✓ · Whisper v3 + Qwen 3.8 Vision/Text အသင့်'
+                : 'Free Tier ✓ · Whisper v3 + Free Text အသင့်'
+              : 'Free Tier ✓ · Models OK';
             return {
               keyIndex,
               status: 'ready',
               freeTierEligible: true,
-              freeTierDetail: whisperReady
-                ? 'Free Tier ✓ · Whisper v3 + Turbo အသင့်'
-                : 'Free Tier ✓ · Models OK',
-              message: 'Groq API Key မှန်ကန်ပြီး Free Tier Whisper အသင့်ဖြစ်နေပါသည်။',
+              freeTierDetail: detailLabel,
+              message: qwenVisionReady
+                ? 'Groq API Key မှန်ကန်ပြီး Whisper STT + Qwen 3.8 Vision Fallback အသင့်ဖြစ်နေပါသည်။'
+                : 'Groq API Key မှန်ကန်ပြီး Free Tier Whisper အသင့်ဖြစ်နေပါသည်။',
               rateLimits,
             };
           }
@@ -1556,95 +1250,8 @@ export function createGeminiRouter(): Router {
         }
       };
 
-      const verifySingleGitHub = async (
-        key: string,
-        keyIndex: number
-      ): Promise<KeyVerifyItem> => {
-        const keyFp = getProviderKeyFingerprint('github', key);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 12_000);
-        try {
-          // 1-token live probe verifies both token validity AND Account Permission: Models = Read-only
-          const gResp = await fetch('https://models.github.ai/inference/chat/completions', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${key}`,
-              'Content-Type': 'application/json',
-              Accept: 'application/vnd.github+json',
-              'X-GitHub-Api-Version': '2022-11-28',
-            },
-            body: JSON.stringify({
-              model: 'openai/gpt-4.1-mini',
-              messages: [{ role: 'user', content: 'ok' }],
-              max_tokens: 1,
-            }),
-            signal: controller.signal,
-          });
-          const rateLimits = extractGroqLiveRateLimits(gResp.headers);
-
-          if (gResp.ok) {
-            clearServerKeyHealth('github', keyFp);
-            return {
-              keyIndex,
-              status: 'ready',
-              freeTierEligible: true,
-              freeTierDetail: 'Free Tier · gpt-4.1-mini (150 RPD) + gpt-4.1 (50 RPD) ✓',
-              message:
-                'GitHub Models Token မှန်ကန်ပြီး Vision OCR (gpt-4.1-mini → gpt-4.1) အသင့်ဖြစ်နေပါသည်။',
-              rateLimits,
-            };
-          }
-          if (gResp.status === 429) {
-            return {
-              keyIndex,
-              status: 'cooldown_429',
-              freeTierEligible: true,
-              freeTierDetail: 'HTTP 429 Rate Limit ထိနေသည်',
-              message: 'GitHub Models HTTP 429 Rate Limit ထိနေပါသည်။',
-              rateLimits,
-            };
-          }
-          if (gResp.status === 401) {
-            markServerKeyDead('github', keyFp);
-            return {
-              keyIndex,
-              status: 'invalid_key',
-              freeTierEligible: false,
-              freeTierDetail: 'Token မမှန်ပါ သို့မဟုတ် သက်တမ်းကုန်နေသည် (HTTP 401)',
-              message: 'GitHub Token မမှန်ပါ သို့မဟုတ် သက်တမ်းကုန်နေပါသည် (HTTP 401)။',
-            };
-          }
-          if (gResp.status === 403) {
-            markServerKeyDead('github', keyFp);
-            return {
-              keyIndex,
-              status: 'invalid_key',
-              freeTierEligible: false,
-              freeTierDetail: 'Models: Read-only ခွင့်ပြုချက် မပါသေးပါ (HTTP 403)',
-              message:
-                'GitHub Token တွင် Account Permissions → Models (Read-only) ခွင့်ပြုချက် မပါသေးပါ (HTTP 403)။',
-            };
-          }
-          const rawErr = (await gResp.text().catch(() => '')).trim().slice(0, 180);
-          return {
-            keyIndex,
-            status: 'error',
-            message: rawErr ? `GitHub Models HTTP ${gResp.status}: ${rawErr}` : `GitHub Models HTTP ${gResp.status}`,
-          };
-        } catch (err) {
-          return {
-            keyIndex,
-            status: 'error',
-            message: err instanceof Error ? err.message : String(err),
-          };
-        } finally {
-          clearTimeout(timer);
-        }
-      };
-
       const geminiKeys = buildOrderedApiKeys(geminiApiKey, geminiApiKeyPool, 20);
       const groqKeys = buildOrderedApiKeys(groqApiKey, groqApiKeyPool, 20);
-      const githubKeys = buildOrderedApiKeys(githubApiKey, githubApiKeyPool, 20);
 
       // Gentle sequential verification with 350ms spacing per provider to prevent burst 429s
       const runGentleVerifyPool = async (
@@ -1662,10 +1269,9 @@ export function createGeminiRouter(): Router {
         return items;
       };
 
-      const [geminiResults, groqResults, githubResults] = await Promise.all([
+      const [geminiResults, groqResults] = await Promise.all([
         runGentleVerifyPool(geminiKeys, verifySingleGemini, 350),
         runGentleVerifyPool(groqKeys, verifySingleGroq, 350),
-        runGentleVerifyPool(githubKeys, verifySingleGitHub, 350),
       ]);
 
       if (geminiResults.length > 0) {
@@ -1675,10 +1281,6 @@ export function createGeminiRouter(): Router {
       if (groqResults.length > 0) {
         result.groqPool = groqResults;
         result.groq = groqResults[0];
-      }
-      if (githubResults.length > 0) {
-        result.githubPool = githubResults;
-        result.github = githubResults[0];
       }
 
       res.json(result);
@@ -1699,6 +1301,7 @@ export function createGeminiRouter(): Router {
         geminiApiKeyPool,
         pinnedApiKey,
         timeoutMs,
+        maxModelAttempts,
       } = req.body as {
         model?: string;
         promptText?: string;
@@ -1707,6 +1310,7 @@ export function createGeminiRouter(): Router {
         geminiApiKeyPool?: string[];
         pinnedApiKey?: string;
         timeoutMs?: number;
+        maxModelAttempts?: number;
       };
 
       if (!promptText || typeof promptText !== 'string' || !promptText.trim()) {
@@ -1723,11 +1327,18 @@ export function createGeminiRouter(): Router {
 
       const mimeType = `image/${imgMatch[1] === 'jpg' ? 'jpeg' : imgMatch[1]}`;
       const base64Data = imgMatch[2];
-      const selectedModel = resolveSupportedModel(model);
+      const requestedClean = typeof model === 'string' ? model.trim() : '';
+      const selectedModel = (GEMINI_VISION_OCR_MODELS as readonly string[]).includes(requestedClean)
+        ? requestedClean
+        : GEMINI_VISION_OCR_MODELS[0];
       const safeTimeoutMs =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
           ? Math.max(5000, Math.min(55_000, Math.round(timeoutMs)))
           : 50_000;
+      const safeMaxModels =
+        typeof maxModelAttempts === 'number' && Number.isFinite(maxModelAttempts)
+          ? Math.max(1, Math.min(GEMINI_VISION_OCR_MODELS.length, Math.round(maxModelAttempts)))
+          : GEMINI_VISION_OCR_MODELS.length;
 
       const visionSchema = {
         type: Type.OBJECT,
@@ -1774,7 +1385,9 @@ export function createGeminiRouter(): Router {
         geminiApiKeyPool,
         {
           pinnedApiKey,
+          modelChain: GEMINI_VISION_OCR_MODELS,
           timeoutMs: safeTimeoutMs,
+          maxModelAttempts: safeMaxModels,
           thinkingMode: 'none',
         }
       );

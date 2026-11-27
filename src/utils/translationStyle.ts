@@ -86,7 +86,6 @@ export function applyTranslationStylePreset(
 export function getTotalConfiguredApiKeys(settings: AppSettings): {
   geminiCount: number;
   groqCount: number;
-  githubCount: number;
   totalCount: number;
   hasPrimaryKey: boolean;
 } {
@@ -98,20 +97,14 @@ export function getTotalConfiguredApiKeys(settings: AppSettings): {
     ...(settings.groqApiKey?.trim() ? [settings.groqApiKey.trim()] : []),
     ...(settings.groqApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
   ]);
-  const githubSet = new Set([
-    ...(settings.githubApiKey?.trim() ? [settings.githubApiKey.trim()] : []),
-    ...(settings.githubApiKeyPool || []).map((k) => k.trim()).filter(Boolean),
-  ]);
 
   const geminiCount = geminiSet.size;
   const groqCount = groqSet.size;
-  const githubCount = githubSet.size;
 
   return {
     geminiCount,
     groqCount,
-    githubCount,
-    totalCount: geminiCount + groqCount + githubCount,
+    totalCount: geminiCount + groqCount,
     hasPrimaryKey: geminiCount > 0 || groqCount > 0,
   };
 }

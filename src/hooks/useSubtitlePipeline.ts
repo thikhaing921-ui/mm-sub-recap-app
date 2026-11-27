@@ -817,7 +817,7 @@ export function useSubtitlePipeline({
 
           // SLICE 3 MASTER CACHE HIT — STAGE 2B (UNIFIED VISION OCR & SCENE LOG):
           // On a fresh Generate run (`!resumeMode`), only reuse cache if it actually contains >0 OCR segments
-          // (prevents an old empty scan from permanently locking out GitHub Vision OCR).
+          // (prevents an old empty scan from permanently locking out Vision OCR).
           const cachedOcrSegs = masterAnalysisCache?.visualOcrSegments || [];
           if (
             currentFingerprint &&
@@ -831,7 +831,7 @@ export function useSubtitlePipeline({
             }
             appendLog(
               'Stage 2B',
-              `Reusing cached 1-Pass Unified Master Vision (${cachedCaptions.length} spatial caption(s) + English scene log from MasterAnalysisCache — 0 GitHub Models Vision API calls).`,
+              `Reusing cached 1-Pass Unified Master Vision (${cachedCaptions.length} spatial caption(s) + English scene log from MasterAnalysisCache — 0 Vision API calls).`,
               'success'
             );
             stage2BPct = 100;
@@ -848,7 +848,7 @@ export function useSubtitlePipeline({
                 contactSheetsCount: 0,
                 succeededSheets: 0,
                 failedSheets: 0,
-                providerUsed: 'github',
+                providerUsed: 'gemini',
                 modelsUsed: ['cached_master_analysis'],
               },
               fromMasterCache: true,
@@ -917,11 +917,10 @@ export function useSubtitlePipeline({
                 intervalSec: 1.1,
                 concurrency: visionConcurrency,
                 interBatchDelaySeconds: Math.min(12, settings.chunkCooldownSeconds ?? 6),
-                geminiModel: settings.geminiModel,
-                githubApiKey: settings.githubApiKey,
-                githubApiKeyPool: settings.githubApiKeyPool,
                 geminiApiKey: settings.geminiApiKey,
                 geminiApiKeyPool: settings.geminiApiKeyPool,
+                groqApiKey: settings.groqApiKey,
+                groqApiKeyPool: settings.groqApiKeyPool,
                 existingCaptions: resumeExistingCaptions,
                 existingSceneLog: resumeExistingSceneLog,
                 onSheetCompleted: (partial) => {
@@ -953,7 +952,7 @@ export function useSubtitlePipeline({
                 onLog: (msg, lvl) => appendLog('Stage 2B', msg, lvl),
                 onProgress: (ocrPct, subText) => {
                   stage2BPct = Math.max(5, Math.round(ocrPct));
-                  stage2BSubText = subText || `6-Panel Streaming Vision: ${ocrPct}%`;
+                  stage2BSubText = subText || `4-Panel Streaming Vision: ${ocrPct}%`;
                   emitStage2Progress();
                 },
               }
@@ -984,7 +983,7 @@ export function useSubtitlePipeline({
                     contactSheetsCount: 0,
                     succeededSheets: 0,
                     failedSheets: 0,
-                    providerUsed: 'github',
+                    providerUsed: 'gemini',
                     modelsUsed: ['cached_master_analysis'],
                   },
                 };
@@ -1211,13 +1210,11 @@ export function useSubtitlePipeline({
               if (!visionStageResult.fromMasterCache && visionStageResult.completed) {
                 const providerLabel =
                   ocrResult.providerUsed === 'groq'
-                    ? 'Groq Vision'
-                    : ocrResult.providerUsed === 'github'
-                    ? 'GitHub Models Vision'
+                    ? 'Groq Qwen Vision'
                     : ocrResult.providerUsed === 'gemini'
                     ? 'Gemini Vision'
                     : ocrResult.providerUsed === 'mixed'
-                    ? 'Multi-Provider Vision'
+                    ? 'Gemini + Groq Vision'
                     : 'None';
                 const modelsLabel =
                   ocrResult.modelsUsed.length > 0 ? ocrResult.modelsUsed.join(', ') : 'n/a';
@@ -2686,11 +2683,10 @@ export function useSubtitlePipeline({
           intervalSec: 1.1,
           concurrency: visionConcurrency,
           interBatchDelaySeconds: Math.min(12, settings.chunkCooldownSeconds ?? 6),
-          geminiModel: settings.geminiModel,
-          githubApiKey: settings.githubApiKey,
-          githubApiKeyPool: settings.githubApiKeyPool,
           geminiApiKey: settings.geminiApiKey,
           geminiApiKeyPool: settings.geminiApiKeyPool,
+          groqApiKey: settings.groqApiKey,
+          groqApiKeyPool: settings.groqApiKeyPool,
           onSheetCompleted: (partial) => {
             if (visionFingerprint && onUpdateMasterCache) {
               onUpdateMasterCache(
