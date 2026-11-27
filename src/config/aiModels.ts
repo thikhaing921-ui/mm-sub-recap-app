@@ -56,7 +56,7 @@ export function resolveSupportedGeminiModel(requestedModel?: string): GeminiMode
   if ((ALL_GEMINI_MODELS as readonly string[]).includes(clean)) {
     return clean as GeminiModelOption;
   }
-  return GEMINI_TRANSLATE_PRIMARY_MODEL;
+  return GEMINI_VISION_OCR_MODELS[0];
 }
 
 export function resolveSupportedGeminiTranslationModel(requestedModel?: string): GeminiModelOption {

@@ -71,8 +71,6 @@ export const STORAGE_KEYS = {
   GROQ_KEY_POOL: 'groq_api_key_pool_v1',
   GEMINI_KEY: 'gemini_api_key',
   GEMINI_KEY_POOL: 'gemini_api_key_pool_v1',
-  GITHUB_KEY: 'github_models_api_key',
-  GITHUB_KEY_POOL: 'github_models_api_key_pool_v1',
   PROVIDER_ROUTING_MODE: 'subtitle_provider_routing_mode_v1',
   GENRE: 'subtitle_translation_genre',
   SLANG_MODE: 'subtitle_slang_mode',
@@ -191,14 +189,16 @@ function parsePoolJson(raw: string | null): string[] {
 }
 
 function loadInitialSettings(): AppSettings {
+  try {
+    localStorage.removeItem('github_models_api_key');
+    localStorage.removeItem('github_models_api_key_pool_v1');
+  } catch {
+    // ignore storage errors
+  }
   const groqApiKey = (localStorage.getItem(STORAGE_KEYS.GROQ_KEY) ?? '').trim();
   const groqApiKeyPool = parsePoolJson(localStorage.getItem(STORAGE_KEYS.GROQ_KEY_POOL));
   const geminiApiKey = (localStorage.getItem(STORAGE_KEYS.GEMINI_KEY) ?? '').trim();
   const geminiApiKeyPool = parsePoolJson(localStorage.getItem(STORAGE_KEYS.GEMINI_KEY_POOL));
-  const githubApiKey = (localStorage.getItem(STORAGE_KEYS.GITHUB_KEY) ?? '').trim();
-  const githubApiKeyPool = parsePoolJson(
-    localStorage.getItem(STORAGE_KEYS.GITHUB_KEY_POOL)
-  );
   const savedRoutingMode = localStorage.getItem(
     STORAGE_KEYS.PROVIDER_ROUTING_MODE
   ) as ProviderRoutingMode | null;
@@ -330,10 +330,8 @@ function loadInitialSettings(): AppSettings {
     geminiApiKeyPool: Array.from(
       new Set([...(geminiApiKey ? [geminiApiKey] : []), ...geminiApiKeyPool])
     ),
-    githubApiKey,
-    githubApiKeyPool: Array.from(
-      new Set([...(githubApiKey ? [githubApiKey] : []), ...githubApiKeyPool])
-    ),
+    githubApiKey: '',
+    githubApiKeyPool: [],
     providerRoutingMode,
     genre: resolvedInitialGenre,
     slangMode: resolvedInitialSlang,
@@ -365,11 +363,6 @@ function persistAppSettingsToLocalStorage(s: AppSettings): void {
     localStorage.setItem(
       STORAGE_KEYS.GEMINI_KEY_POOL,
       JSON.stringify(s.geminiApiKeyPool || [])
-    );
-    localStorage.setItem(STORAGE_KEYS.GITHUB_KEY, s.githubApiKey || '');
-    localStorage.setItem(
-      STORAGE_KEYS.GITHUB_KEY_POOL,
-      JSON.stringify(s.githubApiKeyPool || [])
     );
     localStorage.setItem(
       STORAGE_KEYS.PROVIDER_ROUTING_MODE,
@@ -627,6 +620,24 @@ export function useWorkspacePersistence() {
   const [hasHydratedProjects, setHasHydratedProjects] = useState<boolean>(false);
   const skipNextAutoSaveRef = useRef<boolean>(false);
   const binaryLoadSeqRef = useRef<number>(0);
+  const activeProjectIdRef = useRef(activeProjectId);
+  const workspaceAutoSaveTimerRef = useRef<number | null>(null);
+  const projectSnapshotAutoSaveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
+
+  const cancelPendingAutoSaveTimers = useCallback(() => {
+    if (workspaceAutoSaveTimerRef.current != null) {
+      window.clearTimeout(workspaceAutoSaveTimerRef.current);
+      workspaceAutoSaveTimerRef.current = null;
+    }
+    if (projectSnapshotAutoSaveTimerRef.current != null) {
+      window.clearTimeout(projectSnapshotAutoSaveTimerRef.current);
+      projectSnapshotAutoSaveTimerRef.current = null;
+    }
+  }, []);
 
   const [platformLayout, setPlatformLayout] = useState<PlatformLayoutMode>(() => {
     const saved = localStorage.getItem(STORAGE_KEYS.PLATFORM_LAYOUT);
@@ -931,17 +942,30 @@ export function useWorkspacePersistence() {
     }
 
     setAutoSaveStatus('saving');
+    const pid = activeProjectId;
     const timer = window.setTimeout(() => {
+      if (activeProjectIdRef.current !== pid) {
+        return;
+      }
       const snapshot = buildCurrentProjectSnapshot({ updatedAt: Date.now() });
       void saveProjectSnapshot(snapshot).then(async () => {
+        if (activeProjectIdRef.current !== pid) {
+          return;
+        }
         const list = await listProjects();
         setSavedProjects(list);
         setAutoSaveStatus('saved');
       });
     }, 650);
+    projectSnapshotAutoSaveTimerRef.current = timer;
 
-    return () => window.clearTimeout(timer);
-  }, [hasHydratedProjects, buildCurrentProjectSnapshot]);
+    return () => {
+      window.clearTimeout(timer);
+      if (projectSnapshotAutoSaveTimerRef.current === timer) {
+        projectSnapshotAutoSaveTimerRef.current = null;
+      }
+    };
+  }, [hasHydratedProjects, buildCurrentProjectSnapshot, activeProjectId]);
 
   // Strict runtime guard: if any legacy demo/sample segment ever enters `segments`, strip it immediately
   useEffect(() => {
@@ -954,8 +978,12 @@ export function useWorkspacePersistence() {
   // Debounced async persistence of heavy workspace state to IndexedDB `workspace_store` (650ms)
   useEffect(() => {
     if (!hasHydratedProjects) return;
+    const pid = activeProjectId;
     const timer = window.setTimeout(() => {
-      void saveWorkspaceToIDB(activeProjectId, {
+      if (activeProjectIdRef.current !== pid) {
+        return;
+      }
+      void saveWorkspaceToIDB(pid, {
         baseFileName,
         segments: filterOutDemoSegments(segments),
         recapSyncedSegments: filterOutDemoSegments(recapSyncedSegments),
@@ -967,8 +995,14 @@ export function useWorkspacePersistence() {
         checkpoint,
       });
     }, 650);
+    workspaceAutoSaveTimerRef.current = timer;
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      if (workspaceAutoSaveTimerRef.current === timer) {
+        workspaceAutoSaveTimerRef.current = null;
+      }
+    };
   }, [
     hasHydratedProjects,
     activeProjectId,
@@ -1249,13 +1283,6 @@ export function useWorkspacePersistence() {
         ...(newSettings.geminiApiKeyPool || []),
       ])
     ).filter(Boolean);
-    const mergedGitHubPool = Array.from(
-      new Set([
-        ...(newSettings.githubApiKey?.trim() ? [newSettings.githubApiKey.trim()] : []),
-        ...(newSettings.githubApiKeyPool || []),
-      ])
-    ).filter(Boolean);
-
     const normalizedSttEngine: SttEngineMode =
       newSettings.sttEngine === 'groq_only'
         ? 'groq_only'
@@ -1287,8 +1314,8 @@ export function useWorkspacePersistence() {
       groqApiKeyPool: mergedGroqPool,
       geminiApiKey: (newSettings.geminiApiKey || '').trim(),
       geminiApiKeyPool: mergedGeminiPool,
-      githubApiKey: (newSettings.githubApiKey || '').trim(),
-      githubApiKeyPool: mergedGitHubPool,
+      githubApiKey: '',
+      githubApiKeyPool: [],
       providerRoutingMode: normalizedRoutingMode,
       chunkCooldownSeconds: Math.max(
         0,
@@ -1325,8 +1352,8 @@ export function useWorkspacePersistence() {
       localStorage.removeItem(STORAGE_KEYS.GROQ_KEY_POOL);
       localStorage.removeItem(STORAGE_KEYS.GEMINI_KEY);
       localStorage.removeItem(STORAGE_KEYS.GEMINI_KEY_POOL);
-      localStorage.removeItem(STORAGE_KEYS.GITHUB_KEY);
-      localStorage.removeItem(STORAGE_KEYS.GITHUB_KEY_POOL);
+      localStorage.removeItem('github_models_api_key');
+      localStorage.removeItem('github_models_api_key_pool_v1');
     } catch {
       // ignore storage errors
     }
@@ -1470,6 +1497,7 @@ export function useWorkspacePersistence() {
       resolvedGlossaryId?: string,
       workspaceState?: PersistedWorkspaceState | null
     ) => {
+      cancelPendingAutoSaveTimers();
       skipNextAutoSaveRef.current = true;
       setActiveProjectId(target.id);
       setActiveProjectName(target.name);
@@ -1534,7 +1562,7 @@ export function useWorkspacePersistence() {
       );
       setAutoSaveStatus('saved');
     },
-    [restoreProjectBinaryFromIDB, seriesProfiles, settings.uiLanguage]
+    [cancelPendingAutoSaveTimers, restoreProjectBinaryFromIDB, seriesProfiles, settings.uiLanguage]
   );
 
   const flushCurrentWorkspaceToIDB = useCallback(async () => {
@@ -1574,6 +1602,7 @@ export function useWorkspacePersistence() {
     // 1. Flush-save the current active project (snapshot + workspace) before creating a fresh one;
     // NEVER wipe other projects' media/chunks in IndexedDB!
     await flushCurrentWorkspaceToIDB();
+    cancelPendingAutoSaveTimers();
 
     const defaultNextNum = String(savedProjects.length + 1).padStart(2, '0');
     const finalName = rawName.trim() || `Episode ${defaultNextNum}`;
@@ -1640,6 +1669,7 @@ export function useWorkspacePersistence() {
     if (projectId === activeProjectId) return true;
     // Flush-save current project & workspace first so no edits are ever lost
     await flushCurrentWorkspaceToIDB();
+    cancelPendingAutoSaveTimers();
 
     const [target, targetWorkspace] = await Promise.all([
       loadProjectSnapshot(projectId),
@@ -1732,6 +1762,7 @@ export function useWorkspacePersistence() {
 
       // Flush-save current workspace before loading the imported project
       await flushCurrentWorkspaceToIDB();
+      cancelPendingAutoSaveTimers();
 
       let resolvedGlossaryId = parsedProject.activeGlossaryId;
       if (glossaryProfile) {

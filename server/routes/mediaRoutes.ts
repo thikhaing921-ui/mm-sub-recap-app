@@ -700,25 +700,31 @@ export function createMediaRouter(port: number): Router {
 
   router.post('/api/media/inspect-url', async (req: Request, res: Response) => {
     const { jobDir } = createTempJobDir('inspect');
+    const { url, cookiesText, bilibiliSessdata, cookiesFromBrowser } = req.body as {
+      url?: string;
+      cookiesText?: string;
+      bilibiliSessdata?: string;
+      cookiesFromBrowser?: string;
+    };
+
+    const safeUrl = validateSafeRemoteMediaUrl(url || '');
+    if (!safeUrl) {
+      try {
+        fs.rmSync(jobDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+      res.status(400).json({
+        error: 'Please enter a valid public HTTP/HTTPS media URL.',
+      });
+      return;
+    }
 
     try {
-      const { url, cookiesText, bilibiliSessdata, cookiesFromBrowser } = req.body as {
-        url?: string;
-        cookiesText?: string;
-        bilibiliSessdata?: string;
-        cookiesFromBrowser?: string;
-      };
-
-      const targetUrl = (url || '').trim();
-      if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
-        res.status(400).json({ error: 'Valid http/https video URL is required.' });
-        return;
-      }
-
       // Check if direct .mp4/.webm/.mp3/.srt link
-      if (/\.(mp4|mov|webm|mkv|mp3|wav|m4a|srt)(\?.*)?$/i.test(targetUrl)) {
+      if (/\.(mp4|mov|webm|mkv|mp3|wav|m4a|srt)(\?.*)?$/i.test(safeUrl)) {
         const cleanName = decodeURIComponent(
-          targetUrl.split('?')[0].split('/').pop() || 'remote_media.mp4'
+          safeUrl.split('?')[0].split('/').pop() || 'remote_media.mp4'
         );
         res.json({
           title: cleanName,
@@ -731,10 +737,10 @@ export function createMediaRouter(port: number): Router {
       }
 
       // Fast-path for Bilibili URLs via official Bilibili API
-      if (isBilibiliUrl(targetUrl)) {
+      if (isBilibiliUrl(safeUrl)) {
         try {
           const cookieHeader = buildBilibiliCookieHeader(cookiesText, bilibiliSessdata);
-          const biliMeta = await resolveBilibiliMetadata(targetUrl, cookieHeader);
+          const biliMeta = await resolveBilibiliMetadata(safeUrl, cookieHeader);
           const availableSubtitles = biliMeta.subtitles.map((s) => ({
             lang: s.lan || 'zh',
             label: `${s.lan_doc || s.lan || 'Subtitle'} (${
@@ -757,12 +763,12 @@ export function createMediaRouter(port: number): Router {
         }
       }
 
-      const cookieFile = writeNetscapeCookiesFile(jobDir, cookiesText, bilibiliSessdata, targetUrl);
+      const cookieFile = writeNetscapeCookiesFile(jobDir, cookiesText, bilibiliSessdata, safeUrl);
       const validBrowserSource = sanitizeBrowserCookieSource(cookiesFromBrowser);
 
       // Instant ~150ms fast-path for YouTube URLs in Hybrid Device-IP Mode when neither cookies.txt nor --cookies-from-browser is provided
-      if (isYouTubeUrl(targetUrl) && !cookieFile && !validBrowserSource) {
-        const ytOembed = await fetchYouTubeOEmbedMeta(targetUrl);
+      if (isYouTubeUrl(safeUrl) && !cookieFile && !validBrowserSource) {
+        const ytOembed = await fetchYouTubeOEmbedMeta(safeUrl);
         if (ytOembed) {
           res.json({
             title: ytOembed.title,
@@ -788,7 +794,7 @@ export function createMediaRouter(port: number): Router {
         '--socket-timeout',
         '20',
         ...jsArgs,
-        ...(isYouTubeUrl(targetUrl)
+        ...(isYouTubeUrl(safeUrl)
           ? ['--extractor-args', 'youtube:player_client=web_safari,mweb,tv,web']
           : []),
       ];
@@ -798,7 +804,7 @@ export function createMediaRouter(port: number): Router {
         try {
           const resBrowser = await execFileAsync(
             ytDlp,
-            [...baseInspectArgs, '--cookies-from-browser', validBrowserSource, targetUrl],
+            [...baseInspectArgs, '--cookies-from-browser', validBrowserSource, safeUrl],
             { timeout: 45000, maxBuffer: 25 * 1024 * 1024 }
           );
           stdout = resBrowser.stdout;
@@ -810,7 +816,7 @@ export function createMediaRouter(port: number): Router {
       if (!stdout) {
         const resFallback = await execFileAsync(
           ytDlp,
-          [...baseInspectArgs, ...(cookieFile ? ['--cookies', cookieFile] : []), targetUrl],
+          [...baseInspectArgs, ...(cookieFile ? ['--cookies', cookieFile] : []), safeUrl],
           { timeout: 45000, maxBuffer: 25 * 1024 * 1024 }
         );
         stdout = resFallback.stdout;
@@ -863,13 +869,12 @@ export function createMediaRouter(port: number): Router {
         extractor: info.extractor_key || info.extractor || 'yt-dlp',
         isDirectMedia: false,
         availableSubtitles,
-        youtubeVideoId: extractYouTubeVideoId(targetUrl) || undefined,
+        youtubeVideoId: extractYouTubeVideoId(safeUrl) || undefined,
         requiresHybridDeviceIp: false,
       });
     } catch (err: unknown) {
-      const targetUrl = String((req.body as { url?: string })?.url || '').trim();
-      if (isYouTubeUrl(targetUrl)) {
-        const ytOembed = await fetchYouTubeOEmbedMeta(targetUrl);
+      if (isYouTubeUrl(safeUrl)) {
+        const ytOembed = await fetchYouTubeOEmbedMeta(safeUrl);
         if (ytOembed) {
           res.json({
             title: ytOembed.title,
@@ -902,36 +907,42 @@ export function createMediaRouter(port: number): Router {
 
   router.post('/api/media/fetch-url', async (req: Request, res: Response) => {
     const { jobId, jobDir } = createTempJobDir('job');
+    const {
+      url,
+      fetchMode = 'smart_auto',
+      preferredResolution = '720p',
+      cookiesText,
+      bilibiliSessdata,
+      cookiesFromBrowser,
+    } = req.body as {
+      url?: string;
+      fetchMode?: 'smart_auto' | 'subtitles_only' | 'audio_only' | 'full_video';
+      preferredResolution?: '1080p' | '720p' | '480p';
+      cookiesText?: string;
+      bilibiliSessdata?: string;
+      cookiesFromBrowser?: string;
+    };
+
+    const safeUrl = validateSafeRemoteMediaUrl(url || '');
+    if (!safeUrl) {
+      try {
+        fs.rmSync(jobDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      res.status(400).json({
+        error: 'Please enter a valid public HTTP/HTTPS media URL.',
+      });
+      return;
+    }
 
     try {
-      const {
-        url,
-        fetchMode = 'smart_auto',
-        preferredResolution = '720p',
-        cookiesText,
-        bilibiliSessdata,
-        cookiesFromBrowser,
-      } = req.body as {
-        url?: string;
-        fetchMode?: 'smart_auto' | 'subtitles_only' | 'audio_only' | 'full_video';
-        preferredResolution?: '1080p' | '720p' | '480p';
-        cookiesText?: string;
-        bilibiliSessdata?: string;
-        cookiesFromBrowser?: string;
-      };
-
-      const targetUrl = (url || '').trim();
-      if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
-        res.status(400).json({ error: 'Valid http/https URL is required.' });
-        return;
-      }
-
       // ======================================================================
       // Bilibili Native Akamai CDN Pipeline (Bypasses HTTP Error 567 completely)
       // ======================================================================
-      if (isBilibiliUrl(targetUrl)) {
+      if (isBilibiliUrl(safeUrl)) {
         const cookieHeader = buildBilibiliCookieHeader(cookiesText, bilibiliSessdata);
-        const biliMeta = await resolveBilibiliMetadata(targetUrl, cookieHeader);
+        const biliMeta = await resolveBilibiliMetadata(safeUrl, cookieHeader);
 
         let extractedSrtContent = '';
         let extractedSubLang = '';
@@ -1205,13 +1216,13 @@ export function createMediaRouter(port: number): Router {
       // Standard yt-dlp Pipeline (YouTube, TikTok, Direct MP4, 1000+ sites)
       // ======================================================================
       const ytDlp = await ensureYtDlpBinary();
-      const cookieFile = writeNetscapeCookiesFile(jobDir, cookiesText, bilibiliSessdata, targetUrl);
+      const cookieFile = writeNetscapeCookiesFile(jobDir, cookiesText, bilibiliSessdata, safeUrl);
       const validBrowserSource = sanitizeBrowserCookieSource(cookiesFromBrowser);
       const browserCookieArgs = validBrowserSource
         ? ['--cookies-from-browser', validBrowserSource]
         : [];
       const jsArgs = getYtDlpJsArgs();
-      const isYt = isYouTubeUrl(targetUrl);
+      const isYt = isYouTubeUrl(safeUrl);
 
       // 1. Get video title & basic info
       let videoTitle = 'remote_video';
@@ -1228,7 +1239,7 @@ export function createMediaRouter(port: number): Router {
             '20',
             ...jsArgs,
             ...browserCookieArgs,
-            targetUrl,
+            safeUrl,
           ]);
         }
         metaAttempts.push([
@@ -1242,7 +1253,7 @@ export function createMediaRouter(port: number): Router {
             ? ['--extractor-args', 'youtube:player_client=web_safari,mweb,tv,web']
             : []),
           ...(cookieFile ? ['--cookies', cookieFile] : []),
-          targetUrl,
+          safeUrl,
         ]);
 
         for (const mArgs of metaAttempts) {
@@ -1295,7 +1306,7 @@ export function createMediaRouter(port: number): Router {
             ...browserCookieArgs,
             '-o',
             subOutTemplate,
-            targetUrl,
+            safeUrl,
           ]);
         }
         subAttempts.push([
@@ -1315,7 +1326,7 @@ export function createMediaRouter(port: number): Router {
           ...(cookieFile ? ['--cookies', cookieFile] : []),
           '-o',
           subOutTemplate,
-          targetUrl,
+          safeUrl,
         ]);
 
         for (const sArgs of subAttempts) {
@@ -1442,7 +1453,7 @@ export function createMediaRouter(port: number): Router {
                 ...(strat.useCookies && cookieFile ? ['--cookies', cookieFile] : []),
                 '-o',
                 audioOutTemplate,
-                targetUrl,
+                safeUrl,
               ],
               { timeout: 300000, maxBuffer: 25 * 1024 * 1024 }
             );
@@ -1559,7 +1570,7 @@ export function createMediaRouter(port: number): Router {
               ...(strat.useCookies && cookieFile ? ['--cookies', cookieFile] : []),
               '-o',
               videoOutTemplate,
-              targetUrl,
+              safeUrl,
             ],
             { timeout: 600000, maxBuffer: 50 * 1024 * 1024 }
           );

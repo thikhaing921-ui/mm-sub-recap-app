@@ -11,13 +11,34 @@ import { createRecapRouter } from './server/routes/recapRoutes.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function resolveLocalhostCorsOrigin(origin: string | undefined): string | null {
+  if (!origin) return null;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+      return origin;
+    }
+  } catch {
+    // ignore invalid origin
+  }
+  return null;
+}
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
+  // Default loopback-only bind; set HOST=0.0.0.0 for LAN access (not recommended on untrusted networks).
+  const HOST = (process.env.HOST || '127.0.0.1').trim() || '127.0.0.1';
 
   // Enable CORS & Chrome Private Network Access on /api/* so Localhost Server / Companion Mode works cross-origin
   app.use('/api', (req: Request, res: Response, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const allowedOrigin = resolveLocalhostCorsOrigin(
+      typeof req.headers.origin === 'string' ? req.headers.origin : undefined
+    );
+    if (allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
@@ -83,8 +104,8 @@ async function startServer() {
 
   startTempMediaGarbageCollector();
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Server running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   });
 }
 

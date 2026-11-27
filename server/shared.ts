@@ -20,6 +20,7 @@ import {
   resolveSupportedGeminiModel,
   resolveSupportedGeminiTranslationModel,
 } from '../src/config/aiModels.ts';
+import { computeNextPacificMidnightOr12hExpiryMs } from '../src/utils/keyHealthStore.ts';
 
 export { detectNativeFfmpegCapabilities, ensurePadaukFontDir };
 
@@ -363,7 +364,6 @@ export type ServerQuotaProvider = 'gemini' | 'groq';
 
 const SERVER_RPM_WINDOW_MS = 60_000;
 const SERVER_DEAD_KEY_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
-const SERVER_RPD_EXHAUSTED_TTL_MS = 30 * 60 * 1000; // 30 minutes per (key, model)
 
 const serverRrCursor: Record<ServerQuotaProvider, number> = {
   gemini: 0,
@@ -499,9 +499,14 @@ export function markServerKeyModelDailyExhausted(
   provider: ServerQuotaProvider,
   keyFp: string,
   modelName: string,
-  ttlMs: number = SERVER_RPD_EXHAUSTED_TTL_MS
+  ttlMs?: number
 ): void {
-  serverKeyModelRpdUntil.set(`${provider}:${keyFp}:${modelName}`, Date.now() + ttlMs);
+  const now = Date.now();
+  const expiresAtMs =
+    typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0
+      ? now + ttlMs
+      : computeNextPacificMidnightOr12hExpiryMs(now);
+  serverKeyModelRpdUntil.set(`${provider}:${keyFp}:${modelName}`, expiresAtMs);
 }
 
 export function isServerKeyModelDailyExhausted(

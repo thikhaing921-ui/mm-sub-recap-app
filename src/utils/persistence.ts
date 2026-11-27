@@ -505,7 +505,10 @@ export async function loadMediaFileFromIDB(projectId?: string): Promise<File | n
           resolve(req.result as File);
           return;
         }
-        if (scopedKey !== LEGACY_MEDIA_KEY) {
+        const cleanProjectId = (projectId || '').trim();
+        const allowLegacyMediaFallback =
+          cleanProjectId === '' || cleanProjectId === 'default';
+        if (allowLegacyMediaFallback && scopedKey !== LEGACY_MEDIA_KEY) {
           const fallbackReq = store.get(LEGACY_MEDIA_KEY);
           fallbackReq.onsuccess = () => resolve((fallbackReq.result as File) || null);
           fallbackReq.onerror = () => reject(fallbackReq.error);

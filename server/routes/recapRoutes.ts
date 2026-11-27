@@ -55,6 +55,10 @@ import {
 } from '../services/edgeTtsService';
 
 const CHUNK_DURATION_SEC = 120; // 2-minute chunks
+const DEFAULT_RECAP_FFMPEG_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.RECAP_FFMPEG_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 900_000;
+})();
 const RECAP_DEBUG_LOG_PATH = path.join(os.tmpdir(), 'mm-subtitle-recap-debug.log');
 
 function appendRecapDebugLog(line: string): void {
@@ -2776,7 +2780,7 @@ async function runSingleFfmpegCommand(params: {
   timeoutMs?: number;
   isAborted: () => boolean;
 }): Promise<void> {
-  const { args, timeoutMs = 120_000, isAborted } = params;
+  const { args, timeoutMs = DEFAULT_RECAP_FFMPEG_TIMEOUT_MS, isAborted } = params;
 
   await new Promise<void>((resolve, reject) => {
     const finalArgs = args[0] === '-hide_banner' ? args : ['-hide_banner', ...args];
@@ -2808,7 +2812,7 @@ async function runSingleFfmpegCommand(params: {
       }
       reject(
         new Error(
-          `FFmpeg step timed out after ${Math.round(timeoutMs / 1000)}s.`
+          `FFmpeg step timed out after ${Math.round(timeoutMs / 1000)}s: ${stderrTail.slice(-1500)}`
         )
       );
     }, timeoutMs);
