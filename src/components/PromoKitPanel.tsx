@@ -1,6 +1,7 @@
 import React, { useCallback, useState } from 'react';
 import { Check, Copy, Loader2, Sparkles, Clock } from 'lucide-react';
 import type { PromoKitResult, UILanguage } from '../types/subtitle';
+import { CoverPhotoStudio } from './CoverPhotoStudio';
 
 function formatPromoTimestamp(sec: number): string {
   const total = Math.max(0, Math.floor(sec));
@@ -16,6 +17,10 @@ interface PromoKitPanelProps {
   canGenerate: boolean;
   onGenerate: () => void;
   onRegenerate: () => void;
+  mediaFile?: File | null;
+  projectTitle?: string;
+  getPreviewCurrentTime?: () => number;
+  onSeekPreview?: (sec: number) => void;
 }
 
 function CopyRow(props: {
@@ -81,6 +86,10 @@ export const PromoKitPanel: React.FC<PromoKitPanelProps> = ({
   canGenerate,
   onGenerate,
   onRegenerate,
+  mediaFile = null,
+  projectTitle = 'episode',
+  getPreviewCurrentTime,
+  onSeekPreview,
 }) => {
   const isMy = uiLanguage === 'my';
   const fbWithTags =
@@ -165,6 +174,17 @@ export const PromoKitPanel: React.FC<PromoKitPanelProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {mediaFile && (
+        <CoverPhotoStudio
+          uiLanguage={uiLanguage}
+          projectTitle={projectTitle}
+          mediaFile={mediaFile}
+          promoKit={promoKit}
+          getPreviewCurrentTime={getPreviewCurrentTime}
+          onSeekPreview={onSeekPreview}
+        />
       )}
     </div>
   );

@@ -72,6 +72,9 @@ interface ExportModalProps {
   canGeneratePromoKit?: boolean;
   onGeneratePromoKit?: () => void;
   onRegeneratePromoKit?: () => void;
+  projectTitle?: string;
+  getPreviewCurrentTime?: () => number;
+  onSeekPreview?: (sec: number) => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -112,6 +115,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   canGeneratePromoKit = false,
   onGeneratePromoKit,
   onRegeneratePromoKit,
+  projectTitle = 'episode',
+  getPreviewCurrentTime,
+  onSeekPreview,
 }) => {
   const isMy = uiLanguage === 'my';
   const [activeTab, setActiveTab] = useState<ExportModalTab>(initialTab);
@@ -434,6 +440,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   canGenerate={canGeneratePromoKit}
                   onGenerate={onGeneratePromoKit}
                   onRegenerate={onRegeneratePromoKit}
+                  mediaFile={mediaFile}
+                  projectTitle={projectTitle}
+                  getPreviewCurrentTime={getPreviewCurrentTime}
+                  onSeekPreview={onSeekPreview}
                 />
               )}
 

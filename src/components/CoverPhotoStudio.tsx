@@ -1,0 +1,401 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Download, ImageIcon, Loader2, RefreshCw, Scan } from 'lucide-react';
+import type { PromoKitResult, UILanguage } from '../types/subtitle';
+import {
+  COVER_ACCENT_HEX,
+  type CoverAccentPreset,
+  type CoverAspectRatio,
+  type ExtractedCoverFrame,
+  type VerticalFramingMode,
+  buildCoverDownloadFilename,
+  downloadCoverPng,
+  extractVideoFramesAtTimestamps,
+  loadImageFromDataUrl,
+  renderCoverPhotoCanvas,
+} from '../utils/coverCanvasRenderer';
+
+type FrameSlot = ExtractedCoverFrame & { slot: 'a' | 'b' | 'c' | 'custom' };
+
+interface CoverPhotoStudioProps {
+  uiLanguage: UILanguage;
+  projectTitle: string;
+  mediaFile: File | null;
+  promoKit: PromoKitResult | null;
+  getPreviewCurrentTime?: () => number;
+  onSeekPreview?: (sec: number) => void;
+}
+
+export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
+  uiLanguage,
+  projectTitle,
+  mediaFile,
+  promoKit,
+  getPreviewCurrentTime,
+  onSeekPreview,
+}) => {
+  const isMy = uiLanguage === 'my';
+  const isVideo = Boolean(mediaFile && mediaFile.type.startsWith('video/'));
+
+  const [frames, setFrames] = useState<FrameSlot[]>([]);
+  const [customFrame, setCustomFrame] = useState<ExtractedCoverFrame | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string>('a');
+  const [isExtracting, setIsExtracting] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [extractError, setExtractError] = useState<string | null>(null);
+
+  const [aspectRatio, setAspectRatio] = useState<CoverAspectRatio>('16:9');
+  const [verticalMode, setVerticalMode] = useState<VerticalFramingMode>('blur-backdrop');
+  const [headline, setHeadline] = useState(promoKit?.coverHeadline || '');
+  const [badgeText, setBadgeText] = useState('');
+  const [accent, setAccent] = useState<CoverAccentPreset>('gold');
+
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewDebounceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (promoKit?.coverHeadline && !headline.trim()) {
+      setHeadline(promoKit.coverHeadline);
+    }
+  }, [promoKit?.coverHeadline, headline]);
+
+  const runExtraction = useCallback(async () => {
+    if (!mediaFile || !isVideo) return;
+    setIsExtracting(true);
+    setExtractError(null);
+    try {
+      const ts = promoKit?.bestCoverTimestampsSec;
+      const extracted = await extractVideoFramesAtTimestamps(mediaFile, ts);
+      const slots: FrameSlot[] = extracted.map((f, i) => ({
+        ...f,
+        slot: (['a', 'b', 'c'] as const)[i] || 'c',
+      }));
+      setFrames(slots);
+      setSelectedKey('a');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setExtractError(msg);
+    } finally {
+      setIsExtracting(false);
+    }
+  }, [isVideo, mediaFile, promoKit?.bestCoverTimestampsSec]);
+
+  useEffect(() => {
+    if (!isVideo || !mediaFile) return;
+    void runExtraction();
+  }, [isVideo, mediaFile, promoKit?.generatedAt, runExtraction]);
+
+  const allFrames = useMemo(() => {
+    const list = [...frames];
+    if (customFrame) {
+      list.push({ ...customFrame, slot: 'custom' });
+    }
+    return list;
+  }, [frames, customFrame]);
+
+  const selectedFrame = useMemo(() => {
+    if (selectedKey === 'custom' && customFrame) {
+      return { ...customFrame, slot: 'custom' as const };
+    }
+    const found = frames.find((f) => f.slot === selectedKey);
+    return found || frames[0] || customFrame;
+  }, [customFrame, frames, selectedKey]);
+
+  const updatePreview = useCallback(async () => {
+    if (!selectedFrame?.dataUrl || !previewCanvasRef.current) return;
+    try {
+      const img = await loadImageFromDataUrl(selectedFrame.dataUrl);
+      const rendered = renderCoverPhotoCanvas({
+        sourceImage: img,
+        aspectRatio,
+        verticalMode: aspectRatio === '9:16' ? verticalMode : undefined,
+        headline: headline.trim() || promoKit?.coverHeadline || projectTitle,
+        badgeText,
+        accentHex: COVER_ACCENT_HEX[accent],
+      });
+      const preview = previewCanvasRef.current;
+      const ctx = preview.getContext('2d');
+      if (!ctx) return;
+      preview.width = rendered.width;
+      preview.height = rendered.height;
+      ctx.drawImage(rendered, 0, 0);
+    } catch {
+      // preview best-effort
+    }
+  }, [
+    accent,
+    aspectRatio,
+    badgeText,
+    headline,
+    projectTitle,
+    promoKit?.coverHeadline,
+    selectedFrame?.dataUrl,
+    verticalMode,
+  ]);
+
+  useEffect(() => {
+    if (previewDebounceRef.current) {
+      window.clearTimeout(previewDebounceRef.current);
+    }
+    previewDebounceRef.current = window.setTimeout(() => {
+      void updatePreview();
+    }, 100);
+    return () => {
+      if (previewDebounceRef.current) {
+        window.clearTimeout(previewDebounceRef.current);
+      }
+    };
+  }, [updatePreview]);
+
+  const handleCaptureCurrent = useCallback(async () => {
+    if (!mediaFile || !isVideo) return;
+    const t = getPreviewCurrentTime?.() ?? 0;
+    setIsExtracting(true);
+    setExtractError(null);
+    try {
+      const extracted = await extractVideoFramesAtTimestamps(mediaFile, [Math.max(0, t)]);
+      if (extracted[0]) {
+        setCustomFrame(extracted[0]);
+        setSelectedKey('custom');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setExtractError(msg);
+    } finally {
+      setIsExtracting(false);
+    }
+  }, [getPreviewCurrentTime, isVideo, mediaFile]);
+
+  const handleDownload = useCallback(async () => {
+    if (!selectedFrame?.dataUrl) return;
+    setIsDownloading(true);
+    try {
+      const img = await loadImageFromDataUrl(selectedFrame.dataUrl);
+      const rendered = renderCoverPhotoCanvas({
+        sourceImage: img,
+        aspectRatio,
+        verticalMode: aspectRatio === '9:16' ? verticalMode : undefined,
+        headline: headline.trim() || promoKit?.coverHeadline || projectTitle,
+        badgeText,
+        accentHex: COVER_ACCENT_HEX[accent],
+      });
+      downloadCoverPng(rendered, buildCoverDownloadFilename(projectTitle, aspectRatio));
+    } finally {
+      setIsDownloading(false);
+    }
+  }, [
+    accent,
+    aspectRatio,
+    badgeText,
+    headline,
+    projectTitle,
+    promoKit?.coverHeadline,
+    selectedFrame?.dataUrl,
+    verticalMode,
+  ]);
+
+  if (!mediaFile) {
+    return null;
+  }
+
+  if (!isVideo) {
+    return (
+      <p className="text-[11px] text-slate-400 font-myanmar px-1">
+        {isMy
+          ? 'Cover Photo အတွက် ဗီဒီယိုဖိုင် တပ်ထားရပါမည်။'
+          : 'Attach a video file to use Cover Photo Studio.'}
+      </p>
+    );
+  }
+
+  return (
+    <div className="rounded-lg border border-indigo-500/30 bg-slate-950/70 p-3 space-y-3 mt-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-200 font-myanmar">
+          <ImageIcon className="w-3.5 h-3.5" />
+          <span>{isMy ? 'Smart Cover Photo Studio' : 'Smart Cover Photo Studio'}</span>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            disabled={isExtracting}
+            onClick={() => void handleCaptureCurrent()}
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-[10px] font-semibold bg-slate-900 border border-slate-700 text-slate-200 hover:bg-slate-800 disabled:opacity-45 cursor-pointer font-myanmar"
+          >
+            {isExtracting ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <Scan className="w-3 h-3" />
+            )}
+            <span>{isMy ? 'လက်ရှိ Video အချိန်မှ ဖရိမ်ယူမည်' : 'Capture current frame'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={isExtracting}
+            onClick={() => void runExtraction()}
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-[10px] font-semibold bg-slate-900 border border-slate-700 text-slate-200 hover:bg-slate-800 disabled:opacity-45 cursor-pointer font-myanmar"
+          >
+            <RefreshCw className={`w-3 h-3 ${isExtracting ? 'animate-spin' : ''}`} />
+            <span>{isMy ? 'ဖရိမ်များ ပြန်ထုတ်မည်' : 'Refresh frames'}</span>
+          </button>
+        </div>
+      </div>
+
+      {extractError && (
+        <p className="text-[10px] text-rose-300 font-myanmar">{extractError}</p>
+      )}
+
+      <div className="grid grid-cols-4 gap-1.5">
+        {allFrames.map((frame) => {
+          const key = frame.slot;
+          const isSelected = selectedKey === key;
+          return (
+            <button
+              key={`${key}-${frame.timestampSec}`}
+              type="button"
+              onClick={() => {
+                setSelectedKey(key);
+                onSeekPreview?.(frame.timestampSec);
+              }}
+              className={`relative rounded-lg overflow-hidden border-2 aspect-video bg-black ${
+                isSelected ? 'border-fuchsia-400' : 'border-slate-800'
+              } cursor-pointer`}
+            >
+              <img src={frame.dataUrl} alt="" className="w-full h-full object-cover" />
+              <span className="absolute bottom-0.5 right-0.5 text-[9px] px-1 py-0.5 rounded bg-black/70 text-white font-mono">
+                {key === 'custom' ? (isMy ? 'စိတ်' : 'Custom') : key.toUpperCase()}
+              </span>
+            </button>
+          );
+        })}
+        {isExtracting && frames.length === 0 && (
+          <div className="col-span-4 flex items-center justify-center py-6 text-slate-400 text-xs gap-2">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span className="font-myanmar">{isMy ? 'ဖရိမ်ထုတ်နေသည်…' : 'Extracting frames…'}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        <div>
+          <label className="text-[10px] text-slate-400 font-myanmar block mb-1">
+            {isMy ? 'Aspect Ratio' : 'Aspect Ratio'}
+          </label>
+          <div className="flex gap-1">
+            <button
+              type="button"
+              onClick={() => setAspectRatio('16:9')}
+              className={`flex-1 text-[10px] py-1.5 rounded-md border font-myanmar cursor-pointer ${
+                aspectRatio === '16:9'
+                  ? 'bg-indigo-600 text-white border-indigo-500'
+                  : 'bg-slate-900 text-slate-300 border-slate-700'
+              }`}
+            >
+              16:9 (Facebook)
+            </button>
+            <button
+              type="button"
+              onClick={() => setAspectRatio('9:16')}
+              className={`flex-1 text-[10px] py-1.5 rounded-md border font-myanmar cursor-pointer ${
+                aspectRatio === '9:16'
+                  ? 'bg-indigo-600 text-white border-indigo-500'
+                  : 'bg-slate-900 text-slate-300 border-slate-700'
+              }`}
+            >
+              9:16 (TikTok)
+            </button>
+          </div>
+        </div>
+        {aspectRatio === '9:16' && (
+          <div>
+            <label className="text-[10px] text-slate-400 font-myanmar block mb-1">9:16 framing</label>
+            <div className="flex gap-1">
+              <button
+                type="button"
+                onClick={() => setVerticalMode('blur-backdrop')}
+                className={`flex-1 text-[10px] py-1.5 rounded-md border font-myanmar cursor-pointer ${
+                  verticalMode === 'blur-backdrop'
+                    ? 'bg-slate-800 text-white border-slate-600'
+                    : 'bg-slate-900 text-slate-300 border-slate-700'
+                }`}
+              >
+                Blur Backdrop
+              </button>
+              <button
+                type="button"
+                onClick={() => setVerticalMode('full-crop')}
+                className={`flex-1 text-[10px] py-1.5 rounded-md border font-myanmar cursor-pointer ${
+                  verticalMode === 'full-crop'
+                    ? 'bg-slate-800 text-white border-slate-600'
+                    : 'bg-slate-900 text-slate-300 border-slate-700'
+                }`}
+              >
+                Full Crop
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <div>
+          <label className="text-[10px] text-slate-400 font-myanmar block mb-1">
+            {isMy ? 'Cover ခေါင်းစဉ်စာသား' : 'Cover headline'}
+          </label>
+          <input
+            type="text"
+            value={headline}
+            onChange={(e) => setHeadline(e.target.value)}
+            className="w-full text-xs px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-myanmar"
+          />
+        </div>
+        <div>
+          <label className="text-[10px] text-slate-400 font-myanmar block mb-1">
+            {isMy ? 'Episode Badge' : 'Episode badge'}
+          </label>
+          <input
+            type="text"
+            value={badgeText}
+            onChange={(e) => setBadgeText(e.target.value)}
+            placeholder={isMy ? 'အပိုင်း ၁' : 'Episode 1'}
+            className="w-full text-xs px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-myanmar"
+          />
+        </div>
+        <div>
+          <span className="text-[10px] text-slate-400 font-myanmar block mb-1">Text color</span>
+          <div className="flex gap-2">
+            {(['gold', 'white', 'crimson'] as CoverAccentPreset[]).map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setAccent(preset)}
+                className={`w-8 h-8 rounded-full border-2 cursor-pointer ${
+                  accent === preset ? 'border-white scale-110' : 'border-slate-600'
+                }`}
+                style={{ backgroundColor: COVER_ACCENT_HEX[preset] }}
+                title={preset}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="rounded-lg border border-slate-800 bg-black/40 p-2 flex justify-center">
+        <canvas ref={previewCanvasRef} className="max-w-full h-auto rounded-md" />
+      </div>
+
+      <button
+        type="button"
+        disabled={!selectedFrame?.dataUrl || isDownloading}
+        onClick={() => void handleDownload()}
+        className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold disabled:opacity-45 cursor-pointer font-myanmar"
+      >
+        {isDownloading ? (
+          <Loader2 className="w-4 h-4 animate-spin" />
+        ) : (
+          <Download className="w-4 h-4" />
+        )}
+        <span>{isMy ? '📥 Cover Photo ဒေါင်းလုဒ်ဆွဲမည် (HD PNG)' : 'Download HD Cover PNG'}</span>
+      </button>
+    </div>
+  );
+};

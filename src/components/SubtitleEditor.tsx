@@ -57,6 +57,7 @@ export interface SubtitleEditorActions {
   pauseVideo: () => void;
   openVideoPicker: () => void;
   seekToTime: (timeSec: number) => void;
+  getCurrentPlaybackTime?: () => number;
 }
 
 interface SubtitleEditorProps {
@@ -654,11 +655,17 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
           }
         }
       },
+      getCurrentPlaybackTime: () => {
+        if (videoRef.current && Number.isFinite(videoRef.current.currentTime)) {
+          return videoRef.current.currentTime;
+        }
+        return currentTime;
+      },
     };
     return () => {
       editorActionsRef.current = null;
     };
-  }, [editorActionsRef]);
+  }, [currentTime, editorActionsRef]);
 
   const leftSlideTabs: {
     id: LeftSlideTab;

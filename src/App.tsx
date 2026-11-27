@@ -1615,6 +1615,9 @@ export default function App() {
             regenerate: true,
           })
         }
+        projectTitle={activeProjectName}
+        getPreviewCurrentTime={() => editorActionsRef.current?.getCurrentPlaybackTime?.() ?? 0}
+        onSeekPreview={(sec) => editorActionsRef.current?.seekToTime(sec)}
       />
     </div>
   );
