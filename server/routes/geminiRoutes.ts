@@ -1744,7 +1744,7 @@ export function createGeminiRouter(): Router {
                 yPct: { type: Type.NUMBER },
                 sceneSpeakerHint: { type: Type.STRING },
               },
-              required: ['start', 'end', 'text'],
+              required: ['start', 'end', 'text', 'xPct', 'yPct'],
             },
           },
           sceneBeat: { type: Type.STRING },

@@ -896,8 +896,8 @@ export function useSubtitlePipeline({
             appendLog(
               'Stage 2B',
               resumeStartAfterSec > 0
-                ? `[1-Pass Streaming Vision · Resume] Resuming adaptive 6-panel scan after ${resumeStartAfterSec.toFixed(1)}s (${resumeExistingCaptions.length} cached caption(s) preserved)...`
-                : `[1-Pass Streaming Vision Turbo] Streaming audio-guided adaptive sampling (1.5s silent / 2.0s dialogue · ${audioGuideSegments.length} audio span(s)) from "${visionVideoSource.name}"...`,
+                ? `[1-Pass Streaming Vision · Resume] Resuming adaptive 4-panel scan after ${resumeStartAfterSec.toFixed(1)}s (${resumeExistingCaptions.length} cached caption(s) preserved)...`
+                : `[1-Pass Streaming Vision Turbo] Streaming audio-guided adaptive sampling (1.0s silent / 1.25s dialogue · ${audioGuideSegments.length} audio span(s)) from "${visionVideoSource.name}"...`,
               'info'
             );
 
@@ -906,15 +906,15 @@ export function useSubtitlePipeline({
               visionVideoSource,
               {
                 audioSegments: audioGuideSegments,
-                silentIntervalSec: 1.5,
-                dialogueIntervalSec: 2.0,
+                silentIntervalSec: 1.0,
+                dialogueIntervalSec: 1.25,
                 startAfterSec: resumeStartAfterSec > 0 ? resumeStartAfterSec : undefined,
                 maxWidth: 640,
                 signal: visionController.signal,
               },
               {
                 auto6PanelGrid: true,
-                intervalSec: 1.75,
+                intervalSec: 1.1,
                 concurrency: visionConcurrency,
                 interBatchDelaySeconds: Math.min(12, settings.chunkCooldownSeconds ?? 6),
                 geminiModel: settings.geminiModel,
@@ -2667,7 +2667,7 @@ export function useSubtitlePipeline({
 
       appendLog(
         'Vision OCR',
-        `[Standalone 1-Pass Unified Vision] Audio-guided adaptive sampling (1.5s silent / 2.0s dialogue) from "${visionVideoSource.name}"...`,
+        `[Standalone 1-Pass Unified Vision] Audio-guided adaptive sampling (1.0s silent / 1.25s dialogue) from "${visionVideoSource.name}"...`,
         'info'
       );
 
@@ -2676,14 +2676,14 @@ export function useSubtitlePipeline({
         visionVideoSource,
         {
           audioSegments: standaloneAudioGuide,
-          silentIntervalSec: 1.5,
-          dialogueIntervalSec: 2.0,
+          silentIntervalSec: 1.0,
+          dialogueIntervalSec: 1.25,
           maxWidth: 640,
           signal: visionController.signal,
         },
         {
           auto6PanelGrid: true,
-          intervalSec: 1.75,
+          intervalSec: 1.1,
           concurrency: visionConcurrency,
           interBatchDelaySeconds: Math.min(12, settings.chunkCooldownSeconds ?? 6),
           geminiModel: settings.geminiModel,

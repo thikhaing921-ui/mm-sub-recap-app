@@ -734,6 +734,7 @@ function sanitizeSegmentsForProject(segments: SubtitleSegment[]): SubtitleSegmen
         ? {
             xPct: Number(Math.max(2, Math.min(98, seg.position.xPct)).toFixed(1)),
             yPct: Number(Math.max(4, Math.min(96, seg.position.yPct)).toFixed(1)),
+            ...(seg.position.nearResolved ? { nearResolved: true } : {}),
           }
         : undefined;
 

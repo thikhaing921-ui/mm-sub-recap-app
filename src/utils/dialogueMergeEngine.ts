@@ -1,4 +1,5 @@
 import { SubtitleSegment } from '../types/subtitle';
+import { computeNearOriginalCaptionPosition } from './visualCaptionLayout';
 
 export interface VisualOcrCaption {
   start: number;
@@ -8,6 +9,8 @@ export interface VisualOcrCaption {
   xPct?: number;
   /** Normalized 0-100 vertical center of caption within the video frame */
   yPct?: number;
+  /** True once `computeNearOriginalCaptionPosition` has already positioned this caption near the original text */
+  nearResolved?: boolean;
   speakerHint?: string;
   /** Optional visual speaker gender/type cue detected in the frame (e.g., "female speaker", "male speaker", "cat/animal") */
   sceneSpeakerHint?: string;
@@ -144,14 +147,13 @@ function clampOptionalPct(value: unknown, min: number, max: number): number | un
   return Number(Math.max(min, Math.min(max, num)).toFixed(1));
 }
 
-const VISUAL_MERGE_END_PAD_SEC = 0.65;
-const VISUAL_MERGE_MIN_DUR_SEC = 0.45;
+const VISUAL_MERGE_END_PAD_SEC = 0.5;
+const VISUAL_MERGE_MIN_DUR_SEC = 0.5;
 
 /**
  * Deduplicates / stitches adjacent or overlapping visual OCR captions that carry the same text,
  * scanning ALL recent entries (`cand.end >= curr.start - 0.6s`) so simultaneous alternating bubbles
- * stitch cleanly without creating duplicates, preserving tight original on-screen durations
- * (with only a 0.45s sanity floor and NO artificial 1.8s stretch).
+ * stitch cleanly without creating duplicates, keeping exact appear time and 0.5s post-fade timing.
  */
 function consolidateVisualCaptions(captions: VisualOcrCaption[]): VisualOcrCaption[] {
   const cleaned = captions
@@ -171,7 +173,9 @@ function consolidateVisualCaptions(captions: VisualOcrCaption[]): VisualOcrCapti
         start,
         end,
         text: c.text.trim().replace(/\s+/g, ' '),
-        ...(typeof xPct === 'number' && typeof yPct === 'number' ? { xPct, yPct } : {}),
+        ...(typeof xPct === 'number' && typeof yPct === 'number'
+          ? { xPct, yPct, ...(c.nearResolved ? { nearResolved: true } : {}) }
+          : {}),
         speakerHint: c.speakerHint?.trim() || undefined,
         sceneSpeakerHint: c.sceneSpeakerHint?.trim() || undefined,
       };
@@ -366,6 +370,12 @@ export function mergeAudioAndVisualDialogue(
 
     const validX = clampOptionalPct(vis.xPct, 2, 98);
     const validY = clampOptionalPct(vis.yPct, 4, 96);
+    const placedPos =
+      typeof validX === 'number' && typeof validY === 'number'
+        ? vis.nearResolved
+          ? { xPct: validX, yPct: validY, nearResolved: true as const }
+          : computeNearOriginalCaptionPosition(validX, validY)
+        : undefined;
 
     keptVisualSegments.push({
       id: 0, // assigned after chronological merge
@@ -375,9 +385,7 @@ export function mergeAudioAndVisualDialogue(
       burmeseText: '',
       source: 'visual_ocr',
       isVisualOcr: true,
-      ...(typeof validX === 'number' && typeof validY === 'number'
-        ? { position: { xPct: validX, yPct: validY } }
-        : {}),
+      ...(placedPos ? { position: placedPos } : {}),
       speakerHint: cleanHint || undefined,
       sceneSpeakerHint: cleanSceneHint,
     });

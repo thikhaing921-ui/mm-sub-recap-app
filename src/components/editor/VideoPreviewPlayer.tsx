@@ -160,7 +160,7 @@ export interface VideoPreviewPlayerProps {
   activeVisualCaptions: ActiveVisualCaptionItem[];
   onUpdateVisualCaptionPosition?: (
     segmentId: number,
-    position: { xPct: number; yPct: number }
+    position: { xPct: number; yPct: number; nearResolved?: boolean }
   ) => void;
   resolvedOverlay: {
     myanmar: string;
@@ -446,7 +446,7 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
     const rawY = Math.round(((e.clientY - rect.top) / rect.height) * 100);
     const xPct = Math.max(VISUAL_CAPTION_MIN_X_PCT, Math.min(VISUAL_CAPTION_MAX_X_PCT, rawX));
     const yPct = Math.max(VISUAL_CAPTION_MIN_Y_PCT, Math.min(VISUAL_CAPTION_MAX_Y_PCT, rawY));
-    onUpdateVisualCaptionPosition(segmentId, { xPct, yPct });
+    onUpdateVisualCaptionPosition(segmentId, { xPct, yPct, nearResolved: true });
   };
 
   const handleVisualCaptionPointerUp = (

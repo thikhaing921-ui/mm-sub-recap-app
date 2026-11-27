@@ -67,8 +67,8 @@ export interface SubtitleSegment {
   /** Optional visual character/speaker context from Vision OCR (e.g. "female speaker", "male speaker", "cat/animal") */
   sceneSpeakerHint?: string;
   isVisualOcr?: boolean;
-  /** Normalized 0-100 percentage coordinates of an on-screen visual caption/speech bubble within the video frame */
-  position?: { xPct: number; yPct: number };
+  /** Normalized 0-100 percentage coordinates of a floating visual caption near its original text */
+  position?: { xPct: number; yPct: number; nearResolved?: boolean };
   isRetranslating?: boolean;
   error?: string;
 }

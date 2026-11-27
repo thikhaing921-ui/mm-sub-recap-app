@@ -22,6 +22,28 @@ export interface ResolvedVisualCaptionPosition {
 }
 
 /**
+ * Computes the translated floating caption placement right NEXT TO (below or above)
+ * the detected original on-screen text center `(origX, origY)` so the translation
+ * appears right beside the original text without obscuring it and without colliding
+ * with bottom audio subtitles.
+ */
+export function computeNearOriginalCaptionPosition(
+  origX: number,
+  origY: number
+): { xPct: number; yPct: number; nearResolved: true } {
+  const safeX = Number(clamp(origX, VISUAL_CAPTION_MIN_X_PCT, VISUAL_CAPTION_MAX_X_PCT).toFixed(1));
+  const preferredY = origY <= 60 ? origY + 7 : origY - 8;
+  const safeY = Number(
+    clamp(preferredY, VISUAL_CAPTION_MIN_Y_PCT, VISUAL_CAPTION_MAX_Y_PCT).toFixed(1)
+  );
+  return {
+    xPct: safeX,
+    yPct: safeY,
+    nearResolved: true,
+  };
+}
+
+/**
  * Returns true if the segment originated from on-screen Visual OCR rather than spoken audio.
  */
 export function isVisualOcrSegment(
@@ -94,7 +116,9 @@ export function resolveVisualCaptionPosition(
 
     const collides = (candidateY: number): boolean =>
       placedPositions.some(
-        (placed) => Math.abs(placed.yPct - candidateY) < VISUAL_CAPTION_STACK_THRESHOLD_Y
+        (placed) =>
+          Math.abs(placed.xPct - currentBase.xPct) < 28 &&
+          Math.abs(placed.yPct - candidateY) < VISUAL_CAPTION_STACK_THRESHOLD_Y
       );
 
     if (collides(chosenY)) {

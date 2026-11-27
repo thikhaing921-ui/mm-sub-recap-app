@@ -112,7 +112,11 @@ export function segmentsToVisualOcrCaptions(
       ...(s.position &&
       typeof s.position.xPct === 'number' &&
       typeof s.position.yPct === 'number'
-        ? { xPct: s.position.xPct, yPct: s.position.yPct }
+        ? {
+            xPct: s.position.xPct,
+            yPct: s.position.yPct,
+            ...(s.position.nearResolved ? { nearResolved: true } : {}),
+          }
         : {}),
       ...(s.speakerHint ? { speakerHint: s.speakerHint } : {}),
       ...(s.sceneSpeakerHint ? { sceneSpeakerHint: s.sceneSpeakerHint } : {}),
@@ -145,15 +149,18 @@ function buildContactSheetVisionPrompt(sheet: VisionContactSheet, _intervalSec: 
     '- NEVER extract video player UI buttons, like/comment counters, progress bars, or clocks.',
     '- NEVER extract incidental background signs, shop names, street signs, clothing logos, or posters that are NOT dialogue/story captions.',
     '',
-    'SPATIAL COORDINATES (`xPct`, `yPct`):',
-    '- For each detected caption or speech bubble, return `xPct` (0-100) and `yPct` (0-100) for the CENTER of that text strictly inside its INDIVIDUAL panel VIDEO IMAGE area (EXCLUDING the dark header strip above it, and NOT the full contact sheet!).',
-    '- `xPct`: 0 = left edge of the panel video image, 50 = horizontal center, 100 = right edge.',
+    'SPATIAL COORDINATES (`xPct`, `yPct` — MANDATORY FOR EVERY CAPTION):',
+    '- For EVERY detected caption or speech bubble, you MUST measure and return `xPct` (0-100) and `yPct` (0-100) for the EXACT pixel CENTER of that original on-screen text strictly inside its INDIVIDUAL panel VIDEO IMAGE area (EXCLUDING the dark header strip above it).',
+    '- `xPct`: 0 = left edge of the panel video image, 50 = horizontal center, 100 = right edge. (e.g. left speech bubble ≈ 24, right sign ≈ 76).',
     '- `yPct`: 0 = top edge of the panel video image (just below the dark header bar), 50 = vertical middle, 100 = bottom edge.',
+    '- NEVER copy a fixed example number — accurately estimate where that specific text actually sits on screen so the translated caption appears right near the original text.',
     '',
-    'TIMING & MERGING RULES:',
-    '- Use exact numeric seconds from the panel legend above (e.g., 12.5, 15.0) for "start" and "end".',
+    'PRECISE TIMING RULES (SYNC APPEAR + 0.5s AFTER DISAPPEAR):',
+    '- Use exact numeric seconds from the panel legend above for `"start"` and `"end"`.',
+    '- `"start"` MUST match the FIRST panel timestamp where that original caption/bubble appears (so the translation appears together right when the original appears).',
     '- Keep text verbatim in its original language (Chinese, English, etc.). Do NOT translate yet.',
-    '- If consecutive panels show the SAME caption or speech bubble, merge them into ONE continuous entry using the first panel\'s seconds as "start" and the last matching panel\'s seconds + 0.65s as "end" (do NOT over-extend after it disappears).',
+    '- If consecutive panels show the SAME caption or speech bubble, merge them into ONE continuous entry with `"start"` = first matching panel seconds, and `"end"` = last matching panel seconds + 0.5 (i.e. disappear 0.5s after the original text disappears; NEVER stretch past +0.5s).',
+    '- If it appears in ONLY ONE panel, set `"start"` = that panel seconds and `"end"` = that panel seconds + 0.5.',
     '',
     'OPTIONAL VISUAL SPEAKER CUE (`sceneSpeakerHint`):',
     '- If the speaker or bubble subject is clearly visible in that frame, include a short `sceneSpeakerHint` such as `"female speaker"`, `"male speaker"`, `"cat/animal"`, `"child speaker"`, or `"elder speaker"`. Omit if unclear.',
@@ -165,7 +172,7 @@ function buildContactSheetVisionPrompt(sheet: VisionContactSheet, _intervalSec: 
     'Return ONLY a valid JSON object (no markdown fences, no commentary) with `"captions"` FIRST and `"sceneBeat"` SECOND:',
     '{',
     '  "captions": [',
-    '    { "start": 10.0, "end": 12.5, "text": "...", "xPct": 50, "yPct": 85, "sceneSpeakerHint": "Male lead" }',
+    '    { "start": 10.0, "end": 11.75, "text": "...", "xPct": 28, "yPct": 34, "sceneSpeakerHint": "Male lead" }',
     '  ],',
     '  "sceneBeat": "Vivid 25-32 word English visual summary of characters, costumes, key props, physical action progression, and facial expressions across these panels."',
     '}',
@@ -198,8 +205,8 @@ function parseOptionalSpatialCoord(val: unknown, min: number, max: number): numb
 }
 
 const CORNER_BADGE_ECHO_RE = /^#\d{1,2}\s+\d{1,2}:\d{2}(?:\.\d)?$/;
-const VISUAL_END_PAD_SEC = 1.25;
-const VISUAL_MIN_DURATION_SEC = 1.15;
+const VISUAL_DISAPPEAR_GRACE_SEC = 0.5;
+const VISUAL_MIN_DURATION_SEC = 0.5;
 
 function sanitizeSheetCaptions(
   rawItems: Array<Record<string, unknown>>,
@@ -207,8 +214,11 @@ function sanitizeSheetCaptions(
   intervalSec: number
 ): VisualOcrCaption[] {
   if (sheet.cells.length === 0) return [];
-  const minTs = Math.max(0, sheet.startSec - intervalSec);
-  const maxTs = sheet.endSec + Math.max(VISUAL_END_PAD_SEC, intervalSec);
+  const minTs = Math.max(0, sheet.startSec - Math.min(0.6, intervalSec * 0.5));
+  const maxEndBound = sheet.endSec + VISUAL_DISAPPEAR_GRACE_SEC + Math.min(0.75, intervalSec * 0.5);
+  const panelTimestamps = sheet.cells.map((c) => c.timestampSec);
+  const isRawPanelTs = (sec: number): boolean =>
+    panelTimestamps.some((pTs) => Math.abs(sec - pTs) <= 0.08);
 
   const out: VisualOcrCaption[] = [];
   for (const item of rawItems) {
@@ -224,11 +234,21 @@ function sanitizeSheetCaptions(
     const rawEnd = parseTimestampSec(item.end ?? item.endTime);
 
     const start =
-      rawStart !== null ? Math.max(minTs, Math.min(maxTs, rawStart)) : sheet.startSec;
-    const end =
-      rawEnd !== null && rawEnd > start
-        ? Math.min(maxTs, rawEnd)
-        : Math.min(maxTs, start + VISUAL_END_PAD_SEC);
+      rawStart !== null ? Math.max(minTs, Math.min(sheet.endSec, rawStart)) : sheet.startSec;
+
+    // Appear with original (`start`); disappear 0.5s after original disappears:
+    // - If LLM omitted `end` or returned `end <= start`: end = start + 0.5s
+    // - If LLM returned the raw timestamp of the last panel where text appeared (without grace): end = rawEnd + 0.5s
+    // - Otherwise preserve LLM's `disappear + 0.5s` end time within tight sheet bounds
+    let end: number;
+    if (rawEnd === null || rawEnd <= start + 0.05) {
+      end = start + VISUAL_DISAPPEAR_GRACE_SEC;
+    } else if (isRawPanelTs(rawEnd)) {
+      end = rawEnd + VISUAL_DISAPPEAR_GRACE_SEC;
+    } else {
+      end = rawEnd;
+    }
+    end = Math.min(maxEndBound, Math.max(start + VISUAL_MIN_DURATION_SEC, end));
 
     const posObj =
       item.position && typeof item.position === 'object'
