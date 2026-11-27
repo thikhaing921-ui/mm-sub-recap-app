@@ -149,6 +149,18 @@ function clampOptionalPct(value: unknown, min: number, max: number): number | un
 
 const VISUAL_MERGE_END_PAD_SEC = 0.5;
 const VISUAL_MERGE_MIN_DUR_SEC = 0.5;
+const MIN_VALID_OCR_DURATION_SEC = 1.3;
+const OCR_MIN_GAP_SEC = 0.05;
+const CJK_SCRIPT_RE = /[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]/;
+
+function isMeaningfulAudioSubstring(normVisual: string, normAudio: string): boolean {
+  if (!normVisual || !normAudio) return false;
+  const lenV = Array.from(normVisual).length;
+  const lenA = Array.from(normAudio).length;
+  if (lenV >= lenA) return false;
+  const minFragmentLen = CJK_SCRIPT_RE.test(normVisual) ? 2 : 4;
+  return lenV >= minFragmentLen && normAudio.includes(normVisual);
+}
 
 /**
  * Deduplicates / stitches adjacent or overlapping visual OCR captions that carry the same text,
@@ -288,6 +300,13 @@ export function mergeAudioAndVisualDialogue(
     );
 
     let isDuplicate = false;
+    const visDuration = vis.end - vis.start;
+    const isCornerPosition =
+      typeof vis.xPct === 'number' &&
+      typeof vis.yPct === 'number' &&
+      (vis.yPct <= 22 || ((vis.xPct <= 30 || vis.xPct >= 70) && vis.yPct < 76));
+    const isPersistentCornerTitle =
+      (visDuration >= 3.0 && isCornerPosition) || visDuration >= 4.5;
 
     if (isBottomSubtitleZone) {
       // Bottom Subtitle Zone (yPct >= 76): treat as burned-in subtitle mirror ONLY when an
@@ -348,6 +367,31 @@ export function mergeAudioAndVisualDialogue(
       }
     }
 
+    // Substring Micro-Fragment Removal: discard brief OCR fragments (within ±1.0s) that are a direct
+    // substring of an overlapping longer audio sentence, while preserving persistent corner titles.
+    if (!isDuplicate && !isPersistentCornerTitle) {
+      const normVis = normalizeForSimilarity(vis.text);
+      const fragmentStart = Math.max(0, vis.start - 1.0);
+      const fragmentEnd = vis.end + 1.0;
+      const fragmentAudio = taggedAudio.filter(
+        (a) => a.endTime >= fragmentStart && a.startTime <= fragmentEnd
+      );
+      if (
+        normVis &&
+        fragmentAudio.length > 0 &&
+        (fragmentAudio.some((audioSeg) =>
+          isMeaningfulAudioSubstring(normVis, normalizeForSimilarity(audioSeg.originalText))
+        ) ||
+          (fragmentAudio.length > 1 &&
+            isMeaningfulAudioSubstring(
+              normVis,
+              normalizeForSimilarity(fragmentAudio.map((a) => a.originalText).join(' '))
+            )))
+      ) {
+        isDuplicate = true;
+      }
+    }
+
     // Propagate clear visual speaker gender cues (e.g. "female speaker", "male speaker")
     // onto overlapping audio segments even if this visual caption is a hardcoded subtitle mirror
     const cleanSceneHint = vis.sceneSpeakerHint?.trim() || undefined;
@@ -389,6 +433,22 @@ export function mergeAudioAndVisualDialogue(
       speakerHint: cleanHint || undefined,
       sceneSpeakerHint: cleanSceneHint,
     });
+  }
+
+  // Ensure surviving valid floating OCR captions stay visible for at least 1.3s without overlapping
+  // the subsequent visual caption, while leaving long persistent corner titles unchanged.
+  for (let i = 0; i < keptVisualSegments.length; i++) {
+    const curr = keptVisualSegments[i];
+    if (curr.endTime - curr.startTime < MIN_VALID_OCR_DURATION_SEC) {
+      const targetEnd = Number((curr.startTime + MIN_VALID_OCR_DURATION_SEC).toFixed(3));
+      const nextVisual = keptVisualSegments.find(
+        (cand, idx) => idx > i && cand.startTime > curr.startTime + OCR_MIN_GAP_SEC
+      );
+      const maxAllowedEnd = nextVisual
+        ? Math.max(curr.endTime, Number((nextVisual.startTime - OCR_MIN_GAP_SEC).toFixed(3)))
+        : targetEnd;
+      curr.endTime = Number(Math.min(targetEnd, maxAllowedEnd).toFixed(3));
+    }
   }
 
   const combined = [...taggedAudio, ...keptVisualSegments].sort((a, b) => {

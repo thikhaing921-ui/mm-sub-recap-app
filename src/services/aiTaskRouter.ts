@@ -49,10 +49,10 @@ export {
 };
 
 export const CLIENT_AI_TIMEOUT_MS = 58_000;
-export const CLIENT_VISION_TIMEOUT_MS = 70_000;
+export const CLIENT_VISION_TIMEOUT_MS = 33_000;
 export const CLIENT_STT_TIMEOUT_MS = 60_000;
 export const SERVER_AI_TIMEOUT_MS = 45_000;
-export const SERVER_VISION_TIMEOUT_MS = 55_000;
+export const SERVER_VISION_TIMEOUT_MS = 30_000;
 
 const KEY_COOLDOWN_MS = 60_000;
 const KEY_ROTATION_DELAY_MS = 1_200;

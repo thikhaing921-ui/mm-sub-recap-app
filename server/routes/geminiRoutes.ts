@@ -3,6 +3,7 @@ import { ThinkingLevel, Type } from '@google/genai';
 import {
   DEFAULT_SERVER_AI_TIMEOUT_MS,
   DEFAULT_SERVER_STT_TIMEOUT_MS,
+  DEFAULT_SERVER_VISION_TIMEOUT_MS,
   GEMINI_QUALITY_TRANSLATE_MODELS,
   GEMINI_VISION_OCR_MODELS,
   GROQ_TEXT_FREE_MODELS,
@@ -29,6 +30,7 @@ import {
   markModelUnsupportedForKey,
   markServerKeyDead,
   resolveSupportedModel,
+  resolveSupportedTranslationModel,
   withHardTimeout,
 } from '../shared.ts';
 
@@ -169,7 +171,7 @@ export function createGeminiRouter(): Router {
         return;
       }
 
-      const selectedModel = resolveSupportedModel(model);
+      const selectedModel = resolveSupportedTranslationModel(model);
       const isEnglishSource = sourceLang === 'en';
       const safeTimeoutMs =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
@@ -652,8 +654,9 @@ export function createGeminiRouter(): Router {
         typeof maxTokens === 'number' && Number.isFinite(maxTokens)
           ? Math.max(64, Math.min(16384, Math.round(maxTokens)))
           : undefined;
-      const maxAllowedTimeoutMs = mode === 'vision' ? 65_000 : 35_000;
-      const defaultModeTimeoutMs = mode === 'vision' ? 55_000 : DEFAULT_SERVER_AI_TIMEOUT_MS;
+      const maxAllowedTimeoutMs = mode === 'vision' ? DEFAULT_SERVER_VISION_TIMEOUT_MS : 35_000;
+      const defaultModeTimeoutMs =
+        mode === 'vision' ? DEFAULT_SERVER_VISION_TIMEOUT_MS : DEFAULT_SERVER_AI_TIMEOUT_MS;
       const safeTimeoutMs =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
           ? Math.max(5000, Math.min(maxAllowedTimeoutMs, Math.round(timeoutMs)))
@@ -1333,8 +1336,8 @@ export function createGeminiRouter(): Router {
         : GEMINI_VISION_OCR_MODELS[0];
       const safeTimeoutMs =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
-          ? Math.max(5000, Math.min(55_000, Math.round(timeoutMs)))
-          : 50_000;
+          ? Math.max(5000, Math.min(DEFAULT_SERVER_VISION_TIMEOUT_MS, Math.round(timeoutMs)))
+          : DEFAULT_SERVER_VISION_TIMEOUT_MS;
       const safeMaxModels =
         typeof maxModelAttempts === 'number' && Number.isFinite(maxModelAttempts)
           ? Math.max(1, Math.min(GEMINI_VISION_OCR_MODELS.length, Math.round(maxModelAttempts)))

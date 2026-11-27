@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Clapperboard,
+  Download,
   Eye,
   Film,
   Maximize2,
@@ -188,6 +189,8 @@ export interface VideoPreviewPlayerProps {
   isCinemaMode: boolean;
   onToggleCinemaMode: () => void;
   onOpenRenderMp4?: () => void;
+  onDownloadPrimarySrt?: () => void;
+  subtitlesCount?: number;
   previewSourceMode?: PreviewSourceMode;
   hasRenderedRecapOutput?: boolean;
   onChangePreviewSourceMode?: (mode: PreviewSourceMode) => void;
@@ -254,6 +257,8 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
   isCinemaMode,
   onToggleCinemaMode,
   onOpenRenderMp4,
+  onDownloadPrimarySrt,
+  subtitlesCount = 0,
   previewSourceMode = 'original',
   hasRenderedRecapOutput = false,
   onChangePreviewSourceMode,
@@ -734,6 +739,28 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
               <span>Auto-Fix</span>
             </button>
           </div>
+
+          {/* Quick 1-Click Standard .SRT Download */}
+          {onDownloadPrimarySrt && (
+            <button
+              type="button"
+              disabled={subtitlesCount === 0}
+              onClick={onDownloadPrimarySrt}
+              title={
+                subtitlesCount === 0
+                  ? uiLanguage === 'my'
+                    ? 'စာတန်းထိုး ဖန်တီးပြီးမှ .SRT ဒေါင်းနိုင်ပါသည်'
+                    : 'Generate or import subtitles first to download .SRT'
+                  : uiLanguage === 'my'
+                  ? 'လက်ရှိ Active စာတန်းထိုး .SRT ဖိုင်ကို ၁ ချက်နှိပ်၍ ဒေါင်းမည်'
+                  : '1-Click Download Active Track .SRT'
+              }
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400/50 transition-colors disabled:opacity-40 cursor-pointer font-myanmar shadow-sm"
+            >
+              <Download className="w-3 h-3" />
+              <span>{uiLanguage === 'my' ? '.SRT ဒေါင်း' : 'Download .SRT'}</span>
+            </button>
+          )}
 
           {/* Quick 1-Click Render Hardsub MP4 Video */}
           {onOpenRenderMp4 && (

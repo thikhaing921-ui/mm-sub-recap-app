@@ -1084,7 +1084,7 @@ export default function App() {
           </div>
 
           {/* Right: Compact MY/EN Toggle + API Keys Pill + Offline/PWA + Primary Export */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             {/* Compact UI Language Pill (မြန်မာ / EN) */}
             <div
               role="group"
@@ -1249,6 +1249,7 @@ export default function App() {
           onOverlayModeChange={setEditorOverlayMode}
           onSelectedSegmentChange={setEditorSelectedSegment}
           onOpenRenderMp4={() => openExportModal('hardsub_mp4')}
+          onDownloadPrimarySrt={activeDownloadPrimarySrt}
           autoBlurResult={autoBlurResult}
           isDetectingAutoBlur={isDetectingAutoBlur}
           onRunAutoBlurDetection={() => void handleRunAutoBlurDetection()}
@@ -1362,6 +1363,8 @@ export default function App() {
                   platformLayout={platformLayout}
                   onChangePlatformLayout={handleChangePlatformLayout}
                   hasMasterCacheReady={hasMasterCacheReady}
+                  onDownloadPrimarySrt={handlePrimaryDownloadSrt}
+                  onOpenExportSubtitles={() => openExportModal('subtitles')}
                   onDismissError={() =>
                     setProgress((prev) => ({
                       ...prev,

@@ -556,6 +556,7 @@ export {
 };
 
 export const DEFAULT_SERVER_AI_TIMEOUT_MS = 45_000;
+export const DEFAULT_SERVER_VISION_TIMEOUT_MS = 30_000;
 export const DEFAULT_SERVER_STT_TIMEOUT_MS = 45_000;
 
 export function isTimeoutErrorMessage(msg: string): boolean {
@@ -734,18 +735,19 @@ export async function generateJsonWithModelFallback(
       ? GEMINI_QUALITY_TRANSLATE_MODELS
       : GEMINI_FAST_FREE_MODELS;
   const resolvedPreferred = resolveSupportedModel(preferredModel);
-  const fullChain = Array.from(
+  const orderedChain = Array.from(
     new Set([
       ...(activeBucketChain.includes(resolvedPreferred) ? [resolvedPreferred] : []),
       ...activeBucketChain,
     ])
   );
-  // Allow traversing the full Gemini quality chain (up to all 5 models) so unavailable/404 preview models
-  // never prevent reaching working Flash / Flash-Lite models on the same Gemini key.
+  // When caller pins maxModelAttempts === 1 (e.g., client pinning gemini-3.8-flash), restrict
+  // fullChain to that single model so RPM/404/cooldown skips cannot fall through to another model.
   const maxAttemptsCap = Math.max(
     1,
-    Math.min(fullChain.length, Math.round(options.maxModelAttempts ?? fullChain.length))
+    Math.min(orderedChain.length, Math.round(options.maxModelAttempts ?? orderedChain.length))
   );
+  const fullChain = maxAttemptsCap === 1 ? orderedChain.slice(0, 1) : orderedChain;
   const resolvedThinkingMode: 'light' | 'none' | 'default' =
     options.thinkingMode ?? (options.disableThinking !== false ? 'none' : 'default');
 
@@ -947,7 +949,9 @@ export async function generateJsonWithModelFallback(
 
           if (isTimeoutErrorMessage(msg)) {
             rateLimitedKeyIndices.add(clientIdx);
-            await sleepServerAbortable(1_500);
+            if (clients.length > 1) {
+              await sleepServerAbortable(1_500);
+            }
             break;
           }
 

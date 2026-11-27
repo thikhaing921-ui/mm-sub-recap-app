@@ -134,6 +134,8 @@ interface PipelinePanelProps {
   onRunAutoBlurDetection?: () => void;
   onOpenApiKeysModal?: (tab?: ApiKeysModalTab) => void;
   onDismissError?: () => void;
+  onDownloadPrimarySrt?: () => void;
+  onOpenExportSubtitles?: () => void;
   platformLayout?: PlatformLayoutMode;
   onChangePlatformLayout?: (mode: PlatformLayoutMode) => void;
   hasMasterCacheReady?: boolean;
@@ -189,6 +191,8 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
   onRunAutoBlurDetection,
   onOpenApiKeysModal,
   onDismissError,
+  onDownloadPrimarySrt,
+  onOpenExportSubtitles,
   platformLayout = 'auto',
   onChangePlatformLayout,
   hasMasterCacheReady = false,
@@ -1838,6 +1842,39 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
               </span>
             </div>
           )}
+
+        {!isProcessing && totalSegmentsCount > 0 && onDownloadPrimarySrt && (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onDownloadPrimarySrt}
+              title={
+                uiLanguage === 'my'
+                  ? 'လက်ရှိ စာတန်းထိုးများကို .SRT ဖိုင်အဖြစ် တိုက်ရိုက်ဒေါင်းမည်'
+                  : 'Download subtitles directly as UTF-8 .SRT file'
+              }
+              className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors cursor-pointer font-myanmar shadow-sm"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>{uiLanguage === 'my' ? '.SRT ဒေါင်းမည်' : 'Download .SRT'}</span>
+            </button>
+            {onOpenExportSubtitles && (
+              <button
+                type="button"
+                onClick={onOpenExportSubtitles}
+                title={
+                  uiLanguage === 'my'
+                    ? 'Perfect MY / Slang / Bilingual / Styled .SRT / .ASS ရွေးထုတ်ရန်'
+                    : 'Choose Track (Perfect MY / Slang / Bilingual / Styled .SRT / .ASS)'
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-2 text-[11px] font-semibold rounded-lg bg-slate-900 hover:bg-slate-800 text-emerald-300 border border-emerald-500/35 transition-colors cursor-pointer font-myanmar shrink-0"
+              >
+                <FileText className="w-3.5 h-3.5 shrink-0" />
+                <span>SRT/ASS</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Slice 4: Master Cache Micro-Hint above Primary CTA */}
         {!isProcessing &&

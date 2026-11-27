@@ -82,6 +82,8 @@ const LOWERCASE_MULTI_WORD_LATIN_RE = /\b[a-z]{2,}\s+[a-z]{2,}\b/;
 const STRAY_LOWERCASE_ENGLISH_WORD_RE = /\b[a-z]{4,}\b/;
 // Capitalized 1-2 word proper nouns / brands (e.g. "New York", "Iron Man", "Facebook", "YouTube", "iPhone")
 const PROPER_NOUN_OR_BRAND_RE = /\b(?:[A-Z][A-Za-z0-9'.-]{1,18}|[a-z][A-Z][A-Za-z0-9]{1,16})(?:\s+[A-Z][A-Za-z0-9'.-]{1,18})?\b/g;
+// Mixed-script hybrid typo glued directly to Myanmar letters (e.g. "ကittenဆရာ", "ကCat", "runမယ်")
+const HYBRID_MIXED_SCRIPT_RE = /[\u1000-\u109F][A-Za-z]+|[A-Za-z]+[\u1000-\u109F]/;
 
 const ALLOWED_COMMON_LOANWORDS = new Set([
   'ok',
@@ -190,6 +192,11 @@ export function hasForeignScriptLeak(
   const withoutAllowedLoanwords = sanitized.replace(/\b[A-Za-z]{2,12}\b/g, (word) =>
     ALLOWED_COMMON_LOANWORDS.has(word.toLowerCase()) ? ' ' : word
   );
+
+  // 1B. Mixed-script hybrid typo glued directly to Myanmar script (e.g. "ကittenဆရာ", excluding allowed loanwords)
+  if (HYBRID_MIXED_SCRIPT_RE.test(withoutAllowedLoanwords)) {
+    return true;
+  }
 
   // 2. Any 3+ word English sentence/phrase is a genuine untranslated leak
   if (THREE_PLUS_WORD_LATIN_PHRASE_RE.test(withoutAllowedLoanwords)) {

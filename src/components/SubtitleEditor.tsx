@@ -112,6 +112,7 @@ interface SubtitleEditorProps {
   onOverlayModeChange?: (mode: OverlayDisplayMode) => void;
   onSelectedSegmentChange?: (segment: SubtitleSegment | null) => void;
   onOpenRenderMp4?: () => void;
+  onDownloadPrimarySrt?: () => void;
   autoBlurResult?: AutoBlurDetectionResult | null;
   isDetectingAutoBlur?: boolean;
   onRunAutoBlurDetection?: () => void;
@@ -173,6 +174,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
   onOverlayModeChange,
   onSelectedSegmentChange,
   onOpenRenderMp4,
+  onDownloadPrimarySrt,
   autoBlurResult,
   isDetectingAutoBlur,
   onRunAutoBlurDetection,
@@ -953,6 +955,8 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
           isCinemaMode={isCinemaMode}
           onToggleCinemaMode={() => setIsCinemaMode((prev) => !prev)}
           onOpenRenderMp4={onOpenRenderMp4}
+          onDownloadPrimarySrt={onDownloadPrimarySrt}
+          subtitlesCount={segments.length}
           previewSourceMode={previewSourceMode}
           hasRenderedRecapOutput={hasRenderedRecapOutput}
           onChangePreviewSourceMode={onChangePreviewSourceMode}
@@ -993,6 +997,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
             undoCount={undoCount}
             onUndo={onUndo}
             onShiftAllTimestamps={onShiftAllTimestamps}
+            onDownloadPrimarySrt={onDownloadPrimarySrt}
           />
         )}
       </div>

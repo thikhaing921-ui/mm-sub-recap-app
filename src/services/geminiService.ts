@@ -21,6 +21,7 @@ import { hasForeignScriptLeak } from '../utils/subtitleQualityEngine';
 import { ExtractedAudioChunk } from './ffmpegService';
 import {
   buildWhisperSttPrompt,
+  cleanWhisperRepeatLoopSegments,
   hasSavedGroqApiKey,
   transcribeSingleAudioChunkWithGroq,
 } from './groqService';
@@ -111,12 +112,22 @@ function buildSystemInstruction(
     : 'Return JSON array [{id, burmese, secondary}] preserving every id; `secondary` = concise natural English (no Chinese).';
 
   const styleRules = [
-    '- FAITHFUL MEANING FIRST: Translate the EXACT meaning, intent, names, and actions of each source line accurately into clear, idiomatic Burmese. NEVER guess, invent, or hallucinate unrelated Burmese words.',
+    '- TRANSCREATION OVER LITERAL: Never mirror Chinese/English word order literally. Always ask: "If a real Myanmar person were in this scene, what would naturally come out of their mouth?"',
+    '- FAITHFUL MEANING FIRST: Preserve exact plot meaning, names, intent, and actions cleanly—never invent unrelated lines.',
     isFormalGenre
-      ? '- Use polished broadcast Burmese; 100% pure Myanmar Unicode script (ZERO Chinese/CJK/Japanese/Korean/Thai/untranslated English words).'
-      : '- Strictly natural spoken Burmese (`တယ်/ရဲ့/မှာ/မယ်/ဘူး/ပဲ/နော်`), NEVER literary (`သည်/၏/၌/၎င်း/မည်/ဖြစ်သည်`). 100% pure Myanmar Unicode script (ZERO Chinese/CJK/English leaks).',
+      ? '- Use clear modern broadcast Burmese; 100% pure Myanmar Unicode script (ZERO Chinese/CJK/Japanese/Korean/Thai or hybrid typos).'
+      : '- ANTI-TRANSLATIONESE & PRO-DROP: Strictly natural spoken Burmese (`တယ်/ရဲ့/မှာ/မယ်/ဘူး/ပဲ/နော်`), NEVER literary (`သည်/၏/၌/၎င်း/မည်/ဖြစ်သည်`) or stiff textbook words (`ပြုလုပ်`->`လုပ်`, `ဖြစ်ပေါ်`->`ဖြစ်`, `စတင်`->`စ`, `အလွန်`->`အရမ်း/တော်တော်`, `မည်သို့ပင်ဖြစ်စေ`->`ဘယ်လိုပဲဖြစ်ဖြစ်`). Drop obvious pronouns (`ငါက/မင်းက/သူက/ငါ့ရဲ့`) via natural Pro-Drop and match scene emotion with particles (`...ကွာ`, `...ဟ`, `...လေ`, `...ပေါ့`, `...တုန်း`, `...နော်`). 100% pure Myanmar Unicode script (ZERO CJK/hybrid typos).',
+    '- 4-CATEGORY TERMINOLOGY STANDARD: (1) People/Places: phonetic transliteration only, never literal meaning (`萧炎 -> ရှောင်ယန်`); (2) Ranks/Titles: Myanmar cinema standards (`宗主 -> ဂိုဏ်းချုပ်`, `总裁/霸总 -> CEO / သူဌေးကြီး`); (3) Items/Techniques/Everyday: clear natural Burmese (`剧本 -> ဇာတ်ညွှန်း`, `电钻 -> လျှပ်စစ်ဖောက်စက်`, `限定版 -> Limited Edition`, `纳戒 -> သိုလှောင်လက်စွပ်`); (4) Honorifics & Social Media: relational terms (`师兄 -> ဂိုဏ်းတူအစ်ကို`, `大小姐 -> သခင်မလေး`) & natural social CTAs (`Like, Subscribe, Share လုပ်ပေးကြပါဦး`).',
     '- Speaker pronouns (`speakerGender` / `sceneSpeakerHint` / context): `female` => ကျွန်မ/ညီမ/ရှင့်/ဟ; `male` => ကျွန်တော်/ဗျ/ကွာ; `child` => သား/သမီး; `unknown` => omit subject or use `ငါ` (NEVER default to `ကျွန်တော်`).',
     '- Punchy screen readability (<=2 lines via `\\n`, <=44 chars/line). For `onScreenCaption: true`, output clean dialogue ONLY—no `(စာတန်း)` or `[On-Screen]` tags.',
+  ].join('\n');
+
+  const contrastiveExamples = [
+    'CONTRASTIVE TRANSCREATION PAIRS (Reject ❌ stiff literal translations, use ✅ natural spoken Burmese):',
+    '- "你在干什么？" -> ❌ "မင်းက ဘာကို ပြုလုပ်နေတာလဲ။" | ✅ "ဘာလုပ်နေတာလဲ။"',
+    '- "我真的受够了！" -> ❌ "ငါက တကယ်ကို လုံလောက်အောင် ခံစားပြီးပြီ။" | ✅ "တော်တော်ကို စိတ်ကုန်နေပြီကွာ။"',
+    '- "别管我，快走！" -> ❌ "ငါ့ကို ဂရုမစိုက်နဲ့၊ မြန်မြန်သွား။" | ✅ "ငါ့ကို ထားခဲ့တော့၊ မြန်မြန်ပြေး။"',
+    '- "点赞订阅分享" -> ❌ "သဘောကျတာနှိပ်၊ စာရင်းသွင်း၊ မျှဝေ" | ✅ "Like, Subscribe နဲ့ Share လုပ်ပေးကြပါဦး"',
   ].join('\n');
 
   const fewShotExamples = isSlangMode
@@ -140,6 +151,7 @@ function buildSystemInstruction(
     genreLine,
     outputRule,
     styleRules,
+    contrastiveExamples,
     fewShotExamples,
     glossaryBlock,
   ]
@@ -1173,10 +1185,15 @@ export async function extractGlossaryFromTranscript(
   const systemInstruction = [
     'You are an expert Myanmar (Burmese) subtitle localization Continuity Editor & Series Bible Curator.',
     `Genre context: ${genre}.`,
-    'Analyze the provided subtitle transcript and extract recurring character names, honorifics/titles, sects/organizations, cultivation/fantasy terms, or key locations.',
+    'Analyze the provided subtitle transcript and extract recurring character names, honorifics/titles, sects/ranks, items/techniques/slang, or key locations.',
+    'Follow this 4-CATEGORY TERMINOLOGY STANDARD strictly for every `myanmarTranslation`:',
+    '1. People & Places: Phonetic Burmese transliteration only — do NOT translate literal meaning (e.g., `萧炎 -> ရှောင်ယန်`).',
+    '2. Ranks & Titles: Standard Myanmar drama terms (e.g., `宗主 -> ဂိုဏ်းချုပ်`, `总裁/霸总 -> CEO / သူဌေးကြီး`).',
+    '3. Items, Techniques & Everyday Nouns: Natural meaningful Burmese (e.g., `剧本 -> ဇာတ်ညွှန်း`, `电钻 -> လျှပ်စစ်ဖောက်စက်`, `限定版 -> Limited Edition`, `纳戒 -> သိုလှောင်လက်စွပ်`).',
+    '4. Honorifics & Chinese Slang/Social Terms: Natural spoken Burmese equivalents matching speaker relationship (e.g., `师兄 -> ဂိုဏ်းတူအစ်ကို`, `大小姐 -> သခင်မလေး`), avoiding stiff literal textbook phrasing.',
     'Return ONLY a valid JSON array of objects (no markdown fences, no commentary), each containing:',
     '- "originalTerm": exact name, title, or special term from the transcript',
-    '- "myanmarTranslation": accurate Burmese phonetic transliteration or localized Burmese term',
+    '- "myanmarTranslation": clean Burmese localization following the 4 categories above',
     '- "pronounNote": concise character role & Burmese pronoun rule (e.g., "Male lead - uses ငါ/မင်း with peers, ကျွန်တော်/ဆရာ with elders")',
   ].join('\n');
 
@@ -1482,9 +1499,10 @@ export async function transcribeAudioChunksWithGemini(
     }
   }
 
+  const cleanedSegments = cleanWhisperRepeatLoopSegments(allSegments, onLog);
   onProgress(
     100,
-    `Transcribed ${allSegments.length} total subtitle segments across ${chunks.length} chunk(s) via Gemini Audio STT.`
+    `Transcribed ${cleanedSegments.length} total subtitle segments across ${chunks.length} chunk(s) via Groq Audio STT.`
   );
-  return allSegments;
+  return cleanedSegments;
 }

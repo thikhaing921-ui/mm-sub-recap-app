@@ -3,6 +3,10 @@ import { ExtractedAudioChunk } from './ffmpegService';
 import { LiveProviderRateLimits, recordApiQuotaUsage } from '../utils/quotaTracker';
 import { RawTranscriptSegment, snapSegmentsToSpeechVAD } from '../utils/audioVadSync';
 import {
+  computeCharBigramSimilarity,
+  normalizeForSimilarity,
+} from '../utils/dialogueMergeEngine';
+import {
   getKeyStatus,
   isExplicitDailyRpdText,
   markKeyStatus,
@@ -551,6 +555,70 @@ async function transcribeSingleChunkWithRetry(
   );
 }
 
+function areWhisperLinesNearIdentical(normAnchor: string, normCandidate: string): boolean {
+  if (!normAnchor || !normCandidate) return false;
+  if (normAnchor === normCandidate) return true;
+  const lenA = Array.from(normAnchor).length;
+  const lenB = Array.from(normCandidate).length;
+  if (Math.min(lenA, lenB) < 3) return false;
+  if (computeCharBigramSimilarity(normAnchor, normCandidate) >= 0.82) return true;
+  const coverage = Math.min(lenA, lenB) / Math.max(lenA, lenB);
+  return coverage >= 0.78 && (normAnchor.includes(normCandidate) || normCandidate.includes(normAnchor));
+}
+
+/**
+ * Removes Whisper BGM hallucination loops where 3+ consecutive segments repeat
+ * identical or near-identical normalized text, preserving only the first line.
+ */
+export function cleanWhisperRepeatLoopSegments(
+  segments: SubtitleSegment[],
+  onLog?: (message: string, level?: LogLevel) => void
+): SubtitleSegment[] {
+  if (segments.length < 3) return segments;
+
+  const cleaned: SubtitleSegment[] = [];
+  let removedCount = 0;
+  let i = 0;
+
+  while (i < segments.length) {
+    const anchor = segments[i];
+    const normAnchor = normalizeForSimilarity(anchor.originalText);
+    let runEnd = i + 1;
+
+    if (normAnchor) {
+      while (runEnd < segments.length) {
+        const normCurr = normalizeForSimilarity(segments[runEnd].originalText);
+        if (!areWhisperLinesNearIdentical(normAnchor, normCurr)) {
+          break;
+        }
+        runEnd++;
+      }
+    }
+
+    const runLength = runEnd - i;
+    if (runLength >= 3) {
+      cleaned.push(anchor);
+      removedCount += runLength - 1;
+    } else {
+      for (let k = i; k < runEnd; k++) {
+        cleaned.push(segments[k]);
+      }
+    }
+    i = runEnd;
+  }
+
+  if (removedCount === 0) return segments;
+
+  onLog?.(
+    `[Whisper Cleaner] Removed ${removedCount} repetitive BGM hallucination loop line(s) (3+ consecutive repeats).`,
+    'info'
+  );
+  return cleaned.map((seg, idx) => ({
+    ...seg,
+    id: idx + 1,
+  }));
+}
+
 /**
  * Checks whether the user has at least one saved Groq API key (for fallback or Groq-only mode).
  */
@@ -837,9 +905,10 @@ export async function transcribeAudioChunksWithGroq(
     }
   }
 
+  const cleanedSegments = cleanWhisperRepeatLoopSegments(allSegments, onLog);
   onProgress(
     100,
-    `Transcribed ${allSegments.length} total subtitle segments across ${chunks.length} chunk(s).`
+    `Transcribed ${cleanedSegments.length} total subtitle segments across ${chunks.length} chunk(s).`
   );
-  return allSegments;
+  return cleanedSegments;
 }
