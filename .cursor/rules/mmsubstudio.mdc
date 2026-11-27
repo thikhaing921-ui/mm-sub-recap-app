@@ -1,0 +1,55 @@
+---
+description: MMSubStudio — architecture, AI routing, Windows/FFmpeg, storage, security, and agent workflow (always apply)
+alwaysApply: true
+---
+
+# MMSubStudio — Cursor Agent Rules
+
+ဤ project အတွက် agent သည် အောက်ပါ စည်းမျဉ်းအားလုံးကို လိုက်နာရမည်။ `src/config/aiModels.ts` သည် AI model roster ၏ Single Source of Truth ဖြစ်သည်။
+
+## 1. Minimal Diff & No Wholesale Rewrites
+
+- Large orchestrator files ကို အသစ်ပြန်မရေးပါနှင့်: `src/hooks/useSubtitlePipeline.ts`, `server/routes/recapRoutes.ts`, `src/services/videoRenderService.ts`, `src/services/aiTaskRouter.ts`, နှင့် working monoliths `src/components/recap/MovieRecapPanel.tsx`, `src/components/PipelinePanel.tsx`.
+- Logic အသစ်ကို `src/utils/`, `src/services/`, `server/services/` တွင် focused helper modules အဖြစ် ထုတ်ပြီး existing files သို့ surgical import/diff များသာ လုပ်ပါ။
+- User မတောင်းသည့် UI layout, styling, unrelated features ကို မပြင်ပါနှင့်။
+- Code ပြောင်းပြီးတိုင်း **`npx tsc --noEmit`** လုပ်ပြီး TypeScript error **0** ဖြစ်မှ အလုပ်ပြီးဟု သတ်မှတ်ပါ။
+
+## 2. Local Windows Environment & Native FFmpeg 9.0.2
+
+- App သည် solo-user **Windows PC** တွင် local ပြေးသည်။ Cloud multi-user auth, Redis, S3, Linux-only `/tmp/...` paths မထည့်ပါနှင့်။ Temp paths အတွက် **`os.tmpdir()`** နှင့် **`path.join()`** သာ သုံးပါ။
+- Package manager: **`npm`** သာ။ `pnpm` ကို ဖြစ်အောင် ချုပ်ပါသော script များကို မအတည်ပြုပါနှင့်။
+- Native **`ffmpeg`** / **`ffprobe`** (v9.0.2) ထားရှိသည်။
+  - FFmpeg ခေါ်သည့်အခါ **`-hide_banner`** ပါဝင်စေရန်။
+  - Failure ဖြစ်ပါက log တွင် **`stderr.slice(-1500)`** မှတ်ပါ။
+  - Deprecated flags မသုံးပါ — **`-vsync`** အစား **`-fps_mode`**။
+  - Windows drive colon: `ass=` / `subtitles=` filter paths တွင် **`\\:`** ဖြင့် escape လုပ်ပါ။
+- Large (>500MB) video ကို browser RAM / WASM heap တွင် မတင်ပါနှင့်။ Local Express + native FFmpeg ရရင်မှ နည်းလမ်းကို ရွေးပါ။
+- Server temp dirs (`recap_uploads`, `recap_pre_tts`, `recap_jobs`, `mm-subtitle-ytdlp`, …) ကို GC (startup + periodic TTL) သို့ မှတ်ပုံတင်ပါ။
+
+## 3. Zero-Clash 2-Platform AI Architecture (Free-Tier Only)
+
+- **GitHub Models** ကို active routing, UI, quota monitors မှ **အပြီးရှင်းဖယ်ထားပြီး**။ `githubApiKey?` ကို `.mmproj` backward compat အတွက် optional type field သာကျန်ထားနိုင်သည်။
+- Model strings ကို duplicate မရေးပါ — **`src/config/aiModels.ts`** မှ import/export သုံးပါ။ User UI settings (chunk duration, batch size, TTS speed, `providerRoutingMode`) ကို hook/route အတွင်းမှ တိတ်တဆိတ် override မလုပ်ပါနှင့်။
+- **Stage 2A (Audio STT):** Groq Whisper chain **`whisper-large-v3` → `whisper-large-v3-turbo`**၊ `temperature: '0'`, project `sourceLang` hint, repeat-loop hallucination filtering သိမ်းပါ။
+- **Stage 2B (Vision OCR):** 4-panel (2×2) contact sheets → Gemini Vision **`gemini-3.6-flash` → `gemini-3.5-flash-lite`** primary; fallback Groq Vision **`qwen/qwen3.8-27b`**။ Persistent corner titles (**`yPct < 76`**) ထိမ်းပြီး bottom subtitles (**`yPct >= 76`**) dedupe လုပ်ပါ။
+- **Stage 3 (Burmese translation):** Gemini Quality Chain **`gemini-4-hydrogen` → `gemini-3.8-flash` ONLY** (`GEMINI_QUALITY_TRANSLATE_MODELS`)။ Translation ကို **`flash-lite`** သို့ တိတ်တဆိတ် downgrade မလုပ်ပါနှင့်။ Gemini 3.5+ / 4 models သို့ deprecated **`temperature`** / **`topP`** params မပို့ပါနှင့်။
+- **Key health:** `src/utils/keyHealthStore.ts` — `localStorage` key **`mm_sub_key_health_v1`**၊ `(provider, keyFingerprint, model)` ဖြင့် ခွဲခြား — `rpm_cooldown` (~65s), `rpd_exhausted` (Pacific midnight reset), `busy_503` (~20s), `dead_key` (401/403 သာ)။
+
+## 4. Storage & Multi-Project Isolation
+
+- **localStorage:** settings အပေါ့ပဲ — API key pools, active project pointers, key health, lightweight prefs။
+- **IndexedDB v4** (`workspace_store`, `media_store`, `chunks_store`): heavy state — `segments`, `masterAnalysisCache`, `logs`, `checkpoint`, project-scoped **`media:${projectId}`**, **`chunks:${projectId}`**။ ဤ payloads ကို localStorage သို့ မရွှေ့ပါနှင့်။
+- Project switch လုပ်သည့်အခါ အခြား project ၏ cached media/chunks မပျက်စီးစေရန် scoping ထိန်းပါ။
+- `.mmproj` import/export backward compatibility ထိန်းပါ။
+
+## 5. BYOK, Security & Domain Quality
+
+- **BYOK:** User keys ကို client state မှ per-request ပို့သည်။ Hardcoded API keys မသုံးပါနှင့်။
+- Keys, auth headers, `cookiesText`, `bilibiliSessdata` ကို console/debug log တွင် မထုတ်ပါနှင့်။
+- Remote media URLs: SSRF validation (private/loopback block) မပြုလုပ်မီ server-side fetch မလုပ်ပါ။
+- မြန်မာစာ: standard **Unicode Myanmar** (Zawgyi မသုံးပါ)၊ glossary pronouns စနစ်တကျ၊ foreign-script leak guards၊ recap သည် စကားပြော ပြေပြစ်မြန်မာ။
+
+## 6. Communication (Agent → User)
+
+- User ထံသို့ **ရှင်းလင်းသော မြန်မာဘာသာ** ဖြင့် အကြောင်းပြန်ပါ။ File paths, identifiers, line numbers သည် **English** ဖြင့် ထားနိုင်သည်။
+- ပြုပြင်ပြီးပါက အတိုချုပ်: (1) ပြင်ခဲ့သော files နှင့် အကြောင်းပြချက် (2) စစ်ဆေးရန် အဆင့်များ။
