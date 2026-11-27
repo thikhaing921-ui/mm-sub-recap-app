@@ -1,6 +1,10 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { fetchFile, toBlobURL } from '@ffmpeg/util';
 import { LogLevel } from '../types/subtitle';
+import {
+  checkNativeMediaCapabilities,
+  extractAudioChunksViaNativeServer,
+} from './nativeMediaService';
 
 const CORE_VERSION = '0.12.6';
 const CORE_BASE_URL = `https://unpkg.com/@ffmpeg/core@${CORE_VERSION}/dist/esm`;
@@ -17,6 +21,8 @@ export interface ExtractedAudioChunk {
   startOffsetSeconds?: number;
   measuredDurationExact?: boolean;
 }
+
+export type AudioChunk = ExtractedAudioChunk;
 
 interface BrowserAudioContextCtor {
   new (): AudioContext;
@@ -230,6 +236,36 @@ export async function extractAndChunkAudio(
     safeSegmentSec % 60 === 0
       ? `${safeSegmentSec / 60}-min (${safeSegmentSec}s)`
       : `${safeSegmentSec}s`;
+
+  // Phase 4 Fast-Path: Prefer Local Native FFmpeg via 12MB chunked upload whenever available,
+  // avoiding Browser RAM bloat and slow WASM transcoding on large (50MB–2GB) videos.
+  const nativeCaps = await checkNativeMediaCapabilities().catch(() => ({
+    available: false,
+    hasNativeFfmpeg: false,
+  }));
+  if (nativeCaps.available && nativeCaps.hasNativeFfmpeg) {
+    try {
+      const chunkMinutes = Math.max(1, Math.min(15, Math.round(safeSegmentSec / 60)));
+      let nativeChunks = await extractAudioChunksViaNativeServer(
+        file,
+        chunkMinutes,
+        onProgress,
+        onLog
+      );
+      if (nativeChunks.some((c) => !c.measuredDurationExact)) {
+        nativeChunks = await ensureExactChunkOffsets(nativeChunks, onLog);
+      }
+      if (nativeChunks.length > 0) {
+        return nativeChunks;
+      }
+    } catch (nativeErr: unknown) {
+      const msg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+      onLog(
+        `[Native FFmpeg] Fast-Path unavailable or failed (${msg}) — falling back to FFmpeg WebAssembly...`,
+        'warn'
+      );
+    }
+  }
 
   const ffmpeg = await ensureFFmpegLoaded(onLog, (ratio) => {
     const pct = Math.round(15 + ratio * 75);

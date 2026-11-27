@@ -2779,7 +2779,8 @@ async function runSingleFfmpegCommand(params: {
   const { args, timeoutMs = 120_000, isAborted } = params;
 
   await new Promise<void>((resolve, reject) => {
-    const child = spawn('ffmpeg', args, {
+    const finalArgs = args[0] === '-hide_banner' ? args : ['-hide_banner', ...args];
+    const child = spawn('ffmpeg', finalArgs, {
       stdio: ['ignore', 'ignore', 'pipe'],
     });
 
@@ -2813,7 +2814,7 @@ async function runSingleFfmpegCommand(params: {
     }, timeoutMs);
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1600);
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-3000);
     });
 
     child.on('error', (err) => {
@@ -2830,7 +2831,7 @@ async function runSingleFfmpegCommand(params: {
       } else {
         reject(
           new Error(
-            `FFmpeg exited with code ${code}: ${stderrTail.slice(-400)}`
+            `FFmpeg exited with code ${code}: ${stderrTail.slice(-1500)}`
           )
         );
       }
@@ -3467,7 +3468,7 @@ async function executeMax8sJumpCutFfmpegRender(params: {
   );
   const audioListPath = path.join(jobDir, 'audio_concat_list.txt');
   const audioListContent = polishedAudioPaths
-    .map((p) => `file '${p.replace(/'/g, "'\\''")}'`)
+    .map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
     .join('\n');
   await fs.promises.writeFile(audioListPath, audioListContent, 'utf8');
   const combinedVoicePath = path.join(jobDir, 'combined_voice.wav');
@@ -3578,7 +3579,6 @@ async function executeMax8sJumpCutFfmpegRender(params: {
 
       const assContent = clipAssContents?.[i] || null;
       let clipAssPath: string | null = null;
-      let clipFilterScriptPath: string | null = null;
 
       try {
         let assClause = '';
@@ -3728,13 +3728,8 @@ async function executeMax8sJumpCutFfmpegRender(params: {
 
           const filterComplex = graphParts.join(';\n');
 
-          clipFilterScriptPath = path.join(
-            jobDir,
-            `clip_${String(i).padStart(4, '0')}_filter.txt`
-          );
-          await fs.promises.writeFile(clipFilterScriptPath, filterComplex, 'utf8');
-
           const ffArgs: string[] = [
+            '-hide_banner',
             '-y',
             '-threads',
             '1',
@@ -3749,8 +3744,8 @@ async function executeMax8sJumpCutFfmpegRender(params: {
             ffArgs.push('-i', preparedLogoPath);
           }
           ffArgs.push(
-            '-filter_complex_script',
-            clipFilterScriptPath,
+            '-filter_complex',
+            filterComplex,
             '-map',
             '[vout]',
             '-an',
@@ -3779,9 +3774,6 @@ async function executeMax8sJumpCutFfmpegRender(params: {
         }
       } finally {
         if (clipAssPath) await fs.promises.unlink(clipAssPath).catch(() => {});
-        if (clipFilterScriptPath) {
-          await fs.promises.unlink(clipFilterScriptPath).catch(() => {});
-        }
       }
 
       tsClipPaths[i] = tsPath;
@@ -3815,7 +3807,7 @@ async function executeMax8sJumpCutFfmpegRender(params: {
   const tsListPath = path.join(jobDir, 'ts_concat_list.txt');
   await fs.promises.writeFile(
     tsListPath,
-    tsClipPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
+    tsClipPaths.map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'),
     'utf8'
   );
 

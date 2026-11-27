@@ -397,7 +397,7 @@ export function useSubtitlePipeline({
           stage: 'stage1_ffmpeg',
           stageNumber: 1,
           percent: 2,
-          currentTask: 'Stage 1/4: Extracting & chunking audio via FFmpeg WebAssembly...',
+          currentTask: 'Stage 1/4: Extracting & chunking audio via FFmpeg...',
         });
         appendLog('Stage 1', `Starting FFmpeg audio extraction for "${mediaSource.name}"...`, 'info');
 

@@ -1,0 +1,304 @@
+import type { LogLevel } from '../types/subtitle';
+import type { ExtractedAudioChunk } from './ffmpegService';
+
+export const NATIVE_UPLOAD_CHUNK_SIZE = 12 * 1024 * 1024; // 12 MB per sequential part
+const CAPABILITY_CACHE_TTL_MS = 60_000;
+
+export interface NativeMediaCapabilities {
+  available: boolean;
+  hasNativeFfmpeg: boolean;
+  ffmpegVersion?: string;
+  hardwareEncoder?: string;
+  maxUploadChunkBytes?: number;
+}
+
+interface NativeCapabilityCacheEntry {
+  fetchedAt: number;
+  caps: NativeMediaCapabilities;
+}
+
+let cachedCapabilities: NativeCapabilityCacheEntry | null = null;
+
+export function resetNativeMediaCapabilitiesCache(): void {
+  cachedCapabilities = null;
+}
+
+/**
+ * Checks `/api/media/capabilities` (with a 60s in-memory cache) to verify whether
+ * the local Express server has Native FFmpeg ready for chunked upload + fast processing.
+ */
+export async function checkNativeMediaCapabilities(
+  forceRefresh = false,
+  apiBase = ''
+): Promise<NativeMediaCapabilities> {
+  const now = Date.now();
+  if (!forceRefresh && cachedCapabilities && now - cachedCapabilities.fetchedAt < CAPABILITY_CACHE_TTL_MS) {
+    return cachedCapabilities.caps;
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await fetch(`${apiBase}/api/media/capabilities`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      const caps: NativeMediaCapabilities = { available: false, hasNativeFfmpeg: false };
+      cachedCapabilities = { fetchedAt: now, caps };
+      return caps;
+    }
+
+    const data = (await res.json()) as {
+      hasNativeFfmpeg?: boolean;
+      ffmpegVersion?: string;
+      hardwareEncoder?: string;
+      maxUploadChunkBytes?: number;
+    };
+
+    const caps: NativeMediaCapabilities = {
+      available: true,
+      hasNativeFfmpeg: Boolean(data.hasNativeFfmpeg),
+      ffmpegVersion: data.ffmpegVersion,
+      hardwareEncoder: data.hardwareEncoder,
+      maxUploadChunkBytes: data.maxUploadChunkBytes,
+    };
+    cachedCapabilities = { fetchedAt: now, caps };
+    return caps;
+  } catch {
+    const caps: NativeMediaCapabilities = { available: false, hasNativeFfmpeg: false };
+    cachedCapabilities = { fetchedAt: now, caps };
+    return caps;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export interface ChunkedUploadResult {
+  uploadId: string;
+  fileName: string;
+  inputFileName: string;
+  sizeBytes: number;
+}
+
+/**
+ * Streams a large media File (1GB–2GB+) sequentially to the local Express server
+ * in 12 MB binary slices via `/api/media/chunked-upload/*`, avoiding Browser RAM bloat.
+ */
+export async function uploadFileInChunksToMediaServer(
+  file: File,
+  onProgress?: (percent: number, subText: string) => void,
+  apiBase = ''
+): Promise<ChunkedUploadResult> {
+  const totalBytes = Math.max(0, file.size || 0);
+  const totalParts = Math.max(1, Math.ceil(totalBytes / NATIVE_UPLOAD_CHUNK_SIZE));
+  const safeFileName = file.name || 'source_video.mp4';
+
+  onProgress?.(1, `Initializing 12MB chunked upload (${(totalBytes / (1024 * 1024)).toFixed(1)} MB)...`);
+
+  const initRes = await fetch(`${apiBase}/api/media/chunked-upload/init`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fileName: safeFileName,
+      fileSize: totalBytes,
+      totalParts,
+    }),
+  });
+
+  const initJson = (await initRes.json().catch(() => ({}))) as {
+    ok?: boolean;
+    uploadId?: string;
+    chunkSizeBytes?: number;
+    error?: string;
+  };
+  if (!initRes.ok || !initJson.uploadId) {
+    throw new Error(initJson.error || `Failed to initialize chunked upload (HTTP ${initRes.status}).`);
+  }
+
+  const uploadId = initJson.uploadId;
+  const partSize = Math.max(
+    1024 * 1024,
+    Math.min(NATIVE_UPLOAD_CHUNK_SIZE, initJson.chunkSizeBytes || NATIVE_UPLOAD_CHUNK_SIZE)
+  );
+  const actualTotalParts = Math.max(1, Math.ceil(totalBytes / partSize));
+
+  for (let partIndex = 0; partIndex < actualTotalParts; partIndex++) {
+    const start = partIndex * partSize;
+    const end = Math.min(totalBytes, start + partSize);
+    const slice = file.slice(start, end);
+
+    const query = new URLSearchParams({
+      uploadId,
+      partIndex: String(partIndex),
+      offset: String(start),
+    });
+
+    const partRes = await fetch(`${apiBase}/api/media/chunked-upload/part?${query.toString()}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+      },
+      body: slice,
+    });
+
+    if (!partRes.ok) {
+      const errJson = (await partRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(
+        errJson.error || `Chunked upload failed at part ${partIndex + 1}/${actualTotalParts} (HTTP ${partRes.status}).`
+      );
+    }
+
+    const uploadedMb = (end / (1024 * 1024)).toFixed(1);
+    const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+    const pct = Math.round(((partIndex + 1) / actualTotalParts) * 95);
+    onProgress?.(
+      pct,
+      `Uploading media chunks (${partIndex + 1}/${actualTotalParts} · ${uploadedMb}/${totalMb} MB)...`
+    );
+  }
+
+  const completeRes = await fetch(`${apiBase}/api/media/chunked-upload/complete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      uploadId,
+      expectedSize: totalBytes,
+    }),
+  });
+
+  const completeJson = (await completeRes.json().catch(() => ({}))) as {
+    ok?: boolean;
+    uploadId?: string;
+    fileName?: string;
+    inputFileName?: string;
+    sizeBytes?: number;
+    error?: string;
+  };
+  if (!completeRes.ok || !completeJson.uploadId) {
+    throw new Error(
+      completeJson.error || `Failed to finalize chunked upload (HTTP ${completeRes.status}).`
+    );
+  }
+
+  onProgress?.(100, `Uploaded "${safeFileName}" (${(totalBytes / (1024 * 1024)).toFixed(1)} MB) to local server.`);
+
+  return {
+    uploadId: completeJson.uploadId,
+    fileName: completeJson.fileName || safeFileName,
+    inputFileName: completeJson.inputFileName || 'source_media.mp4',
+    sizeBytes: completeJson.sizeBytes ?? totalBytes,
+  };
+}
+
+interface NativeExtractChunkPayload {
+  index: number;
+  filename: string;
+  sizeBytes: number;
+  durationSeconds: number;
+  startOffsetSeconds: number;
+  measuredDurationExact: boolean;
+  downloadUrl: string;
+}
+
+/**
+ * Extracts 16kHz mono 32kbps MP3 audio chunks on the local Express server using Native FFmpeg,
+ * downloads the compact MP3 segments as Blobs, and returns `ExtractedAudioChunk[]`.
+ */
+export async function extractAudioChunksViaNativeServer(
+  file: File,
+  chunkMinutes: number,
+  onProgress?: (percent: number, subText: string) => void,
+  onLog?: (message: string, level?: LogLevel) => void
+): Promise<ExtractedAudioChunk[]> {
+  const safeChunkMinutes =
+    typeof chunkMinutes === 'number' && Number.isFinite(chunkMinutes) && chunkMinutes >= 1
+      ? Math.max(1, Math.min(15, Math.round(chunkMinutes)))
+      : 5;
+
+  onLog?.(
+    `Using Local Native FFmpeg Fast-Path for "${file.name}" (${(file.size / (1024 * 1024)).toFixed(2)} MB, ${safeChunkMinutes}-min chunks)...`,
+    'info'
+  );
+
+  const upload = await uploadFileInChunksToMediaServer(file, (pct, msg) => {
+    onProgress?.(Math.max(1, Math.min(55, Math.round(pct * 0.55))), msg);
+  });
+
+  onProgress?.(
+    60,
+    `Running Local Native FFmpeg (16kHz mono 32kbps MP3 · ${safeChunkMinutes}-min chunks)...`
+  );
+
+  const extractRes = await fetch('/api/media/extract-audio-chunks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      uploadId: upload.uploadId,
+      chunkMinutes: safeChunkMinutes,
+    }),
+  });
+
+  const extractJson = (await extractRes.json().catch(() => ({}))) as {
+    ok?: boolean;
+    jobId?: string;
+    chunks?: NativeExtractChunkPayload[];
+    error?: string;
+  };
+
+  if (!extractRes.ok || !extractJson.jobId || !Array.isArray(extractJson.chunks) || extractJson.chunks.length === 0) {
+    throw new Error(
+      extractJson.error || `Native FFmpeg audio extraction failed (HTTP ${extractRes.status}).`
+    );
+  }
+
+  const jobId = extractJson.jobId;
+  const serverChunks = extractJson.chunks;
+  const downloaded: ExtractedAudioChunk[] = [];
+
+  try {
+    for (let i = 0; i < serverChunks.length; i++) {
+      const meta = serverChunks[i];
+      const dlRes = await fetch(meta.downloadUrl, { cache: 'no-store' });
+      if (!dlRes.ok) {
+        throw new Error(`Failed to fetch extracted audio chunk ${i + 1}/${serverChunks.length}.`);
+      }
+      const rawBlob = await dlRes.blob();
+      const audioBlob = rawBlob.type === 'audio/mpeg' ? rawBlob : new Blob([rawBlob], { type: 'audio/mpeg' });
+
+      downloaded.push({
+        index: meta.index,
+        filename: meta.filename,
+        blob: audioBlob,
+        sizeBytes: audioBlob.size || meta.sizeBytes,
+        durationSeconds: meta.durationSeconds,
+        startOffsetSeconds: meta.startOffsetSeconds,
+        measuredDurationExact: Boolean(meta.measuredDurationExact),
+      });
+
+      const pct = Math.round(65 + ((i + 1) / serverChunks.length) * 33);
+      onProgress?.(
+        pct,
+        `Downloading extracted MP3 chunk ${i + 1}/${serverChunks.length} from Local FFmpeg...`
+      );
+    }
+  } finally {
+    void fetch(`/api/media/extract-audio-chunks/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+  }
+
+  const totalDurSec = downloaded.reduce((sum, c) => sum + (c.durationSeconds || 0), 0);
+  onProgress?.(
+    100,
+    `Native FFmpeg extracted ${downloaded.length} audio chunk(s) (${totalDurSec.toFixed(1)}s total).`
+  );
+  onLog?.(
+    `[Native FFmpeg] Extracted ${downloaded.length} chunk(s) (${safeChunkMinutes}-min, 16kHz mono 32kbps MP3, ${totalDurSec.toFixed(2)}s total) without WASM memory copy.`,
+    'success'
+  );
+
+  return downloaded;
+}

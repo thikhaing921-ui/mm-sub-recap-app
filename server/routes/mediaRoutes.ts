@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import express, { Router, Request, Response } from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -14,7 +14,19 @@ import {
   ensurePadaukFontDir,
   ensureYtDlpBinary,
   execFileAsync,
+  formatFfmpegStderrError,
 } from '../shared.ts';
+import {
+  NATIVE_UPLOAD_CHUNK_BYTES,
+  clearNativeAudioJobTracker,
+  createNativeUploadSession,
+  findNativeUploadSource,
+  markNativeAudioChunkDownloaded,
+  resolveNativeTempSubdir,
+  runNativeAudioExtractionJob,
+  safeRemoveNativeTempDir,
+  writeNativeUploadChunkPart,
+} from '../services/nativeMediaHelper.ts';
 
 function isYouTubeUrl(rawUrl: string): boolean {
   return /(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/i.test(rawUrl);
@@ -635,23 +647,39 @@ async function downloadBilibiliStreamWithFallback(
 export function createMediaRouter(port: number): Router {
   const router = Router();
 
+  const buildCapabilitiesPayload = async () => {
+    const [ytDlpPath, ffmpegCaps] = await Promise.all([
+      ensureYtDlpBinary().catch(() => ''),
+      detectNativeFfmpegCapabilities(),
+    ]);
+    return {
+      status: 'ok',
+      ok: true,
+      mode: 'server',
+      port,
+      platform: os.platform(),
+      hasYtDlp: Boolean(ytDlpPath),
+      hasNativeFfmpeg: ffmpegCaps.hasNativeFfmpeg,
+      ffmpegVersion: ffmpegCaps.ffmpegVersion,
+      hardwareEncoder: ffmpegCaps.hardwareEncoder,
+      supportsCookiesFromBrowser: true,
+      maxUploadChunkBytes: NATIVE_UPLOAD_CHUNK_BYTES,
+    };
+  };
+
   router.get('/api/system/capabilities', async (_req: Request, res: Response) => {
     try {
-      const [ytDlpPath, ffmpegCaps] = await Promise.all([
-        ensureYtDlpBinary().catch(() => ''),
-        detectNativeFfmpegCapabilities(),
-      ]);
-      res.json({
-        status: 'ok',
-        mode: 'server',
-        port,
-        platform: os.platform(),
-        hasYtDlp: Boolean(ytDlpPath),
-        hasNativeFfmpeg: ffmpegCaps.hasNativeFfmpeg,
-        ffmpegVersion: ffmpegCaps.ffmpegVersion,
-        hardwareEncoder: ffmpegCaps.hardwareEncoder,
-        supportsCookiesFromBrowser: true,
+      res.json(await buildCapabilitiesPayload());
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
       });
+    }
+  });
+
+  router.get('/api/media/capabilities', async (_req: Request, res: Response) => {
+    try {
+      res.json(await buildCapabilitiesPayload());
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : String(err),
@@ -1038,7 +1066,7 @@ export function createMediaRouter(port: number): Router {
           await downloadBilibiliStreamWithFallback(audioUrls, rawAudioM4s, cookieHeader);
           await execFileAsync(
             'ffmpeg',
-            ['-y', '-i', rawAudioM4s, '-vn', '-acodec', 'libmp3lame', '-b:a', '64k', finalMp3],
+            ['-hide_banner', '-y', '-i', rawAudioM4s, '-vn', '-acodec', 'libmp3lame', '-b:a', '64k', finalMp3],
             { timeout: 120000 }
           );
 
@@ -1094,14 +1122,14 @@ export function createMediaRouter(port: number): Router {
 
             await execFileAsync(
               'ffmpeg',
-              ['-y', '-i', rawVideoM4s, '-i', rawAudioM4s, '-c', 'copy', mergedMp4Path],
+              ['-hide_banner', '-y', '-i', rawVideoM4s, '-i', rawAudioM4s, '-c', 'copy', mergedMp4Path],
               { timeout: 120000 }
             );
           } else {
             await downloadBilibiliStreamWithFallback(videoUrls, rawVideoM4s, cookieHeader);
             await execFileAsync(
               'ffmpeg',
-              ['-y', '-i', rawVideoM4s, '-c', 'copy', mergedMp4Path],
+              ['-hide_banner', '-y', '-i', rawVideoM4s, '-c', 'copy', mergedMp4Path],
               { timeout: 120000 }
             );
           }
@@ -1136,7 +1164,7 @@ export function createMediaRouter(port: number): Router {
             const finalMp3 = path.join(jobDir, 'media_audio.mp3');
             await execFileAsync(
               'ffmpeg',
-              ['-y', '-i', rawStream, '-vn', '-acodec', 'libmp3lame', '-b:a', '64k', finalMp3],
+              ['-hide_banner', '-y', '-i', rawStream, '-vn', '-acodec', 'libmp3lame', '-b:a', '64k', finalMp3],
               { timeout: 120000 }
             );
             res.json({
@@ -1653,6 +1681,7 @@ export function createMediaRouter(port: number): Router {
           await execFileAsync(
             'ffmpeg',
             [
+              '-hide_banner',
               '-y',
               '-threads',
               '2',
@@ -1675,6 +1704,7 @@ export function createMediaRouter(port: number): Router {
           await execFileAsync(
             'ffmpeg',
             [
+              '-hide_banner',
               '-y',
               '-threads',
               '2',
@@ -1791,6 +1821,7 @@ export function createMediaRouter(port: number): Router {
                 await execFileAsync(
                   'ffmpeg',
                   [
+                    '-hide_banner',
                     '-y',
                     '-threads',
                     '2',
@@ -1832,6 +1863,7 @@ export function createMediaRouter(port: number): Router {
           await execFileAsync(
             'ffmpeg',
             [
+              '-hide_banner',
               '-y',
               '-threads',
               '2',
@@ -1976,6 +2008,7 @@ export function createMediaRouter(port: number): Router {
           await execFileAsync(
             'ffmpeg',
             [
+              '-hide_banner',
               '-y',
               '-threads',
               '2',
@@ -2019,7 +2052,7 @@ export function createMediaRouter(port: number): Router {
       } catch {
         // ignore
       }
-      const rawMsg = err instanceof Error ? err.message : String(err);
+      const rawMsg = formatFfmpegStderrError(err);
       const friendlyMsg = /Sign in to confirm you.?re not a bot|Requested format is not available/i.test(
         rawMsg
       )
@@ -2097,6 +2130,7 @@ export function createMediaRouter(port: number): Router {
         await execFileAsync(
           'ffmpeg',
           [
+            '-hide_banner',
             '-y',
             '-threads',
             '2',
@@ -2119,6 +2153,7 @@ export function createMediaRouter(port: number): Router {
         await execFileAsync(
           'ffmpeg',
           [
+            '-hide_banner',
             '-y',
             '-threads',
             '2',
@@ -2173,7 +2208,7 @@ export function createMediaRouter(port: number): Router {
         // ignore
       }
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to split video section.',
+        error: formatFfmpegStderrError(err) || 'Failed to split video section.',
       });
     }
   });
@@ -2289,6 +2324,235 @@ export function createMediaRouter(port: number): Router {
   });
 
   // ============================================================================
+  // Phase 4: 12MB Chunked Upload & Local Native FFmpeg Audio Extraction
+  // ============================================================================
+  router.post('/api/media/chunked-upload/init', (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        fileName?: string;
+        fileSize?: number;
+        totalParts?: number;
+      };
+      const meta = createNativeUploadSession({
+        fileName: body.fileName,
+        fileSize: body.fileSize,
+        totalParts: body.totalParts,
+      });
+      res.json({
+        ok: true,
+        uploadId: meta.uploadId,
+        chunkSizeBytes: NATIVE_UPLOAD_CHUNK_BYTES,
+        inputFileName: meta.inputFileName,
+      });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to initialize chunked upload.',
+      });
+    }
+  });
+
+  router.post(
+    '/api/media/chunked-upload/part',
+    express.raw({ type: '*/*', limit: '20mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const uploadId = String(req.query.uploadId || req.headers['x-upload-id'] || '').trim();
+        const partIndex = Number(
+          req.query.partIndex ?? req.query.index ?? req.headers['x-part-index'] ?? 0
+        );
+        const rawOffset = req.query.offset ?? req.headers['x-chunk-offset'];
+        const hasOffset = rawOffset !== undefined && String(rawOffset).trim() !== '';
+        const offset = hasOffset ? Number(rawOffset) : null;
+
+        const uploadDir = resolveNativeTempSubdir(uploadId);
+        if (!uploadDir) {
+          res.status(400).json({ error: 'Invalid uploadId format.' });
+          return;
+        }
+        if (!Number.isInteger(partIndex) || partIndex < 0 || partIndex > 20000) {
+          res.status(400).json({ error: 'Invalid partIndex parameter.' });
+          return;
+        }
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          res.status(400).json({ error: 'Empty binary chunk received.' });
+          return;
+        }
+
+        const sourceInfo = findNativeUploadSource(uploadDir);
+        if (!sourceInfo) {
+          res.status(404).json({ error: 'Chunked upload session not found or expired.' });
+          return;
+        }
+
+        await writeNativeUploadChunkPart({
+          sourcePath: sourceInfo.sourcePath,
+          chunkBuffer: req.body,
+          partIndex,
+          offset,
+        });
+
+        res.json({
+          ok: true,
+          uploadId,
+          partIndex,
+          bytesWritten: req.body.length,
+        });
+      } catch (err: unknown) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to write media upload part.',
+        });
+      }
+    }
+  );
+
+  router.post('/api/media/chunked-upload/complete', (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        uploadId?: string;
+        expectedSize?: number;
+      };
+      const uploadId = String(body.uploadId || '').trim();
+      const uploadDir = resolveNativeTempSubdir(uploadId);
+      if (!uploadDir) {
+        res.status(400).json({ error: 'Invalid uploadId format.' });
+        return;
+      }
+      const sourceInfo = findNativeUploadSource(uploadDir);
+      if (!sourceInfo) {
+        res.status(404).json({ error: 'Uploaded source media not found on server.' });
+        return;
+      }
+
+      const stat = fs.statSync(sourceInfo.sourcePath);
+      const updatedMeta = {
+        ...(sourceInfo.meta || {}),
+        uploadId,
+        inputFileName: sourceInfo.inputFileName,
+        completed: true,
+        actualSize: stat.size,
+        completedAt: Date.now(),
+      };
+      try {
+        fs.writeFileSync(path.join(uploadDir, 'meta.json'), JSON.stringify(updatedMeta), 'utf-8');
+      } catch {
+        // non-fatal
+      }
+
+      res.json({
+        ok: true,
+        uploadId,
+        fileName: sourceInfo.meta?.fileName || sourceInfo.inputFileName,
+        inputFileName: sourceInfo.inputFileName,
+        sizeBytes: stat.size,
+      });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to finalize chunked upload.',
+      });
+    }
+  });
+
+  router.post('/api/media/extract-audio-chunks', async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      uploadId?: string;
+      chunkMinutes?: number;
+      chunkDurationSeconds?: number;
+    };
+
+    const uploadId = String(body.uploadId || '').trim();
+    const uploadDir = resolveNativeTempSubdir(uploadId);
+    if (!uploadDir) {
+      res.status(400).json({ error: 'Invalid uploadId format.' });
+      return;
+    }
+
+    const sourceInfo = findNativeUploadSource(uploadDir);
+    if (!sourceInfo) {
+      res.status(404).json({ error: 'Uploaded media file not found. Please re-upload.' });
+      return;
+    }
+
+    const rawMinutes = Number(body.chunkMinutes);
+    const rawSec = Number(body.chunkDurationSeconds);
+    const chunkSeconds =
+      Number.isFinite(rawMinutes) && rawMinutes >= 1
+        ? Math.max(1, Math.min(15, Math.round(rawMinutes))) * 60
+        : Number.isFinite(rawSec) && rawSec >= 60
+        ? Math.max(60, Math.min(900, Math.round(rawSec)))
+        : 300;
+
+    try {
+      const { jobId, chunks } = await runNativeAudioExtractionJob({
+        sourcePath: sourceInfo.sourcePath,
+        chunkSeconds,
+      });
+
+      // Uploaded source video is no longer needed once MP3 chunks have been written
+      safeRemoveNativeTempDir(uploadDir);
+
+      res.json({
+        ok: true,
+        jobId,
+        uploadId,
+        chunkDurationSeconds: chunkSeconds,
+        chunks,
+      });
+    } catch (err: unknown) {
+      safeRemoveNativeTempDir(uploadDir);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Native FFmpeg audio extraction failed.',
+      });
+    }
+  });
+
+  router.get('/api/media/extract-audio-chunks/:jobId/:index', (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const index = Number(req.params.index);
+    const jobDir = resolveNativeTempSubdir(jobId);
+
+    if (!jobDir || !Number.isInteger(index) || index < 0 || index > 20000) {
+      res.status(400).json({ error: 'Invalid audio chunk request parameters.' });
+      return;
+    }
+
+    const chunkName = `chunk_${String(index).padStart(3, '0')}.mp3`;
+    const chunkPath = path.resolve(jobDir, chunkName);
+    if (!chunkPath.startsWith(jobDir + path.sep) || !fs.existsSync(chunkPath)) {
+      res.status(404).json({ error: 'Extracted audio chunk not found or already cleaned up.' });
+      return;
+    }
+
+    const stat = fs.statSync(chunkPath);
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Cache-Control', 'no-store');
+
+    const stream = fs.createReadStream(chunkPath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    stream.pipe(res);
+
+    res.on('finish', () => {
+      const allDownloaded = markNativeAudioChunkDownloaded(jobId, index);
+      if (allDownloaded || req.query.cleanup === '1') {
+        setTimeout(() => safeRemoveNativeTempDir(jobDir), 3000);
+      }
+    });
+  });
+
+  router.delete('/api/media/extract-audio-chunks/:jobId', (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '').trim();
+    const jobDir = resolveNativeTempSubdir(jobId);
+    if (jobDir) {
+      clearNativeAudioJobTracker(jobId);
+      safeRemoveNativeTempDir(jobDir);
+    }
+    res.json({ ok: true });
+  });
+
+  // ============================================================================
   // Method 2: Native FFmpeg (8x–15x Ultra-Fast) Hardsub Video Burn-in Endpoints
   // ============================================================================
   router.post('/api/media/upload-render-source', (req: Request, res: Response) => {
@@ -2311,9 +2575,11 @@ export function createMediaRouter(port: number): Router {
   });
 
   router.post('/api/media/render-hardsub', async (req: Request, res: Response) => {
+    let cleanupUploadDir: string | null = null;
     try {
       const {
         jobId,
+        uploadId,
         inputFileName = 'source_video.mp4',
         assContent,
         targetWidth = 1280,
@@ -2326,6 +2592,7 @@ export function createMediaRouter(port: number): Router {
         blurBand,
       } = req.body as {
         jobId?: string;
+        uploadId?: string;
         inputFileName?: string;
         assContent?: string;
         targetWidth?: number;
@@ -2347,14 +2614,32 @@ export function createMediaRouter(port: number): Router {
         };
       };
 
-      const cleanJobId = String(jobId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-      const jobDir = path.join(TEMP_MEDIA_ROOT, cleanJobId);
-      const inputVideoPath = path.join(jobDir, path.basename(inputFileName));
+      let cleanJobId = String(jobId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      let jobDir = '';
+      let inputVideoPath = '';
 
-      if (!cleanJobId || !fs.existsSync(inputVideoPath)) {
-        res.status(400).json({ error: 'Uploaded source video not found for Native FFmpeg render.' });
-        return;
+      const cleanUploadId = String(uploadId || '').trim();
+      if (cleanUploadId) {
+        const uploadDir = resolveNativeTempSubdir(cleanUploadId);
+        const sourceInfo = uploadDir ? findNativeUploadSource(uploadDir) : null;
+        if (!uploadDir || !sourceInfo) {
+          res.status(400).json({ error: 'Chunked upload source video not found for Native FFmpeg render.' });
+          return;
+        }
+        const renderJob = createTempJobDir('render');
+        cleanJobId = renderJob.jobId;
+        jobDir = renderJob.jobDir;
+        inputVideoPath = sourceInfo.sourcePath;
+        cleanupUploadDir = uploadDir;
+      } else {
+        jobDir = path.join(TEMP_MEDIA_ROOT, cleanJobId);
+        inputVideoPath = path.join(jobDir, path.basename(inputFileName));
+        if (!cleanJobId || !fs.existsSync(inputVideoPath)) {
+          res.status(400).json({ error: 'Uploaded source video not found for Native FFmpeg render.' });
+          return;
+        }
       }
+
       if (typeof assContent !== 'string') {
         res.status(400).json({ error: 'ASS subtitle content must be a string.' });
         return;
@@ -2389,8 +2674,10 @@ export function createMediaRouter(port: number): Router {
         encoderUsed: renderStats.encoderUsed,
       });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = formatFfmpegStderrError(err);
       res.status(500).json({ error: `Native FFmpeg Render Error: ${msg}` });
+    } finally {
+      safeRemoveNativeTempDir(cleanupUploadDir);
     }
   });
 

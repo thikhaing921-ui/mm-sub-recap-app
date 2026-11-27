@@ -15,6 +15,27 @@ export { detectNativeFfmpegCapabilities, ensurePadaukFontDir };
 
 export const execFileAsync = promisify(execFile);
 
+/**
+ * Extracts the tail of FFmpeg/child-process stderr (last 1,500 chars) so real failure
+ * reasons are never hidden behind leading `ffmpeg version / libavutil` banners.
+ */
+export function formatFfmpegStderrError(err: unknown, maxChars = 1500): string {
+  if (err && typeof err === 'object') {
+    const rec = err as { stderr?: unknown; message?: unknown; code?: unknown };
+    const stderrText = typeof rec.stderr === 'string' ? rec.stderr.trim() : '';
+    if (stderrText) {
+      const codePrefix =
+        rec.code !== undefined && rec.code !== null ? `[exit ${String(rec.code)}] ` : '';
+      return `${codePrefix}${stderrText.slice(-maxChars)}`;
+    }
+    const msg = typeof rec.message === 'string' ? rec.message.trim() : '';
+    if (msg) {
+      return msg.slice(-maxChars);
+    }
+  }
+  return String(err || 'Unknown FFmpeg error').slice(-maxChars);
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -32,9 +53,13 @@ export const RECAP_TEMP_ROOTS: readonly string[] = [
   path.join(os.tmpdir(), 'recap_jobs'),
 ];
 
+export const NATIVE_MEDIA_TEMP_ROOT = path.join(os.tmpdir(), 'mm-subtitle-native-media');
+fs.mkdirSync(NATIVE_MEDIA_TEMP_ROOT, { recursive: true });
+
 export const TEMP_MEDIA_CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 export const TEMP_MEDIA_MAX_AGE_MS = 60 * 60 * 1000; // 60 minutes (1 hour)
 export const RECAP_TEMP_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours for recap upload/render jobs
+export const NATIVE_MEDIA_TEMP_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours for native chunked uploads & audio jobs
 const TEMP_MEDIA_PRESERVED_ENTRIES = new Set(['fonts']);
 
 export function createTempJobDir(prefix: string): { jobId: string; jobDir: string } {
@@ -123,6 +148,7 @@ export function startTempMediaGarbageCollector(): void {
     for (const recapDir of RECAP_TEMP_ROOTS) {
       cleanupExpiredTempMedia(recapDir, RECAP_TEMP_MAX_AGE_MS, isStartupRun);
     }
+    cleanupExpiredTempMedia(NATIVE_MEDIA_TEMP_ROOT, NATIVE_MEDIA_TEMP_MAX_AGE_MS, isStartupRun);
   };
 
   runSweep(true);

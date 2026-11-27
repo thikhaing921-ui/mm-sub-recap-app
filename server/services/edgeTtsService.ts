@@ -352,6 +352,7 @@ export async function synthesizeAndPolishRecapSegment(
     await execFileAsync(
       'ffmpeg',
       [
+        '-hide_banner',
         '-y',
         '-threads',
         '1',

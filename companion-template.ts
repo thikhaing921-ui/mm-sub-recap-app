@@ -161,7 +161,6 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
   const startedAt = Date.now();
   const jobDir = path.dirname(params.outputVideoPath);
   const assPath = path.join(jobDir, 'burnin_subtitles.ass');
-  const filterScriptPath = path.join(jobDir, 'hardsub_filter_complex.txt');
   const hasAssDialogues = Boolean(
     params.assContent && /\bDialogue:\s/i.test(params.assContent)
   );
@@ -169,19 +168,21 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
     fs.writeFileSync(assPath, params.assContent, 'utf-8');
   }
 
-  // Escape path for ffmpeg filter string (handle colons/backslashes on Windows & Linux)
+  // Escape path for ffmpeg filter string (handle colons/backslashes/quotes on Windows & Linux)
   const escapeFilterPath = (p: string) =>
     p.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
 
   const escapedAss = escapeFilterPath(assPath);
-  const escapedFontsDir = escapeFilterPath(params.fontsDir);
+  const escapedFontsDir = params.fontsDir ? escapeFilterPath(params.fontsDir) : '';
 
   const evenW = Math.max(320, Math.round(params.targetWidth / 2) * 2);
   const evenH = Math.max(240, Math.round(params.targetHeight / 2) * 2);
 
   const baseChain = `[0:v]scale=${evenW}:${evenH}:flags=fast_bilinear,fps=${params.fps}`;
   const assFilter = hasAssDialogues
-    ? `ass=filename='${escapedAss}':fontsdir='${escapedFontsDir}'`
+    ? escapedFontsDir
+      ? `ass=filename='${escapedAss}':fontsdir='${escapedFontsDir}'`
+      : `ass=filename='${escapedAss}'`
     : '';
 
   // Permanent Always-On Blur: never gate blur/drawbox with enable='between(...)' so original subtitles
@@ -223,8 +224,6 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
     }
   }
 
-  fs.writeFileSync(filterScriptPath, filterComplex, 'utf-8');
-
   const timeArgs: string[] = [];
   if (typeof params.startTimeSeconds === 'number' && params.startTimeSeconds > 0) {
     timeArgs.push('-ss', String(params.startTimeSeconds.toFixed(3)));
@@ -261,50 +260,60 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
     ],
   });
 
-  let lastErr: unknown = null;
-  try {
-    for (const enc of encodersToTry) {
-      try {
-        const ffArgs = [
-          '-y',
-          ...timeArgs,
-          '-i',
-          params.inputVideoPath,
-          '-filter_complex_script',
-          filterScriptPath,
-          '-map',
-          '[vout]',
-          ...enc.args,
-          ...audioArgs,
-          '-movflags',
-          '+faststart',
-          params.outputVideoPath,
-        ];
-        await execFileAsync('ffmpeg', ffArgs, {
-          timeout: 900000,
-          maxBuffer: 25 * 1024 * 1024,
-        });
-        if (fs.existsSync(params.outputVideoPath) && fs.statSync(params.outputVideoPath).size > 1024) {
-          return {
-            durationElapsedMs: Date.now() - startedAt,
-            encoderUsed: enc.name,
-          };
-        }
-      } catch (err) {
-        lastErr = err;
+  // Use inline `-filter_complex` (universally supported across FFmpeg 4–9; `-filter_complex_script`
+  // was removed in FFmpeg 8/9 and causes exit code 2880417800 AVERROR_OPTION_NOT_FOUND).
+  const formatExecStderr = (err: unknown): Error => {
+    if (err && typeof err === 'object') {
+      const rec = err as { stderr?: unknown; message?: unknown; code?: unknown };
+      const stderrText = typeof rec.stderr === 'string' ? rec.stderr.trim() : '';
+      if (stderrText) {
+        const codeTag = rec.code !== undefined && rec.code !== null ? `[exit ${String(rec.code)}] ` : '';
+        return new Error(`${codeTag}${stderrText.slice(-1500)}`);
+      }
+      if (typeof rec.message === 'string' && rec.message.trim()) {
+        return new Error(rec.message.trim().slice(-1500));
       }
     }
+    return new Error(String(err || 'Native FFmpeg hardsub rendering failed.'));
+  };
 
-    throw lastErr instanceof Error
-      ? lastErr
-      : new Error('Native FFmpeg hardsub rendering failed.');
-  } finally {
+  let lastErr: unknown = null;
+  for (const enc of encodersToTry) {
     try {
-      fs.rmSync(filterScriptPath, { force: true });
-    } catch {
-      // ignore temp script cleanup failure
+      const ffArgs = [
+        '-hide_banner',
+        '-y',
+        ...timeArgs,
+        '-i',
+        params.inputVideoPath,
+        '-filter_complex',
+        filterComplex,
+        '-map',
+        '[vout]',
+        ...enc.args,
+        ...audioArgs,
+        '-movflags',
+        '+faststart',
+        params.outputVideoPath,
+      ];
+      await execFileAsync('ffmpeg', ffArgs, {
+        timeout: 900000,
+        maxBuffer: 25 * 1024 * 1024,
+      });
+      if (fs.existsSync(params.outputVideoPath) && fs.statSync(params.outputVideoPath).size > 1024) {
+        return {
+          durationElapsedMs: Date.now() - startedAt,
+          encoderUsed: enc.name,
+        };
+      }
+    } catch (err) {
+      lastErr = formatExecStderr(err);
     }
   }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('Native FFmpeg hardsub rendering failed.');
 }
 
 /**
@@ -724,7 +733,6 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const assPath = path.join(jobDir, 'burnin_subtitles.ass');
-      const filterScriptPath = path.join(jobDir, 'hardsub_filter_complex.txt');
       fs.writeFileSync(assPath, String(body.assContent || ''), 'utf-8');
       const outputFileName = 'rendered_hardsub.mp4';
       const outputVideoPath = path.join(jobDir, outputFileName);
@@ -808,8 +816,6 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      fs.writeFileSync(filterScriptPath, filterComplex, 'utf-8');
-
       const timeArgs = [];
       if (typeof body.startTimeSeconds === 'number' && body.startTimeSeconds > 0) {
         timeArgs.push('-ss', String(body.startTimeSeconds.toFixed(3)));
@@ -820,36 +826,31 @@ const server = http.createServer(async (req, res) => {
       const audioArgs =
         body.includeAudio !== false ? ['-map', '0:a?', '-c:a', 'aac', '-b:a', '128k'] : ['-an'];
       const startedAt = Date.now();
-      try {
-        await execFileAsync('ffmpeg', [
-          '-y',
-          ...timeArgs,
-          '-i',
-          inputVideoPath,
-          '-filter_complex_script',
-          filterScriptPath,
-          '-map',
-          '[vout]',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'superfast',
-          '-crf',
-          String(crf),
-          '-pix_fmt',
-          'yuv420p',
-          '-threads',
-          '0',
-          ...audioArgs,
-          '-movflags',
-          '+faststart',
-          outputVideoPath,
-        ], { timeout: 900000, maxBuffer: 25 * 1024 * 1024 });
-      } finally {
-        try {
-          fs.rmSync(filterScriptPath, { force: true });
-        } catch {}
-      }
+      await execFileAsync('ffmpeg', [
+        '-hide_banner',
+        '-y',
+        ...timeArgs,
+        '-i',
+        inputVideoPath,
+        '-filter_complex',
+        filterComplex,
+        '-map',
+        '[vout]',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'superfast',
+        '-crf',
+        String(crf),
+        '-pix_fmt',
+        'yuv420p',
+        '-threads',
+        '0',
+        ...audioArgs,
+        '-movflags',
+        '+faststart',
+        outputVideoPath,
+      ], { timeout: 900000, maxBuffer: 25 * 1024 * 1024 });
 
       sendJson(res, 200, {
         downloadUrl: \`http://127.0.0.1:\${PORT}/api/media/download-temp/\${encodeURIComponent(cleanJobId)}/\${encodeURIComponent(outputFileName)}\`,

@@ -30,6 +30,7 @@ import {
   resolveVisualCaptionPosition,
 } from '../utils/visualCaptionLayout';
 import { muxVideoWithOriginalAudio, transcodeRecordedWebmToMp4 } from './ffmpegService';
+import { uploadFileInChunksToMediaServer } from './nativeMediaService';
 import { detectLocalCompanionStatus, loadSavedUrlCookies } from './urlMediaService';
 import {
   BILINGUAL_GAP_CQMIN,
@@ -3093,25 +3094,61 @@ export async function renderHardsubVideoViaNativeFfmpeg(
     statusText:
       companion.mode === 'local_companion'
         ? `Uploading video to Local Companion (${companion.baseUrl}) for 8x–15x Native FFmpeg render...`
-        : 'Uploading video to Native FFmpeg (8x–15x Multi-Core) engine...',
+        : 'Uploading video in 12MB chunks to Native FFmpeg (8x–15x Multi-Core) engine...',
   });
 
-  const uploadRes = await fetch(`${apiBase}/api/media/upload-render-source`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'X-File-Name': encodeURIComponent(mediaFile.name || 'input.mp4'),
-    },
-    body: mediaFile,
-  });
+  let renderSourceRef: { jobId?: string; uploadId?: string; inputFileName?: string } = {};
 
-  const uploadJson = (await uploadRes.json().catch(() => ({}))) as {
-    jobId?: string;
-    inputFileName?: string;
-    error?: string;
-  };
-  if (!uploadRes.ok || !uploadJson.jobId) {
-    throw new Error(uploadJson.error || 'Failed to transfer video to Native FFmpeg engine.');
+  if (companion.mode !== 'local_companion') {
+    try {
+      const chunked = await uploadFileInChunksToMediaServer(
+        mediaFile,
+        (uploadPct, subText) => {
+          onProgress({
+            stage: 'preparing',
+            percent: Math.max(12, Math.min(42, Math.round(12 + uploadPct * 0.3))),
+            currentFrame: 0,
+            totalFrames,
+            statusText: subText,
+          });
+        },
+        apiBase
+      );
+      renderSourceRef = {
+        uploadId: chunked.uploadId,
+        inputFileName: chunked.inputFileName,
+      };
+    } catch (chunkErr: unknown) {
+      const errMsg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+      onLog(
+        `Chunked upload fallback to legacy stream upload (${errMsg})...`,
+        'warn'
+      );
+    }
+  }
+
+  if (!renderSourceRef.uploadId) {
+    const uploadRes = await fetch(`${apiBase}/api/media/upload-render-source`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(mediaFile.name || 'input.mp4'),
+      },
+      body: mediaFile,
+    });
+
+    const uploadJson = (await uploadRes.json().catch(() => ({}))) as {
+      jobId?: string;
+      inputFileName?: string;
+      error?: string;
+    };
+    if (!uploadRes.ok || !uploadJson.jobId) {
+      throw new Error(uploadJson.error || 'Failed to transfer video to Native FFmpeg engine.');
+    }
+    renderSourceRef = {
+      jobId: uploadJson.jobId,
+      inputFileName: uploadJson.inputFileName,
+    };
   }
 
   const persistentBlur = computePersistentBlurRect(width, height, overlayStyle);
@@ -3163,8 +3200,9 @@ export async function renderHardsubVideoViaNativeFfmpeg(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      jobId: uploadJson.jobId,
-      inputFileName: uploadJson.inputFileName,
+      jobId: renderSourceRef.jobId,
+      uploadId: renderSourceRef.uploadId,
+      inputFileName: renderSourceRef.inputFileName,
       assContent,
       targetWidth: width,
       targetHeight: height,
