@@ -1,5 +1,13 @@
 import type { LogLevel } from '../types/subtitle';
+import { parseApiJsonResponse } from '../utils/parseApiJsonResponse';
 import type { ExtractedAudioChunk } from './ffmpegService';
+
+function resolveMediaApiUrl(apiBase: string, apiPath: string): string {
+  const path = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+  if (apiBase) return `${apiBase.replace(/\/+$/, '')}${path}`;
+  if (typeof window !== 'undefined') return `${window.location.origin}${path}`;
+  return path;
+}
 
 export const NATIVE_UPLOAD_CHUNK_SIZE = 12 * 1024 * 1024; // 12 MB per sequential part
 const CAPABILITY_CACHE_TTL_MS = 60_000;
@@ -38,25 +46,25 @@ export async function checkNativeMediaCapabilities(
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 3000);
+  const capabilitiesUrl = resolveMediaApiUrl(apiBase, '/api/media/capabilities');
   try {
-    const res = await fetch(`${apiBase}/api/media/capabilities`, {
+    const res = await fetch(capabilitiesUrl, {
       method: 'GET',
       cache: 'no-store',
       signal: controller.signal,
     });
-    const contentType = res.headers.get('content-type') || '';
-    if (!res.ok || !contentType.includes('application/json')) {
+    if (!res.ok) {
       const caps: NativeMediaCapabilities = { available: false, hasNativeFfmpeg: false };
       cachedCapabilities = { fetchedAt: now, caps };
       return caps;
     }
 
-    const data = (await res.json()) as {
+    const data = await parseApiJsonResponse<{
       hasNativeFfmpeg?: boolean;
       ffmpegVersion?: string;
       hardwareEncoder?: string;
       maxUploadChunkBytes?: number;
-    };
+    }>(res, capabilitiesUrl);
 
     const caps: NativeMediaCapabilities = {
       available: true,
@@ -98,7 +106,8 @@ export async function uploadFileInChunksToMediaServer(
 
   onProgress?.(1, `Initializing 12MB chunked upload (${(totalBytes / (1024 * 1024)).toFixed(1)} MB)...`);
 
-  const initRes = await fetch(`${apiBase}/api/media/chunked-upload/init`, {
+  const initUrl = resolveMediaApiUrl(apiBase, '/api/media/chunked-upload/init');
+  const initRes = await fetch(initUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -108,14 +117,16 @@ export async function uploadFileInChunksToMediaServer(
     }),
   });
 
-  const initJson = (await initRes.json().catch(() => ({}))) as {
+  const initJson = await parseApiJsonResponse<{
     ok?: boolean;
     uploadId?: string;
     chunkSizeBytes?: number;
     error?: string;
-  };
+  }>(initRes, initUrl);
   if (!initRes.ok || !initJson.uploadId) {
-    throw new Error(initJson.error || `Failed to initialize chunked upload (HTTP ${initRes.status}).`);
+    throw new Error(
+      initJson.error || `Failed to initialize chunked upload (HTTP ${initRes.status} at ${initUrl}).`
+    );
   }
 
   const uploadId = initJson.uploadId;
@@ -136,7 +147,11 @@ export async function uploadFileInChunksToMediaServer(
       offset: String(start),
     });
 
-    const partRes = await fetch(`${apiBase}/api/media/chunked-upload/part?${query.toString()}`, {
+    const partUrl = resolveMediaApiUrl(
+      apiBase,
+      `/api/media/chunked-upload/part?${query.toString()}`
+    );
+    const partRes = await fetch(partUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/octet-stream',
@@ -145,9 +160,10 @@ export async function uploadFileInChunksToMediaServer(
     });
 
     if (!partRes.ok) {
-      const errJson = (await partRes.json().catch(() => ({}))) as { error?: string };
+      const errJson = await parseApiJsonResponse<{ error?: string }>(partRes, partUrl);
       throw new Error(
-        errJson.error || `Chunked upload failed at part ${partIndex + 1}/${actualTotalParts} (HTTP ${partRes.status}).`
+        errJson.error ||
+          `Chunked upload failed at part ${partIndex + 1}/${actualTotalParts} (HTTP ${partRes.status} at ${partUrl}).`
       );
     }
 
@@ -160,7 +176,8 @@ export async function uploadFileInChunksToMediaServer(
     );
   }
 
-  const completeRes = await fetch(`${apiBase}/api/media/chunked-upload/complete`, {
+  const completeUrl = resolveMediaApiUrl(apiBase, '/api/media/chunked-upload/complete');
+  const completeRes = await fetch(completeUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -169,17 +186,18 @@ export async function uploadFileInChunksToMediaServer(
     }),
   });
 
-  const completeJson = (await completeRes.json().catch(() => ({}))) as {
+  const completeJson = await parseApiJsonResponse<{
     ok?: boolean;
     uploadId?: string;
     fileName?: string;
     inputFileName?: string;
     sizeBytes?: number;
     error?: string;
-  };
+  }>(completeRes, completeUrl);
   if (!completeRes.ok || !completeJson.uploadId) {
     throw new Error(
-      completeJson.error || `Failed to finalize chunked upload (HTTP ${completeRes.status}).`
+      completeJson.error ||
+        `Failed to finalize chunked upload (HTTP ${completeRes.status} at ${completeUrl}).`
     );
   }
 
@@ -232,7 +250,8 @@ export async function extractAudioChunksViaNativeServer(
     `Running Local Native FFmpeg (16kHz mono 32kbps MP3 · ${safeChunkMinutes}-min chunks)...`
   );
 
-  const extractRes = await fetch('/api/media/extract-audio-chunks', {
+  const extractUrl = resolveMediaApiUrl('', '/api/media/extract-audio-chunks');
+  const extractRes = await fetch(extractUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -241,16 +260,17 @@ export async function extractAudioChunksViaNativeServer(
     }),
   });
 
-  const extractJson = (await extractRes.json().catch(() => ({}))) as {
+  const extractJson = await parseApiJsonResponse<{
     ok?: boolean;
     jobId?: string;
     chunks?: NativeExtractChunkPayload[];
     error?: string;
-  };
+  }>(extractRes, extractUrl);
 
   if (!extractRes.ok || !extractJson.jobId || !Array.isArray(extractJson.chunks) || extractJson.chunks.length === 0) {
     throw new Error(
-      extractJson.error || `Native FFmpeg audio extraction failed (HTTP ${extractRes.status}).`
+      extractJson.error ||
+        `Native FFmpeg audio extraction failed (HTTP ${extractRes.status} at ${extractUrl}).`
     );
   }
 
@@ -339,7 +359,8 @@ export async function extractVisionFramesViaNativeFfmpeg(
     options?.onProgress?.(Math.max(5, Math.min(55, Math.round(pct * 0.55))));
   });
 
-  const res = await fetch('/api/media/extract-vision-frames', {
+  const visionUrl = resolveMediaApiUrl('', '/api/media/extract-vision-frames');
+  const res = await fetch(visionUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -351,14 +372,16 @@ export async function extractVisionFramesViaNativeFfmpeg(
     }),
   });
 
-  const json = (await res.json().catch(() => ({}))) as {
+  const json = await parseApiJsonResponse<{
     ok?: boolean;
     frames?: NativeVisionExtractedFrame[];
     error?: string;
-  };
+  }>(res, visionUrl);
 
   if (!res.ok || !Array.isArray(json.frames)) {
-    throw new Error(json.error || `Native FFmpeg vision frame extraction failed (HTTP ${res.status}).`);
+    throw new Error(
+      json.error || `Native FFmpeg vision frame extraction failed (HTTP ${res.status} at ${visionUrl}).`
+    );
   }
 
   options?.onProgress?.(100);

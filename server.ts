@@ -94,7 +94,11 @@ async function startServer() {
     });
   });
 
-  app.use('/api', (err: unknown, req: Request, res: Response, next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api/')) {
+      next(err);
+      return;
+    }
     if (res.headersSent) {
       next(err);
       return;

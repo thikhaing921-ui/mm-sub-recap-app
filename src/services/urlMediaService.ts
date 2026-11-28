@@ -1,3 +1,5 @@
+import { parseApiJsonResponse } from '../utils/parseApiJsonResponse';
+
 export type UrlFetchMode = 'smart_auto' | 'subtitles_only' | 'audio_only' | 'full_video';
 export type UrlPreferredResolution = '1080p' | '720p' | '480p';
 
@@ -122,30 +124,6 @@ const URL_COOKIE_STORAGE_KEYS = {
 };
 
 export const DEFAULT_COMPANION_URL = 'http://127.0.0.1:48765';
-
-async function parseApiJsonResponse<T>(response: Response, requestUrl: string): Promise<T> {
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  const text = (await response.text()).trim();
-  const looksHtml =
-    text.startsWith('<!DOCTYPE') ||
-    text.startsWith('<!doctype') ||
-    text.startsWith('<html') ||
-    (text.startsWith('<') && !contentType.includes('application/json'));
-
-  if (looksHtml) {
-    throw new Error(
-      `API မှ JSON မရရှိပါ (HTTP ${response.status}) — ${requestUrl} က HTML ပြန်ပို့ခဲ့သည်။ npm run dev ဖြင့် Express+API စတင်ထားပြီး Companion URL သည် port 48765 မှန်ကန်မှုကို စစ်ပါ။`
-    );
-  }
-  if (!text) return {} as T;
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error(
-      `API မှ JSON မရရှိပါ (HTTP ${response.status}) — ${requestUrl}: ${text.slice(0, 160)}`
-    );
-  }
-}
 
 export function loadSavedUrlCookies(): {
   cookiesText: string;
