@@ -1283,8 +1283,8 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-medium text-slate-300 font-myanmar">
                       {uiLanguage === 'my'
-                        ? 'cookies.txt — YouTube, Bilibili, TikTok, Douyin, Rednote'
-                        : 'cookies.txt — YouTube, Bilibili, TikTok, Douyin, Rednote'}
+                        ? 'cookies.txt — YouTube, Bilibili, TikTok, Douyin, Rednote/Xiaohongshu'
+                        : 'cookies.txt — YouTube, Bilibili, TikTok, Douyin, Rednote/Xiaohongshu'}
                     </span>
                     <div className="flex items-center gap-1.5">
                       <button
