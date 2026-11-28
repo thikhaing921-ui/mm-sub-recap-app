@@ -241,7 +241,8 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
   const refreshCompanionStatus = async () => {
     setIsCheckingCompanion(true);
     try {
-      const status = await detectLocalCompanionStatus();
+      const saved = loadSavedUrlCookies();
+      const status = await detectLocalCompanionStatus(saved.companionUrl);
       setCompanionStatus(status);
     } finally {
       setIsCheckingCompanion(false);

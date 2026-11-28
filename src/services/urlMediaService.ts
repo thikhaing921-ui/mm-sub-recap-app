@@ -123,6 +123,30 @@ const URL_COOKIE_STORAGE_KEYS = {
 
 export const DEFAULT_COMPANION_URL = 'http://127.0.0.1:48765';
 
+async function parseApiJsonResponse<T>(response: Response, requestUrl: string): Promise<T> {
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const text = (await response.text()).trim();
+  const looksHtml =
+    text.startsWith('<!DOCTYPE') ||
+    text.startsWith('<!doctype') ||
+    text.startsWith('<html') ||
+    (text.startsWith('<') && !contentType.includes('application/json'));
+
+  if (looksHtml) {
+    throw new Error(
+      `API မှ JSON မရရှိပါ (HTTP ${response.status}) — ${requestUrl} က HTML ပြန်ပို့ခဲ့သည်။ npm run dev ဖြင့် Express+API စတင်ထားပြီး Companion URL သည် port 48765 မှန်ကန်မှုကို စစ်ပါ။`
+    );
+  }
+  if (!text) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(
+      `API မှ JSON မရရှိပါ (HTTP ${response.status}) — ${requestUrl}: ${text.slice(0, 160)}`
+    );
+  }
+}
+
 export function loadSavedUrlCookies(): {
   cookiesText: string;
   bilibiliSessdata: string;
@@ -132,15 +156,8 @@ export function loadSavedUrlCookies(): {
   try {
     const rawBrowser = (localStorage.getItem(URL_COOKIE_STORAGE_KEYS.COOKIES_FROM_BROWSER) ||
       'none') as BrowserCookieSource;
-    const isLocalhostWindow =
-      typeof window !== 'undefined' &&
-      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
     const defaultBrowser: BrowserCookieSource =
-      rawBrowser && rawBrowser !== 'none'
-        ? rawBrowser
-        : isLocalhostWindow
-        ? 'chrome'
-        : 'none';
+      rawBrowser && rawBrowser !== 'none' ? rawBrowser : 'none';
 
     return {
       cookiesText: localStorage.getItem(URL_COOKIE_STORAGE_KEYS.COOKIES_TXT) || '',
@@ -192,34 +209,39 @@ export async function detectLocalCompanionStatus(
   const targetCompanion = (customCompanionUrl || DEFAULT_COMPANION_URL).replace(/\/+$/, '');
 
   // 1. Try probing Local Companion on 127.0.0.1:48765 first
+  const companionCapabilitiesUrl = `${targetCompanion}/api/system/capabilities`;
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1800);
-    const resp = await fetch(`${targetCompanion}/api/system/capabilities`, {
+    const resp = await fetch(companionCapabilitiesUrl, {
       signal: controller.signal,
     });
     clearTimeout(timer);
     if (resp.ok) {
-      const data = (await resp.json()) as {
+      const data = await parseApiJsonResponse<{
+        mode?: string;
+        status?: string;
         hasYtDlp?: boolean;
         ytDlpVersion?: string;
         hasNativeFfmpeg?: boolean;
         ffmpegVersion?: string;
         hardwareEncoder?: string;
-      };
-      return {
-        mode: 'local_companion',
-        connected: true,
-        baseUrl: targetCompanion,
-        hasYtDlp: Boolean(data.hasYtDlp),
-        ytDlpVersion: data.ytDlpVersion,
-        hasNativeFfmpeg: Boolean(data.hasNativeFfmpeg),
-        ffmpegVersion: data.ffmpegVersion,
-        hardwareEncoder: data.hardwareEncoder || 'Native FFmpeg (8x-15x)',
-      };
+      }>(resp, companionCapabilitiesUrl);
+      if (data.mode === 'local_companion') {
+        return {
+          mode: 'local_companion',
+          connected: true,
+          baseUrl: targetCompanion,
+          hasYtDlp: Boolean(data.hasYtDlp),
+          ytDlpVersion: data.ytDlpVersion,
+          hasNativeFfmpeg: Boolean(data.hasNativeFfmpeg),
+          ffmpegVersion: data.ffmpegVersion,
+          hardwareEncoder: data.hardwareEncoder || 'Native FFmpeg (8x-15x)',
+        };
+      }
     }
   } catch {
-    // Local companion port 48765 not running
+    // Local companion port 48765 not running or non-companion host
   }
 
   // 2. Check current server capabilities (/api/system/capabilities)
@@ -227,16 +249,20 @@ export async function detectLocalCompanionStatus(
     typeof window !== 'undefined' &&
     (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
+  const serverCapabilitiesUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/system/capabilities`
+      : '/api/system/capabilities';
   try {
     const resp = await fetch('/api/system/capabilities');
     if (resp.ok) {
-      const data = (await resp.json()) as {
+      const data = await parseApiJsonResponse<{
         hasYtDlp?: boolean;
         ytDlpVersion?: string;
         hasNativeFfmpeg?: boolean;
         ffmpegVersion?: string;
         hardwareEncoder?: string;
-      };
+      }>(resp, serverCapabilitiesUrl);
       return {
         mode: isLocalhostOrigin ? 'localhost_server' : 'cloud_server',
         connected: isLocalhostOrigin,
@@ -271,28 +297,28 @@ export async function inspectRemoteVideoUrl(
   const activeBrowserCookie = cookiesFromBrowser ?? saved.cookiesFromBrowser;
   const companion = await detectLocalCompanionStatus(saved.companionUrl);
   const apiBase = companion.mode === 'local_companion' ? companion.baseUrl : '';
-  const effectiveBrowserCookie =
-    companion.mode === 'local_companion' && activeBrowserCookie === 'none'
-      ? 'chrome'
-      : activeBrowserCookie;
+  const resolvedCookiesText = cookiesText ?? saved.cookiesText;
+  const resolvedBilibiliSessdata = bilibiliSessdata ?? saved.bilibiliSessdata;
 
-  const response = await fetch(`${apiBase}/api/media/inspect-url`, {
+  const inspectUrl = `${apiBase}/api/media/inspect-url`;
+  const response = await fetch(inspectUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       url: url.trim(),
-      cookiesText: cookiesText || undefined,
-      bilibiliSessdata: bilibiliSessdata || undefined,
+      cookiesText: resolvedCookiesText || undefined,
+      bilibiliSessdata: resolvedBilibiliSessdata || undefined,
       cookiesFromBrowser:
-        effectiveBrowserCookie && effectiveBrowserCookie !== 'none'
-          ? effectiveBrowserCookie
+        activeBrowserCookie && activeBrowserCookie !== 'none'
+          ? activeBrowserCookie
           : undefined,
     }),
   });
 
-  const data = (await response.json().catch(() => ({}))) as Partial<UrlInspectResult> & {
-    error?: string;
-  };
+  const data = await parseApiJsonResponse<Partial<UrlInspectResult> & { error?: string }>(
+    response,
+    inspectUrl
+  );
 
   if (!response.ok) {
     throw new Error(data.error || `Failed to inspect URL (HTTP ${response.status}).`);
@@ -323,41 +349,49 @@ export async function fetchRemoteVideoAndSubtitles(
   const activeBrowserCookie = cookiesFromBrowser ?? saved.cookiesFromBrowser;
   const companion = await detectLocalCompanionStatus(saved.companionUrl);
   const apiBase = companion.mode === 'local_companion' ? companion.baseUrl : '';
-  const effectiveBrowserCookie =
-    companion.mode === 'local_companion' && activeBrowserCookie === 'none'
-      ? 'chrome'
-      : activeBrowserCookie;
+  const resolvedCookiesText = cookiesText ?? saved.cookiesText;
+  const resolvedBilibiliSessdata = bilibiliSessdata ?? saved.bilibiliSessdata;
+  const hasCookieFile = Boolean(resolvedCookiesText.trim() || resolvedBilibiliSessdata.trim());
+  const companionAuthHint =
+    activeBrowserCookie !== 'none'
+      ? `--cookies-from-browser ${activeBrowserCookie}`
+      : hasCookieFile
+      ? 'cookies.txt'
+      : 'အမည်မသိ (လက်မှတ်မထည့်)';
 
   onProgress?.(
     companion.mode === 'local_companion'
-      ? `Local Companion (${companion.baseUrl}) မှ --cookies-from-browser ${effectiveBrowserCookie} ဖြင့် ဆွဲထုတ်နေပါသည်...`
+      ? `Local Companion (${companion.baseUrl}) မှ ${companionAuthHint} ဖြင့် ဆွဲထုတ်နေပါသည်...`
       : fetchMode === 'subtitles_only'
       ? 'Extracting CC/AI subtitles from video link via yt-dlp...'
       : `Running yt-dlp${
-          effectiveBrowserCookie !== 'none'
-            ? ` (--cookies-from-browser ${effectiveBrowserCookie})`
+          activeBrowserCookie !== 'none'
+            ? ` (--cookies-from-browser ${activeBrowserCookie})`
+            : hasCookieFile
+            ? ' (--cookies file)'
             : ''
         }: checking CC subtitles & fetching media stream...`,
     15
   );
 
-  const response = await fetch(`${apiBase}/api/media/fetch-url`, {
+  const fetchUrl = `${apiBase}/api/media/fetch-url`;
+  const response = await fetch(fetchUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       url: url.trim(),
       fetchMode,
       preferredResolution,
-      cookiesText: cookiesText || undefined,
-      bilibiliSessdata: bilibiliSessdata || undefined,
+      cookiesText: resolvedCookiesText || undefined,
+      bilibiliSessdata: resolvedBilibiliSessdata || undefined,
       cookiesFromBrowser:
-        effectiveBrowserCookie && effectiveBrowserCookie !== 'none'
-          ? effectiveBrowserCookie
+        activeBrowserCookie && activeBrowserCookie !== 'none'
+          ? activeBrowserCookie
           : undefined,
     }),
   });
 
-  const data = (await response.json().catch(() => ({}))) as {
+  const data = await parseApiJsonResponse<{
     title?: string;
     duration?: number;
     extractor?: string;
@@ -368,7 +402,7 @@ export async function fetchRemoteVideoAndSubtitles(
     mediaFileName?: string | null;
     mediaMimeType?: string | null;
     error?: string;
-  };
+  }>(response, fetchUrl);
 
   if (!response.ok) {
     throw new Error(data.error || `Failed to fetch URL (HTTP ${response.status}).`);
@@ -543,10 +577,6 @@ export async function fetchRemoteVideoSection(
   const activeBrowserCookie = params.cookiesFromBrowser ?? saved.cookiesFromBrowser;
   const companion = await detectLocalCompanionStatus(saved.companionUrl);
   const sectionApiBase = '';
-  const effectiveBrowserCookie =
-    companion.mode === 'local_companion' && activeBrowserCookie === 'none'
-      ? 'chrome'
-      : activeBrowserCookie;
 
   params.onProgress?.(
     `Part ${params.partNumber}: Server မှ ${Math.floor(params.startSec / 60)}m–${Math.ceil(
@@ -555,7 +585,8 @@ export async function fetchRemoteVideoSection(
     15
   );
 
-  const response = await fetch(`${sectionApiBase}/api/media/fetch-section`, {
+  const sectionUrl = `${sectionApiBase}/api/media/fetch-section`;
+  const response = await fetch(sectionUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
@@ -568,13 +599,13 @@ export async function fetchRemoteVideoSection(
       cookiesText: params.cookiesText || undefined,
       bilibiliSessdata: params.bilibiliSessdata || undefined,
       cookiesFromBrowser:
-        effectiveBrowserCookie && effectiveBrowserCookie !== 'none'
-          ? effectiveBrowserCookie
+        activeBrowserCookie && activeBrowserCookie !== 'none'
+          ? activeBrowserCookie
           : undefined,
     }),
   });
 
-  const data = (await response.json().catch(() => ({}))) as {
+  const data = await parseApiJsonResponse<{
     ok?: boolean;
     mediaDownloadUrl?: string;
     mediaFileName?: string;
@@ -583,7 +614,7 @@ export async function fetchRemoteVideoSection(
     actualDurationSec?: number;
     strategy?: string;
     error?: string;
-  };
+  }>(response, sectionUrl);
 
   if (!response.ok || !data.mediaDownloadUrl || !data.mediaFileName) {
     throw new Error(

@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import {
   generateStandaloneCompanionScriptMjs,
+  mapYtDlpWindowsCookieLockError,
   runNativeFfmpegHardsub,
   sanitizeBrowserCookieSource,
 } from '../../companion-template.ts';
@@ -889,10 +890,15 @@ export function createMediaRouter(port: number): Router {
           return;
         }
       }
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const friendlyMsg = /Sign in to confirm you.?re not a bot/i.test(rawMsg)
-        ? 'Cloud Server IP ကို YouTube Bot-Check ကန့်သတ်ထားပါသည် — အောက်ပါ "⚡ မိမိစက်/ဖုန်း IP Hybrid စနစ်" ဖြင့် 1-Click ဆွဲချပြီး တိုက်ရိုက် ဘာသာပြန်နိုင်ပါသည်။'
-        : rawMsg;
+      const rawMsg =
+        err instanceof Error
+          ? String((err as Error & { stderr?: string }).stderr || err.message)
+          : String(err);
+      const friendlyMsg =
+        mapYtDlpWindowsCookieLockError(rawMsg) ??
+        (/Sign in to confirm you.?re not a bot/i.test(rawMsg)
+          ? 'Cloud Server IP ကို YouTube Bot-Check ကန့်သတ်ထားပါသည် — အောက်ပါ "⚡ မိမိစက်/ဖုန်း IP Hybrid စနစ်" ဖြင့် 1-Click ဆွဲချပြီး တိုက်ရိုက် ဘာသာပြန်နိုင်ပါသည်။'
+          : rawMsg);
       res.status(500).json({
         error: `Failed to inspect URL: ${friendlyMsg}`,
       });
@@ -1615,12 +1621,15 @@ export function createMediaRouter(port: number): Router {
       } catch {
         // ignore
       }
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const friendlyMsg = /Sign in to confirm you.?re not a bot|Requested format is not available/i.test(
-        rawMsg
-      )
-        ? 'Cloud Server IP ကို YouTube Bot-Check ကန့်သတ်ထားပါသည် — အောက်ပါ "⚡ မိမိစက်/ဖုန်း IP Hybrid စနစ်" ခလုတ်များဖြင့် မိမိဖုန်း/စက်မှ .srt သို့မဟုတ် .mp4 ကို 1-Click ဆွဲချပြီး တိုက်ရိုက် အလိုအလျောက် ဘာသာပြန်နိုင်ပါသည်။'
-        : rawMsg;
+      const rawMsg =
+        err instanceof Error
+          ? String((err as Error & { stderr?: string }).stderr || err.message)
+          : String(err);
+      const friendlyMsg =
+        mapYtDlpWindowsCookieLockError(rawMsg) ??
+        (/Sign in to confirm you.?re not a bot|Requested format is not available/i.test(rawMsg)
+          ? 'Cloud Server IP ကို YouTube Bot-Check ကန့်သတ်ထားပါသည် — အောက်ပါ "⚡ မိမိစက်/ဖုန်း IP Hybrid စနစ်" ခလုတ်များဖြင့် မိမိဖုန်း/စက်မှ .srt သို့မဟုတ် .mp4 ကို 1-Click ဆွဲချပြီး တိုက်ရိုက် အလိုအလျောက် ဘာသာပြန်နိုင်ပါသည်။'
+          : rawMsg);
       res.status(500).json({
         error: friendlyMsg,
       });
@@ -2065,11 +2074,11 @@ export function createMediaRouter(port: number): Router {
         // ignore
       }
       const rawMsg = formatFfmpegStderrError(err);
-      const friendlyMsg = /Sign in to confirm you.?re not a bot|Requested format is not available/i.test(
-        rawMsg
-      )
-        ? 'Cloud Server IP ကို YouTube Bot-Check ကန့်သတ်ထားပါသည် — Cookies ထည့်သွင်းပါ သို့မဟုတ် Local MP4 ဖိုင်ဖြင့် Part-by-Part သုံးစွဲပါ။'
-        : rawMsg;
+      const friendlyMsg =
+        mapYtDlpWindowsCookieLockError(rawMsg) ??
+        (/Sign in to confirm you.?re not a bot|Requested format is not available/i.test(rawMsg)
+          ? 'Cloud Server IP ကို YouTube Bot-Check ကန့်သတ်ထားပါသည် — Cookies ထည့်သွင်းပါ သို့မဟုတ် Local MP4 ဖိုင်ဖြင့် Part-by-Part သုံးစွဲပါ။'
+          : rawMsg);
       res.status(500).json({ error: friendlyMsg });
     }
   });
