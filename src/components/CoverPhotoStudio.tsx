@@ -19,6 +19,8 @@ type FrameSlot = ExtractedCoverFrame & { slot: 'a' | 'b' | 'c' | 'custom' };
 interface CoverPhotoStudioProps {
   uiLanguage: UILanguage;
   projectTitle: string;
+  /** Stable scope key (e.g. active project id) — resets local cover UI on switch */
+  projectScopeKey: string;
   mediaFile: File | null;
   promoKit: PromoKitResult | null;
   getPreviewCurrentTime?: () => number;
@@ -28,6 +30,7 @@ interface CoverPhotoStudioProps {
 export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
   uiLanguage,
   projectTitle,
+  projectScopeKey,
   mediaFile,
   promoKit,
   getPreviewCurrentTime,
@@ -51,20 +54,49 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewDebounceRef = useRef<number | null>(null);
+  const extractGenRef = useRef(0);
+  const extractAbortRef = useRef<AbortController | null>(null);
+
+  const mediaScopeKey = mediaFile
+    ? `${mediaFile.name}|${mediaFile.size}|${mediaFile.lastModified}`
+    : '';
 
   useEffect(() => {
-    if (promoKit?.coverHeadline && !headline.trim()) {
-      setHeadline(promoKit.coverHeadline);
-    }
-  }, [promoKit?.coverHeadline, headline]);
+    extractAbortRef.current?.abort();
+    extractAbortRef.current = null;
+    extractGenRef.current += 1;
+    setFrames([]);
+    setCustomFrame(null);
+    setSelectedKey('a');
+    setExtractError(null);
+    setHeadline(promoKit?.coverHeadline || '');
+    setBadgeText('');
+    setAspectRatio('16:9');
+    setVerticalMode('blur-backdrop');
+    setAccent('gold');
+  }, [projectScopeKey, mediaScopeKey, promoKit?.generatedAt, promoKit?.coverHeadline]);
+
+  useEffect(() => {
+    return () => {
+      extractAbortRef.current?.abort();
+    };
+  }, []);
 
   const runExtraction = useCallback(async () => {
     if (!mediaFile || !isVideo) return;
+    extractAbortRef.current?.abort();
+    const controller = new AbortController();
+    extractAbortRef.current = controller;
+    const gen = ++extractGenRef.current;
+
     setIsExtracting(true);
     setExtractError(null);
     try {
       const ts = promoKit?.bestCoverTimestampsSec;
-      const extracted = await extractVideoFramesAtTimestamps(mediaFile, ts);
+      const extracted = await extractVideoFramesAtTimestamps(mediaFile, ts, {
+        signal: controller.signal,
+      });
+      if (gen !== extractGenRef.current) return;
       const slots: FrameSlot[] = extracted.map((f, i) => ({
         ...f,
         slot: (['a', 'b', 'c'] as const)[i] || 'c',
@@ -72,10 +104,14 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
       setFrames(slots);
       setSelectedKey('a');
     } catch (err) {
+      if (gen !== extractGenRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
+      if (controller.signal.aborted || msg === 'Aborted') return;
       setExtractError(msg);
     } finally {
-      setIsExtracting(false);
+      if (gen === extractGenRef.current) {
+        setIsExtracting(false);
+      }
     }
   }, [isVideo, mediaFile, promoKit?.bestCoverTimestampsSec]);
 
@@ -149,19 +185,31 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
   const handleCaptureCurrent = useCallback(async () => {
     if (!mediaFile || !isVideo) return;
     const t = getPreviewCurrentTime?.() ?? 0;
+    extractAbortRef.current?.abort();
+    const controller = new AbortController();
+    extractAbortRef.current = controller;
+    const gen = ++extractGenRef.current;
+
     setIsExtracting(true);
     setExtractError(null);
     try {
-      const extracted = await extractVideoFramesAtTimestamps(mediaFile, [Math.max(0, t)]);
+      const extracted = await extractVideoFramesAtTimestamps(mediaFile, [Math.max(0, t)], {
+        signal: controller.signal,
+      });
+      if (gen !== extractGenRef.current) return;
       if (extracted[0]) {
         setCustomFrame(extracted[0]);
         setSelectedKey('custom');
       }
     } catch (err) {
+      if (gen !== extractGenRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
+      if (controller.signal.aborted || msg === 'Aborted') return;
       setExtractError(msg);
     } finally {
-      setIsExtracting(false);
+      if (gen === extractGenRef.current) {
+        setIsExtracting(false);
+      }
     }
   }, [getPreviewCurrentTime, isVideo, mediaFile]);
 

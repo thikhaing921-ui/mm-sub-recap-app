@@ -1,3 +1,5 @@
+import { splitMyanmarGraphemes } from './srt';
+
 export type CoverAspectRatio = '16:9' | '9:16';
 export type VerticalFramingMode = 'blur-backdrop' | 'full-crop';
 export type CoverAccentPreset = 'gold' | 'white' | 'crimson';
@@ -227,6 +229,9 @@ export async function extractVideoFramesAtTimestamps(
 
     const frames: ExtractedCoverFrame[] = [];
     for (const ts of targets) {
+      if (opts?.signal?.aborted) {
+        throw new Error('Aborted');
+      }
       const ok = await seekVideoToTimestamp(video, ts, opts?.signal);
       if (ok && video.readyState >= 2) {
         frames.push(captureFrameFromVideo(video));
@@ -311,13 +316,13 @@ export function wrapMyanmarHeadline(
       current = word;
     } else {
       let chunk = '';
-      for (const ch of word) {
-        const trial = chunk + ch;
+      for (const g of splitMyanmarGraphemes(word)) {
+        const trial = chunk + g;
         if (ctx.measureText(trial).width <= maxWidth) {
           chunk = trial;
         } else {
           pushLine(chunk);
-          chunk = ch;
+          chunk = g;
         }
       }
       current = chunk;

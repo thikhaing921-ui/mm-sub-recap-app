@@ -560,7 +560,7 @@ export function parseSrtString(srtText: string): SubtitleSegment[] {
 /**
  * Splits a string into Myanmar-safe grapheme clusters using Intl.Segmenter when available.
  */
-function splitMyanmarGraphemes(text: string): string[] {
+export function splitMyanmarGraphemes(text: string): string[] {
   const IntlWithSegmenter = Intl as unknown as {
     Segmenter?: new (
       locale: string,

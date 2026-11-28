@@ -73,6 +73,7 @@ interface ExportModalProps {
   onGeneratePromoKit?: () => void;
   onRegeneratePromoKit?: () => void;
   projectTitle?: string;
+  projectScopeKey?: string;
   getPreviewCurrentTime?: () => number;
   onSeekPreview?: (sec: number) => void;
 }
@@ -116,6 +117,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onGeneratePromoKit,
   onRegeneratePromoKit,
   projectTitle = 'episode',
+  projectScopeKey = '',
   getPreviewCurrentTime,
   onSeekPreview,
 }) => {
@@ -442,6 +444,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   onRegenerate={onRegeneratePromoKit}
                   mediaFile={mediaFile}
                   projectTitle={projectTitle}
+                  projectScopeKey={projectScopeKey}
                   getPreviewCurrentTime={getPreviewCurrentTime}
                   onSeekPreview={onSeekPreview}
                 />

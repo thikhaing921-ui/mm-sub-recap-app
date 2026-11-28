@@ -1624,6 +1624,7 @@ export default function App() {
           })
         }
         projectTitle={activeProjectName}
+        projectScopeKey={activeProjectId}
         getPreviewCurrentTime={() => editorActionsRef.current?.getCurrentPlaybackTime?.() ?? 0}
         onSeekPreview={(sec) => editorActionsRef.current?.seekToTime(sec)}
       />

@@ -76,6 +76,7 @@ function buildSubtitleContext(segments: SubtitleSegment[]): string {
 
 function buildRecapContext(recapScript: RecapSegment[]): string {
   return recapScript
+    .filter((r) => String(r.text ?? '').trim().length > 0)
     .slice(0, 80)
     .map((r) => `[${r.sourceStart.toFixed(1)}-${r.sourceEnd.toFixed(1)}s] ${String(r.text).trim()}`)
     .join('\n');

@@ -19,6 +19,7 @@ interface PromoKitPanelProps {
   onRegenerate: () => void;
   mediaFile?: File | null;
   projectTitle?: string;
+  projectScopeKey?: string;
   getPreviewCurrentTime?: () => number;
   onSeekPreview?: (sec: number) => void;
 }
@@ -88,6 +89,7 @@ export const PromoKitPanel: React.FC<PromoKitPanelProps> = ({
   onRegenerate,
   mediaFile = null,
   projectTitle = 'episode',
+  projectScopeKey = '',
   getPreviewCurrentTime,
   onSeekPreview,
 }) => {
@@ -178,8 +180,10 @@ export const PromoKitPanel: React.FC<PromoKitPanelProps> = ({
 
       {mediaFile && (
         <CoverPhotoStudio
+          key={projectScopeKey || projectTitle}
           uiLanguage={uiLanguage}
           projectTitle={projectTitle}
+          projectScopeKey={projectScopeKey || projectTitle}
           mediaFile={mediaFile}
           promoKit={promoKit}
           getPreviewCurrentTime={getPreviewCurrentTime}
