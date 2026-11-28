@@ -585,7 +585,11 @@ export function resetAllRouterCooldowns(syncServer = true, provider?: AiProvider
     clearKeyHealth();
   }
   if (syncServer && typeof fetch === 'function') {
-    void fetch('/api/quota/reset-cooldowns', { method: 'POST' }).catch(() => {
+    void fetch('/api/quota/reset-cooldowns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(provider ? { provider } : {}),
+    }).catch(() => {
       // non-blocking best-effort server cache reset
     });
   }

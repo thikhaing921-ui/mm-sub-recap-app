@@ -15,6 +15,7 @@ import {
   cleanAndParseJsonArray,
   clearAllServerKeyHealth,
   clearServerKeyHealth,
+  clearServerProviderKeyHealth,
   createGeminiClient,
   extractOpenAiCompatibleContent,
   generateJsonWithModelFallback,
@@ -1513,8 +1514,14 @@ export function createGeminiRouter(): Router {
     }
   });
 
-  router.post('/api/quota/reset-cooldowns', (_req: Request, res: Response) => {
-    clearAllServerKeyHealth();
+  router.post('/api/quota/reset-cooldowns', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { provider?: string };
+    const p = body.provider;
+    if (p === 'gemini' || p === 'groq') {
+      clearServerProviderKeyHealth(p);
+    } else {
+      clearAllServerKeyHealth();
+    }
     res.json({ ok: true });
   });
 

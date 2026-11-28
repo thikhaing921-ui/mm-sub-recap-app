@@ -255,6 +255,15 @@ export function clearWorkspaceFromLocalStorage(): void {
   }
 }
 
+/** One-time purge of pre-IDB v4 transcript backup blobs from localStorage. */
+export function purgeLegacyTranscriptBackupFromLocalStorage(): void {
+  try {
+    localStorage.removeItem(LOCAL_STORAGE_TRANSCRIPT_BACKUP_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Opens IndexedDB for storing binary File blobs, ExtractedAudioChunk[] arrays,
  * project-scoped workspace states (`workspace_store`), and multi-project snapshots (`projects`).

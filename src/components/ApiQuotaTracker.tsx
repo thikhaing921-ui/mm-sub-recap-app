@@ -855,11 +855,15 @@ export const ApiQuotaTracker: React.FC<ApiQuotaTrackerProps> = ({
           <button
             type="button"
             onClick={handleResetAll}
-            title={isMy ? 'ယနေ့ စက်တွင်းမှတ်တမ်း Reset လုပ်ရန်' : 'Reset today’s usage counters'}
+            title={
+              isMy
+                ? 'ယနေ့ စက်တွင်းသုံးပြီး ကောင်တာများကို 0 သို့ ပြန်ထားမည် (Cooldown မဖြုတ်ပါ)'
+                : 'Reset today’s local usage counters to zero (does not clear key cooldowns)'
+            }
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer font-myanmar"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            <span>Reset</span>
+            <span>{isMy ? 'အသုံးပြုမှုမှတ်တမ်း ရှင်းမည်' : 'Clear usage log'}</span>
           </button>
         </div>
       </div>

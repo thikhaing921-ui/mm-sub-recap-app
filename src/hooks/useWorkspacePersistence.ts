@@ -50,6 +50,7 @@ import {
   clearProjectMediaAndChunksFromIDB,
   clearRenderedRecapFileFromIDB,
   clearWorkspaceFromLocalStorage,
+  purgeLegacyTranscriptBackupFromLocalStorage,
   createNewProject,
   deleteProject,
   downloadMmprojFile,
@@ -67,6 +68,8 @@ import {
   saveRenderedRecapFileToIDB,
   saveWorkspaceToIDB,
 } from '../utils/persistence';
+import { resetAllRouterCooldowns } from '../services/aiTaskRouter';
+import { clearKeyHealth } from '../utils/keyHealthStore';
 import { ExtractedAudioChunk } from '../services/ffmpegService';
 import { extractGlossaryFromTranscript } from '../services/geminiService';
 import { mergeDuplicateGlossaryEntries } from '../components/GlossaryDrawer';
@@ -923,6 +926,9 @@ export function useWorkspacePersistence() {
       }
 
       if (!mounted) return;
+      purgeLegacyTranscriptBackupFromLocalStorage();
+
+      if (!mounted) return;
       const activeExists = existing.some((p) => p.id === activeProjectId);
       if (existing.length === 0 || !activeExists) {
         const initialSnapshot = buildCurrentProjectSnapshot({ updatedAt: Date.now() });
@@ -1382,6 +1388,8 @@ export function useWorkspacePersistence() {
       githubApiKey: '',
       githubApiKeyPool: [],
     }));
+    clearKeyHealth();
+    resetAllRouterCooldowns(true);
     appendLog('Settings', 'Cleared saved personal Gemini and Groq API keys.', 'warn');
   };
 

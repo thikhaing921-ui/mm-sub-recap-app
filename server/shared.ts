@@ -533,9 +533,29 @@ export function clearServerKeyHealth(provider: ServerQuotaProvider, keyFp: strin
   }
 }
 
+export function clearServerProviderKeyHealth(provider: ServerQuotaProvider): void {
+  const prefix = `${provider}:`;
+  for (const k of Array.from(serverDeadKeys.keys())) {
+    if (k.startsWith(prefix)) {
+      serverDeadKeys.delete(k);
+    }
+  }
+  for (const k of Array.from(serverKeyModelRpdUntil.keys())) {
+    if (k.startsWith(prefix)) {
+      serverKeyModelRpdUntil.delete(k);
+    }
+  }
+  for (const k of Array.from(serverKeyModelCallTimestamps.keys())) {
+    if (k.startsWith(prefix)) {
+      serverKeyModelCallTimestamps.delete(k);
+    }
+  }
+}
+
 export function clearAllServerKeyHealth(): void {
   serverDeadKeys.clear();
   serverKeyModelRpdUntil.clear();
+  serverKeyModelCallTimestamps.clear();
   unsupportedModelCache.clear();
 }
 
