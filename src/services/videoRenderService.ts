@@ -32,7 +32,7 @@ import {
 } from '../utils/visualCaptionLayout';
 import { muxVideoWithOriginalAudio, transcodeRecordedWebmToMp4 } from './ffmpegService';
 import { uploadFileInChunksToMediaServer } from './nativeMediaService';
-import { detectLocalCompanionStatus, loadSavedUrlCookies } from './urlMediaService';
+import { parseApiJsonResponse } from '../utils/parseApiJsonResponse';
 import {
   BILINGUAL_GAP_CQMIN,
   BLUR_STRENGTH_CQMIN,
@@ -3113,53 +3113,45 @@ export async function renderHardsubVideoViaNativeFfmpeg(
       : availableDuration;
   const totalFrames = Math.max(1, Math.ceil(renderDuration * fps));
 
-  const savedCookies = loadSavedUrlCookies();
-  const companion = await detectLocalCompanionStatus(savedCookies.companionUrl);
-  const apiBase = companion.mode === 'local_companion' ? companion.baseUrl : '';
-
   onProgress({
     stage: 'preparing',
     percent: 12,
     currentFrame: 0,
     totalFrames,
-    statusText:
-      companion.mode === 'local_companion'
-        ? `Uploading video to Local Companion (${companion.baseUrl}) for 8x–15x Native FFmpeg render...`
-        : 'Uploading video in 12MB chunks to Native FFmpeg (8x–15x Multi-Core) engine...',
+    statusText: 'Uploading video in 12MB chunks to Native FFmpeg (8x–15x Multi-Core) engine...',
   });
 
   let renderSourceRef: { jobId?: string; uploadId?: string; inputFileName?: string } = {};
 
-  if (companion.mode !== 'local_companion') {
-    try {
-      const chunked = await uploadFileInChunksToMediaServer(
-        mediaFile,
-        (uploadPct, subText) => {
-          onProgress({
-            stage: 'preparing',
-            percent: Math.max(12, Math.min(42, Math.round(12 + uploadPct * 0.3))),
-            currentFrame: 0,
-            totalFrames,
-            statusText: subText,
-          });
-        },
-        apiBase
-      );
-      renderSourceRef = {
-        uploadId: chunked.uploadId,
-        inputFileName: chunked.inputFileName,
-      };
-    } catch (chunkErr: unknown) {
-      const errMsg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
-      onLog(
-        `Chunked upload fallback to legacy stream upload (${errMsg})...`,
-        'warn'
-      );
-    }
+  try {
+    const chunked = await uploadFileInChunksToMediaServer(
+      mediaFile,
+      (uploadPct, subText) => {
+        onProgress({
+          stage: 'preparing',
+          percent: Math.max(12, Math.min(42, Math.round(12 + uploadPct * 0.3))),
+          currentFrame: 0,
+          totalFrames,
+          statusText: subText,
+        });
+      },
+      ''
+    );
+    renderSourceRef = {
+      uploadId: chunked.uploadId,
+      inputFileName: chunked.inputFileName,
+    };
+  } catch (chunkErr: unknown) {
+    const errMsg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+    onLog(
+      `Chunked upload fallback to legacy stream upload (${errMsg})...`,
+      'warn'
+    );
   }
 
   if (!renderSourceRef.uploadId) {
-    const uploadRes = await fetch(`${apiBase}/api/media/upload-render-source`, {
+    const uploadUrl = '/api/media/upload-render-source';
+    const uploadRes = await fetch(uploadUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/octet-stream',
@@ -3168,11 +3160,11 @@ export async function renderHardsubVideoViaNativeFfmpeg(
       body: mediaFile,
     });
 
-    const uploadJson = (await uploadRes.json().catch(() => ({}))) as {
+    const uploadJson = await parseApiJsonResponse<{
       jobId?: string;
       inputFileName?: string;
       error?: string;
-    };
+    }>(uploadRes, uploadUrl);
     if (!uploadRes.ok || !uploadJson.jobId) {
       throw new Error(uploadJson.error || 'Failed to transfer video to Native FFmpeg engine.');
     }
@@ -3231,7 +3223,8 @@ export async function renderHardsubVideoViaNativeFfmpeg(
   }
 
   const startedAt = performance.now();
-  const renderRes = await fetch(`${apiBase}/api/media/render-hardsub`, {
+  const renderUrl = '/api/media/render-hardsub';
+  const renderRes = await fetch(renderUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal,
@@ -3251,12 +3244,12 @@ export async function renderHardsubVideoViaNativeFfmpeg(
     }),
   });
 
-  const renderJson = (await renderRes.json().catch(() => ({}))) as {
+  const renderJson = await parseApiJsonResponse<{
     downloadUrl?: string;
     durationElapsedMs?: number;
     encoderUsed?: string;
     error?: string;
-  };
+  }>(renderRes, renderUrl);
 
   if (!renderRes.ok || !renderJson.downloadUrl) {
     throw new Error(renderJson.error || 'Native FFmpeg hardsub rendering failed.');
@@ -3270,9 +3263,16 @@ export async function renderHardsubVideoViaNativeFfmpeg(
     statusText: 'Downloading rendered Hardsub MP4 from Native FFmpeg...',
   });
 
-  const resolvedDownloadUrl = /^https?:\/\//i.test(renderJson.downloadUrl)
-    ? renderJson.downloadUrl
-    : `${apiBase}${renderJson.downloadUrl}`;
+  const resolvedDownloadUrl = (() => {
+    const raw = renderJson.downloadUrl || '';
+    if (raw.startsWith('/')) return raw;
+    try {
+      const parsed = new URL(raw);
+      return `${parsed.pathname}${parsed.search}`;
+    } catch {
+      return raw;
+    }
+  })();
 
   const mp4Res = await fetch(resolvedDownloadUrl, { signal });
   if (!mp4Res.ok) {

@@ -273,12 +273,10 @@ export async function inspectRemoteVideoUrl(
 ): Promise<UrlInspectResult> {
   const saved = loadSavedUrlCookies();
   const activeBrowserCookie = cookiesFromBrowser ?? saved.cookiesFromBrowser;
-  const companion = await detectLocalCompanionStatus(saved.companionUrl);
-  const apiBase = companion.mode === 'local_companion' ? companion.baseUrl : '';
   const resolvedCookiesText = cookiesText ?? saved.cookiesText;
   const resolvedBilibiliSessdata = bilibiliSessdata ?? saved.bilibiliSessdata;
 
-  const inspectUrl = `${apiBase}/api/media/inspect-url`;
+  const inspectUrl = '/api/media/inspect-url';
   const response = await fetch(inspectUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -325,24 +323,14 @@ export async function fetchRemoteVideoAndSubtitles(
 ): Promise<UrlFetchResult> {
   const saved = loadSavedUrlCookies();
   const activeBrowserCookie = cookiesFromBrowser ?? saved.cookiesFromBrowser;
-  const companion = await detectLocalCompanionStatus(saved.companionUrl);
-  const apiBase = companion.mode === 'local_companion' ? companion.baseUrl : '';
   const resolvedCookiesText = cookiesText ?? saved.cookiesText;
   const resolvedBilibiliSessdata = bilibiliSessdata ?? saved.bilibiliSessdata;
   const hasCookieFile = Boolean(resolvedCookiesText.trim() || resolvedBilibiliSessdata.trim());
-  const companionAuthHint =
-    activeBrowserCookie !== 'none'
-      ? `--cookies-from-browser ${activeBrowserCookie}`
-      : hasCookieFile
-      ? 'cookies.txt'
-      : 'အမည်မသိ (လက်မှတ်မထည့်)';
 
   onProgress?.(
-    companion.mode === 'local_companion'
-      ? `Local Companion (${companion.baseUrl}) မှ ${companionAuthHint} ဖြင့် ဆွဲထုတ်နေပါသည်...`
-      : fetchMode === 'subtitles_only'
-      ? 'Extracting CC/AI subtitles from video link via yt-dlp...'
-      : `Running yt-dlp${
+    fetchMode === 'subtitles_only'
+      ? 'Extracting CC/AI subtitles from video link via local yt-dlp...'
+      : `Local Express yt-dlp${
           activeBrowserCookie !== 'none'
             ? ` (--cookies-from-browser ${activeBrowserCookie})`
             : hasCookieFile
@@ -352,7 +340,7 @@ export async function fetchRemoteVideoAndSubtitles(
     15
   );
 
-  const fetchUrl = `${apiBase}/api/media/fetch-url`;
+  const fetchUrl = '/api/media/fetch-url';
   const response = await fetch(fetchUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -389,9 +377,17 @@ export async function fetchRemoteVideoAndSubtitles(
   let mediaFile: File | null = null;
 
   if (data.mediaDownloadUrl && data.mediaFileName) {
-    const resolvedDownloadUrl = /^https?:\/\//i.test(data.mediaDownloadUrl)
-      ? data.mediaDownloadUrl
-      : `${apiBase}${data.mediaDownloadUrl}`;
+    const resolvedDownloadUrl = (() => {
+      if (data.mediaDownloadUrl.startsWith('/')) return data.mediaDownloadUrl;
+      try {
+        const parsed = new URL(data.mediaDownloadUrl);
+        return `${parsed.pathname}${parsed.search}`;
+      } catch {
+        return data.mediaDownloadUrl.startsWith('/')
+          ? data.mediaDownloadUrl
+          : `/${data.mediaDownloadUrl}`;
+      }
+    })();
 
     onProgress?.(`Downloading "${data.mediaFileName}" into studio memory...`, 55);
     mediaFile = await downloadTempMediaInChunks(
@@ -432,18 +428,20 @@ export async function downloadTempMediaInChunks(
 ): Promise<File> {
   const sep = resolvedDownloadUrl.includes('?') ? '&' : '?';
 
-  const metaRes = await fetch(`${resolvedDownloadUrl}${sep}meta=1`, { signal });
-  if (!metaRes.ok) {
-    throw new Error(
-      `Failed to read temporary section metadata (HTTP ${metaRes.status}).`
-    );
-  }
-  const meta = (await metaRes.json().catch(() => ({}))) as {
+  const metaUrl = `${resolvedDownloadUrl}${sep}meta=1`;
+  const metaRes = await fetch(metaUrl, { signal });
+  const meta = await parseApiJsonResponse<{
     ok?: boolean;
     size?: number;
     fileName?: string;
     mimeType?: string;
-  };
+    error?: string;
+  }>(metaRes, metaUrl);
+  if (!metaRes.ok) {
+    throw new Error(
+      meta.error || `Failed to read temporary section metadata (HTTP ${metaRes.status} at ${metaUrl}).`
+    );
+  }
   const totalBytes = Number(meta.size) || 0;
   const effectiveMime = mimeType || meta.mimeType || 'video/mp4';
 
@@ -553,8 +551,6 @@ export async function fetchRemoteVideoSection(
 }> {
   const saved = loadSavedUrlCookies();
   const activeBrowserCookie = params.cookiesFromBrowser ?? saved.cookiesFromBrowser;
-  const companion = await detectLocalCompanionStatus(saved.companionUrl);
-  const sectionApiBase = '';
 
   params.onProgress?.(
     `Part ${params.partNumber}: Server မှ ${Math.floor(params.startSec / 60)}m–${Math.ceil(
@@ -563,7 +559,7 @@ export async function fetchRemoteVideoSection(
     15
   );
 
-  const sectionUrl = `${sectionApiBase}/api/media/fetch-section`;
+  const sectionUrl = '/api/media/fetch-section';
   const response = await fetch(sectionUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -600,9 +596,16 @@ export async function fetchRemoteVideoSection(
     );
   }
 
-  const resolvedDownloadUrl = /^https?:\/\//i.test(data.mediaDownloadUrl)
-    ? data.mediaDownloadUrl
-    : `${sectionApiBase}${data.mediaDownloadUrl}`;
+  const resolvedDownloadUrl = (() => {
+    const raw = data.mediaDownloadUrl;
+    if (raw.startsWith('/')) return raw;
+    try {
+      const parsed = new URL(raw);
+      return `${parsed.pathname}${parsed.search}`;
+    } catch {
+      return raw.startsWith('/') ? raw : `/${raw}`;
+    }
+  })();
 
   params.onProgress?.(
     `Part ${params.partNumber}: Section MP4 (${(
@@ -652,7 +655,8 @@ export async function splitUploadedVideoSection(params: {
     25
   );
 
-  const response = await fetch('/api/media/split-section', {
+  const splitUrl = '/api/media/split-section';
+  const response = await fetch(splitUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
@@ -664,7 +668,7 @@ export async function splitUploadedVideoSection(params: {
     }),
   });
 
-  const data = (await response.json().catch(() => ({}))) as {
+  const data = await parseApiJsonResponse<{
     ok?: boolean;
     mediaDownloadUrl?: string;
     mediaFileName?: string;
@@ -672,7 +676,7 @@ export async function splitUploadedVideoSection(params: {
     sizeBytes?: number;
     actualDurationSec?: number;
     error?: string;
-  };
+  }>(response, splitUrl);
 
   if (!response.ok || !data.mediaDownloadUrl || !data.mediaFileName) {
     throw new Error(

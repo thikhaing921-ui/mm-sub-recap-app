@@ -15,7 +15,6 @@ import {
   FolderOpen,
   Info,
   KeyRound,
-  Laptop,
   Layout,
   Link2,
   Loader2,
@@ -50,13 +49,11 @@ import {
 } from '../types/subtitle';
 import type { PlatformLayoutMode } from './SubtitleEditor';
 import {
-  BrowserCookieSource,
-  LocalCompanionStatus,
+  type BrowserCookieSource,
   UrlFetchMode,
   UrlInspectResult,
   UrlPreferredResolution,
   YouTubeBrowserMeta,
-  detectLocalCompanionStatus,
   extractYouTubeVideoId,
   fetchYouTubeOEmbedFromBrowser,
   inspectRemoteVideoUrl,
@@ -64,6 +61,7 @@ import {
   sanitizeTitleForFileName,
   saveUrlCookiesToStorage,
 } from '../services/urlMediaService';
+import { parseApiJsonResponse } from '../utils/parseApiJsonResponse';
 import { UI_TEXT } from '../utils/i18n';
 import { classifyPipelineStopReason } from '../utils/errorClassifier';
 import {
@@ -152,7 +150,7 @@ const WHISPER_MODEL_OPTIONS: { value: WhisperModelOption; label: string }[] = [
   { value: 'whisper-large-v3-turbo', label: 'whisper-large-v3-turbo (Fallback · Fast)' },
 ];
 
-type LinkToolsTab = 'companion' | 'hybrid' | 'cookies';
+type LinkToolsTab = 'hybrid' | 'cookies';
 
 export const PipelinePanel: React.FC<PipelinePanelProps> = ({
   uiLanguage,
@@ -217,7 +215,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
   const [urlFetchMode, setUrlFetchMode] = useState<UrlFetchMode>('smart_auto');
   const [urlResolution, setUrlResolution] = useState<UrlPreferredResolution>('720p');
   const [showLinkTools, setShowLinkTools] = useState(false);
-  const [linkToolsTab, setLinkToolsTab] = useState<LinkToolsTab>('companion');
+  const [linkToolsTab, setLinkToolsTab] = useState<LinkToolsTab>('cookies');
 
   const [cookiesText, setCookiesText] = useState('');
   const [bilibiliSessdata, setBilibiliSessdata] = useState('');
@@ -226,10 +224,8 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
   const [inspectedInfo, setInspectedInfo] = useState<UrlInspectResult | null>(null);
   const [urlError, setUrlError] = useState<string | null>(null);
 
-  // Local Companion & Browser Cookies
-  const [cookiesFromBrowser, setCookiesFromBrowser] = useState<BrowserCookieSource>('chrome');
-  const [companionStatus, setCompanionStatus] = useState<LocalCompanionStatus | null>(null);
-  const [isCheckingCompanion, setIsCheckingCompanion] = useState(false);
+  const [localEngineReady, setLocalEngineReady] = useState(false);
+  const [isCheckingEngine, setIsCheckingEngine] = useState(false);
 
   // Hybrid Device/Phone IP YouTube State
   const [hybridAutoStart, setHybridAutoStart] = useState(true);
@@ -238,14 +234,21 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
     'url' | 'cmd' | 'companion_cmd' | 'local_cmd' | null
   >(null);
 
-  const refreshCompanionStatus = async () => {
-    setIsCheckingCompanion(true);
+  const refreshLocalEngine = async () => {
+    setIsCheckingEngine(true);
     try {
-      const saved = loadSavedUrlCookies();
-      const status = await detectLocalCompanionStatus(saved.companionUrl);
-      setCompanionStatus(status);
+      const capabilitiesUrl = '/api/system/capabilities';
+      const res = await fetch(capabilitiesUrl, { cache: 'no-store' });
+      const data = await parseApiJsonResponse<{
+        ok?: boolean;
+        status?: string;
+        hasYtDlp?: boolean;
+      }>(res, capabilitiesUrl);
+      setLocalEngineReady(res.ok && (Boolean(data.hasYtDlp) || data.ok === true || data.status === 'ok'));
+    } catch {
+      setLocalEngineReady(false);
     } finally {
-      setIsCheckingCompanion(false);
+      setIsCheckingEngine(false);
     }
   };
 
@@ -253,8 +256,8 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
     const saved = loadSavedUrlCookies();
     setCookiesText(saved.cookiesText);
     setBilibiliSessdata(saved.bilibiliSessdata);
-    setCookiesFromBrowser(saved.cookiesFromBrowser || 'chrome');
-    void refreshCompanionStatus();
+    saveUrlCookiesToStorage(saved.cookiesText, saved.bilibiliSessdata, 'none');
+    void refreshLocalEngine();
   }, []);
 
   // Automatically resolve YouTube oEmbed metadata from browser IP when a YouTube URL is pasted
@@ -311,22 +314,10 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
     }
   };
 
-  const handleSaveCookies = (
-    nextCookiesText: string,
-    nextSessdata: string,
-    nextBrowser: BrowserCookieSource = cookiesFromBrowser
-  ) => {
+  const handleSaveCookies = (nextCookiesText: string, nextSessdata: string) => {
     setCookiesText(nextCookiesText);
     setBilibiliSessdata(nextSessdata);
-    setCookiesFromBrowser(nextBrowser);
-    saveUrlCookiesToStorage(nextCookiesText, nextSessdata, nextBrowser);
-    setCookieSavedBadge(true);
-    setTimeout(() => setCookieSavedBadge(false), 2000);
-  };
-
-  const handleSelectBrowserCookieSource = (nextBrowser: BrowserCookieSource) => {
-    setCookiesFromBrowser(nextBrowser);
-    saveUrlCookiesToStorage(cookiesText, bilibiliSessdata, nextBrowser);
+    saveUrlCookiesToStorage(nextCookiesText, nextSessdata, 'none');
     setCookieSavedBadge(true);
     setTimeout(() => setCookieSavedBadge(false), 2000);
   };
@@ -336,7 +327,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
     if (!file) return;
     try {
       const content = await file.text();
-      handleSaveCookies(content, bilibiliSessdata, cookiesFromBrowser);
+      handleSaveCookies(content, bilibiliSessdata);
     } catch {
       // ignore
     }
@@ -353,7 +344,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
         cleanUrl,
         cookiesText,
         bilibiliSessdata,
-        cookiesFromBrowser
+        'none'
       );
       setInspectedInfo(info);
       if (info.requiresHybridDeviceIp) {
@@ -383,7 +374,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
         urlResolution,
         cookiesText,
         bilibiliSessdata,
-        cookiesFromBrowser
+        'none'
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1005,8 +996,8 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
               <Wrench className="w-3 h-3 text-slate-500" />
               <span>
                 {uiLanguage === 'my'
-                  ? 'Link Tools (Companion · Hybrid IP · Cookies)'
-                  : 'Link Tools (Companion · Hybrid IP · Cookies)'}
+                  ? 'Link Tools (Cookies · Hybrid IP)'
+                  : 'Link Tools (Cookies · Hybrid IP)'}
               </span>
               {showLinkTools ? (
                 <ChevronUp className="w-3 h-3" />
@@ -1016,8 +1007,12 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
             </button>
 
             <div className="flex items-center gap-1.5 text-[10px] font-mono-tabular">
-              {companionStatus?.connected && (
-                <span className="text-emerald-400">Companion</span>
+              {localEngineReady ? (
+                <span className="text-emerald-400">Local Engine Ready</span>
+              ) : (
+                <span className="text-amber-300 font-myanmar">
+                  {uiLanguage === 'my' ? 'Express မဖွင့်ရသေး' : 'Engine offline'}
+                </span>
               )}
               {hasConfiguredCookies && <span className="text-indigo-300">Cookies</span>}
             </div>
@@ -1082,23 +1077,18 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
               </div>
 
               {/* Link Tools Sub-Tab Switcher */}
-              <div className="grid grid-cols-3 gap-1 p-0.5 bg-slate-950 border border-slate-800 rounded-md">
+              <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-950 border border-slate-800 rounded-md">
                 {(
                   [
                     {
-                      id: 'companion' as LinkToolsTab,
-                      icon: <Laptop className="w-3 h-3" />,
-                      label: uiLanguage === 'my' ? 'Local/Comp' : 'Companion',
+                      id: 'cookies' as LinkToolsTab,
+                      icon: <Cookie className="w-3 h-3" />,
+                      label: 'Cookies',
                     },
                     {
                       id: 'hybrid' as LinkToolsTab,
                       icon: <Smartphone className="w-3 h-3" />,
                       label: 'Hybrid IP',
-                    },
-                    {
-                      id: 'cookies' as LinkToolsTab,
-                      icon: <Cookie className="w-3 h-3" />,
-                      label: 'Cookies',
                     },
                   ] as const
                 ).map((tab) => (
@@ -1117,125 +1107,6 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                   </button>
                 ))}
               </div>
-
-              {/* Sub-tab 1: Local Mode & Browser Companion */}
-              {linkToolsTab === 'companion' && (
-                <div className="space-y-2 text-[11px]">
-                  <div className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${
-                          companionStatus?.connected ? 'bg-emerald-400' : 'bg-slate-600'
-                        }`}
-                      />
-                      <span className="text-slate-300 truncate font-myanmar">
-                        {companionStatus?.connected
-                          ? companionStatus.mode === 'local_companion'
-                            ? 'Companion 127.0.0.1:48765'
-                            : 'Localhost Mode'
-                          : uiLanguage === 'my'
-                          ? 'Cloud Mode (Companion မဖွင့်ထားပါ)'
-                          : 'Cloud Mode (No local companion)'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={isCheckingCompanion}
-                      onClick={() => void refreshCompanionStatus()}
-                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 cursor-pointer shrink-0 font-myanmar"
-                    >
-                      <RotateCw
-                        className={`w-2.5 h-2.5 text-emerald-400 ${
-                          isCheckingCompanion ? 'animate-spin' : ''
-                        }`}
-                      />
-                      <span>{uiLanguage === 'my' ? 'စစ်ရန်' : 'Check'}</span>
-                    </button>
-                  </div>
-
-                  {/* --cookies-from-browser */}
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[10px]">
-                      <span className="text-slate-400 font-myanmar">
-                        {uiLanguage === 'my' ? 'Browser Cookie:' : 'Browser Cookies:'}
-                      </span>
-                      <span className="font-mono-tabular text-emerald-400">
-                        {cookiesFromBrowser !== 'none' ? cookiesFromBrowser : 'Off'}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-6 gap-1">
-                      {(
-                        [
-                          { id: 'chrome', label: 'Chrome' },
-                          { id: 'edge', label: 'Edge' },
-                          { id: 'brave', label: 'Brave' },
-                          { id: 'firefox', label: 'Firefox' },
-                          { id: 'safari', label: 'Safari' },
-                          { id: 'none', label: 'Off' },
-                        ] as { id: BrowserCookieSource; label: string }[]
-                      ).map((b) => (
-                        <button
-                          key={b.id}
-                          type="button"
-                          onClick={() => handleSelectBrowserCookieSource(b.id)}
-                          className={`py-1 rounded text-[10px] font-medium border transition-colors cursor-pointer text-center ${
-                            cookiesFromBrowser === b.id
-                              ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200'
-                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          {b.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-col gap-1.5 pt-1 border-t border-slate-800">
-                    <a
-                      href="/api/companion/download-script"
-                      download="mm-subtitle-companion.mjs"
-                      className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white transition-colors font-myanmar"
-                    >
-                      <Download className="w-3 h-3 shrink-0" />
-                      <span>
-                        {uiLanguage === 'my'
-                          ? 'Browser Companion (.mjs) ဒေါင်းရန်'
-                          : 'Download Companion (.mjs)'}
-                      </span>
-                    </a>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleCopyText('node mm-subtitle-companion.mjs', 'companion_cmd')
-                        }
-                        className="inline-flex items-center justify-between gap-1 px-2 py-1 text-[10px] font-mono-tabular rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-800 cursor-pointer"
-                      >
-                        <span className="truncate">node mm-subtitle-companion.mjs</span>
-                        {copiedType === 'companion_cmd' ? (
-                          <Check className="w-3 h-3 text-emerald-400 shrink-0" />
-                        ) : (
-                          <Copy className="w-3 h-3 text-slate-400 shrink-0" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleCopyText('npm install && npm run dev', 'local_cmd')
-                        }
-                        className="inline-flex items-center justify-between gap-1 px-2 py-1 text-[10px] font-mono-tabular rounded bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-800 cursor-pointer"
-                      >
-                        <span className="truncate">npm run dev</span>
-                        {copiedType === 'local_cmd' ? (
-                          <Check className="w-3 h-3 text-emerald-400 shrink-0" />
-                        ) : (
-                          <Copy className="w-3 h-3 text-slate-400 shrink-0" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
 
               {/* Sub-tab 2: Hybrid Device/Phone IP Workflow */}
               {linkToolsTab === 'hybrid' && (
@@ -1380,9 +1251,40 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
               {/* Sub-tab 3: Bilibili SESSDATA & cookies.txt */}
               {linkToolsTab === 'cookies' && (
                 <div className="space-y-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          localEngineReady ? 'bg-emerald-400' : 'bg-amber-400'
+                        }`}
+                      />
+                      <span className="text-slate-300 truncate font-myanmar">
+                        {localEngineReady
+                          ? 'Local Engine Ready'
+                          : uiLanguage === 'my'
+                          ? 'Express မဖွင့်ရသေး — Start-MMSubStudio.bat သုံးပါ'
+                          : 'Express is not running — use Start-MMSubStudio.bat'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isCheckingEngine}
+                      onClick={() => void refreshLocalEngine()}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 cursor-pointer shrink-0 font-myanmar"
+                    >
+                      <RotateCw
+                        className={`w-2.5 h-2.5 text-emerald-400 ${
+                          isCheckingEngine ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>{uiLanguage === 'my' ? 'စစ်ရန်' : 'Check'}</span>
+                    </button>
+                  </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-medium text-slate-300 font-myanmar">
-                      Bilibili SESSDATA & cookies.txt
+                      {uiLanguage === 'my'
+                        ? 'cookies.txt — YouTube, Bilibili, TikTok, Douyin, Rednote'
+                        : 'cookies.txt — YouTube, Bilibili, TikTok, Douyin, Rednote'}
                     </span>
                     <div className="flex items-center gap-1.5">
                       <button
@@ -1408,7 +1310,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                     type="password"
                     value={bilibiliSessdata}
                     onChange={(e) => handleSaveCookies(cookiesText, e.target.value)}
-                    placeholder="Bilibili SESSDATA..."
+                    placeholder="Bilibili SESSDATA (optional)..."
                     className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded px-2 py-1 text-xs text-slate-200 font-mono-tabular outline-none"
                   />
 
