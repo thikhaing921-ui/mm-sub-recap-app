@@ -42,6 +42,7 @@ import type {
   RecapSegment,
   RecapVoiceId,
 } from '../../src/types/recap';
+import { hasMyanmarScript } from '../../src/utils/srt.ts';
 import type {
   OverlayDisplayMode,
   OverlayStyleConfig,
@@ -1594,9 +1595,14 @@ export function createRecapRouter(): express.Router {
       const jobDir = path.join(os.tmpdir(), 'recap_jobs', jobId);
 
       let streamClosed = false;
-      res.on('close', () => {
+      const markClientDisconnect = () => {
         streamClosed = true;
-      });
+        if (!res.writableEnded && jobId) {
+          cancelledRenderJobs.add(jobId);
+        }
+      };
+      res.on('close', markClientDisconnect);
+      req.on('aborted', markClientDisconnect);
 
       let latestProgressEvent: Extract<
         RecapRenderStreamEvent,
@@ -3083,28 +3089,33 @@ function resolveServerClipSubtitleText(
   slangMode: boolean
 ): string {
   const myanmar = (
-    (slangMode
+    slangMode
       ? seg.slangBurmeseText || seg.burmeseText || seg.perfectBurmeseText
-      : seg.perfectBurmeseText || seg.burmeseText || seg.slangBurmeseText) ||
-    seg.originalText ||
-    ''
+      : seg.perfectBurmeseText || seg.burmeseText || seg.slangBurmeseText
   )
-    .replace(/\r?\n/g, ' ')
+    ?.replace(/\r?\n/g, ' ')
     .replace(/[{}]/g, '')
-    .trim();
+    .trim() ?? '';
 
   const secondary = (seg.englishText || seg.chineseText || seg.originalText || '')
     .replace(/\r?\n/g, ' ')
     .replace(/[{}]/g, '')
     .trim();
 
+  const hasMy = hasMyanmarScript(myanmar);
+
   if (overlayMode === 'english') {
     return secondary || myanmar;
   }
-  if (overlayMode === 'bilingual' && secondary && myanmar && secondary !== myanmar) {
-    return `${secondary}\\N${myanmar}`;
+  if (overlayMode === 'bilingual') {
+    if (secondary && hasMy && secondary !== myanmar) {
+      return `${secondary}\\N${myanmar}`;
+    }
+    if (secondary) return secondary;
+    if (hasMy) return myanmar;
+    return '';
   }
-  return myanmar || secondary;
+  return hasMy ? myanmar : '';
 }
 
 interface ServerBrandingAssOptions {
@@ -3892,7 +3903,7 @@ async function executeMax8sJumpCutFfmpegRender(params: {
 
   await runSingleFfmpegCommand({
     args: step3Args,
-    timeoutMs: 95_000,
+    timeoutMs: DEFAULT_RECAP_FFMPEG_TIMEOUT_MS,
     isAborted,
   });
 

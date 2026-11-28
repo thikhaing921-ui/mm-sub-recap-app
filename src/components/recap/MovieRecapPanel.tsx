@@ -527,6 +527,7 @@ export const MovieRecapPanel: React.FC<MovieRecapPanelProps> = ({
   // Clean up preview audio on unmount
   useEffect(() => {
     return () => {
+      renderAbortRef.current?.abort();
       if (previewAudioRef.current) {
         previewAudioRef.current.pause();
         previewAudioRef.current = null;
@@ -540,6 +541,12 @@ export const MovieRecapPanel: React.FC<MovieRecapPanelProps> = ({
 
   // Per-project Recap Studio hydration whenever activeProjectId switches in ProjectSwitcher
   useEffect(() => {
+    if (renderAbortRef.current) {
+      renderAbortRef.current.abort();
+      renderAbortRef.current = null;
+    }
+    setIsRenderingVideo(false);
+
     if (loadedProjectIdRef.current === projectId) return;
     loadedProjectIdRef.current = projectId;
     const saved = loadPersistedRecapState(projectId);
@@ -965,6 +972,8 @@ export const MovieRecapPanel: React.FC<MovieRecapPanelProps> = ({
       return;
     }
 
+    const renderOwnerProjectId = projectId ?? '';
+
     setRenderErrorMsg(null);
     setIsRenderingVideo(true);
     setRenderedRecapFile(null);
@@ -1020,12 +1029,17 @@ export const MovieRecapPanel: React.FC<MovieRecapPanelProps> = ({
           : undefined,
         signal: controller.signal,
         onEvent: (event: RecapRenderStreamEvent) => {
+          if ((projectId ?? '') !== renderOwnerProjectId) return;
           if (event.type === 'progress') {
             setRenderProgressPct(event.pct);
             setRenderProgressMsg(event.message);
           }
         },
       });
+
+      if ((projectId ?? '') !== renderOwnerProjectId) {
+        return;
+      }
 
       setRecapSegments(result.syncedSegments);
       setRenderedRecapFile(result.renderedFile);
