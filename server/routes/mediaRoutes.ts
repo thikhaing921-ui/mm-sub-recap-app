@@ -2588,6 +2588,16 @@ export function createMediaRouter(port: number): Router {
 
   router.post('/api/media/render-hardsub', async (req: Request, res: Response) => {
     let cleanupUploadDir: string | null = null;
+    let renderJobDir: string | null = null;
+    let renderSucceeded = false;
+    const abortController = new AbortController();
+    const handleClientDisconnect = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    req.on('close', handleClientDisconnect);
+    req.on('aborted', handleClientDisconnect);
     try {
       const {
         jobId,
@@ -2657,6 +2667,8 @@ export function createMediaRouter(port: number): Router {
         return;
       }
 
+      renderJobDir = jobDir;
+
       const fontsDir = await ensurePadaukFontDir(TEMP_MEDIA_ROOT);
       const outputFileName = 'rendered_hardsub.mp4';
       const outputVideoPath = path.join(jobDir, outputFileName);
@@ -2676,8 +2688,10 @@ export function createMediaRouter(port: number): Router {
         maxDurationSeconds,
         blurBand,
         activeSubtitleIntervals: undefined,
+        abortSignal: abortController.signal,
       });
 
+      renderSucceeded = true;
       res.json({
         downloadUrl: `/api/media/download-temp/${encodeURIComponent(
           cleanJobId
@@ -2686,10 +2700,30 @@ export function createMediaRouter(port: number): Router {
         encoderUsed: renderStats.encoderUsed,
       });
     } catch (err: unknown) {
-      const msg = formatFfmpegStderrError(err);
-      res.status(500).json({ error: `Native FFmpeg Render Error: ${msg}` });
+      if (abortController.signal.aborted) {
+        if (!res.headersSent) {
+          res.status(499).json({ error: 'Render cancelled by client.' });
+        }
+        return;
+      }
+      const msg =
+        err instanceof Error && err.message === 'RENDER_ABORTED'
+          ? 'Render cancelled by client.'
+          : formatFfmpegStderrError(err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: `Native FFmpeg Render Error: ${msg}` });
+      }
     } finally {
+      req.off('close', handleClientDisconnect);
+      req.off('aborted', handleClientDisconnect);
       safeRemoveNativeTempDir(cleanupUploadDir);
+      if (renderJobDir && !renderSucceeded) {
+        try {
+          fs.rmSync(renderJobDir, { recursive: true, force: true });
+        } catch {
+          // TTL GC will sweep locked dirs on Windows
+        }
+      }
     }
   });
 

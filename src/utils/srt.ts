@@ -417,7 +417,7 @@ export function buildSrtContent(
 
     let text = '';
     if (mode === 'perfect_myanmar' || mode === 'slang_myanmar' || mode === 'burmese') {
-      if (!exportMyanmar) continue;
+      if (!hasMyanmarExportText(seg)) continue;
       text = useStyling
         ? applySrtStylingToText(exportMyanmar, stylingConfig!).text
         : exportMyanmar;
@@ -428,8 +428,9 @@ export function buildSrtContent(
     } else {
       const myanmar = exportMyanmar;
       const sec = (secondary || '').trim();
-      if (!sec && !myanmar) continue;
-      if (sec && myanmar) {
+      const hasMy = hasMyanmarExportText(seg);
+      if (!sec && !hasMy) continue;
+      if (sec && hasMy && myanmar) {
         const styledSec = useStyling
           ? applySrtStylingToText(sec, stylingConfig!, { isSecondaryLanguage: true }).text
           : sec;
@@ -437,12 +438,14 @@ export function buildSrtContent(
           ? applySrtStylingToText(myanmar, stylingConfig!).text
           : myanmar;
         text = `${styledSec}\n${styledMy}`;
-      } else if (myanmar) {
+      } else if (hasMy && myanmar) {
         text = useStyling ? applySrtStylingToText(myanmar, stylingConfig!).text : myanmar;
-      } else {
+      } else if (sec) {
         text = useStyling
           ? applySrtStylingToText(sec, stylingConfig!, { isSecondaryLanguage: true }).text
           : sec;
+      } else {
+        continue;
       }
     }
 

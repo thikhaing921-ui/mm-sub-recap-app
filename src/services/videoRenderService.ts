@@ -14,6 +14,7 @@ import {
 import {
   detectTranscriptSourceLanguage,
   expandSegmentsForPagedDisplay,
+  hasMyanmarExportText,
   resolveSegmentLanguages,
 } from '../utils/srt';
 import {
@@ -3029,6 +3030,7 @@ function buildAssScriptForNativeFfmpeg(
     if (isVisualOcrSegment(seg)) {
       if (overlayStyle.showVisualCaptions === false) continue;
       if (!myanmarLine) continue;
+      if (overlayMode !== 'english' && !hasMyanmarExportText(seg)) continue;
       const overlappingVisuals = findOverlappingVisualSegments(allVisualSegments, seg);
       const pos = resolveVisualCaptionPosition(seg, overlappingVisuals);
       const visualPosX = Math.round((pos.xPct / 100) * width);
@@ -3054,6 +3056,7 @@ function buildAssScriptForNativeFfmpeg(
       if (assParts.filter(Boolean).length === 0) continue;
     } else {
       if (!myanmarLine) continue;
+      if (!hasMyanmarExportText(seg)) continue;
       assParts = [formatLineForAss(myanmarLine, false)];
     }
 
@@ -3087,8 +3090,12 @@ export async function renderHardsubVideoViaNativeFfmpeg(
   overlayStyle: OverlayStyleConfig,
   options: RenderVideoOptions,
   onProgress: (progress: VideoExportProgress) => void,
-  onLog: (msg: string, level?: LogLevel) => void
+  onLog: (msg: string, level?: LogLevel) => void,
+  signal?: AbortSignal
 ): Promise<RenderVideoResult> {
+  if (signal?.aborted) {
+    throw new DOMException('Native FFmpeg render cancelled.', 'AbortError');
+  }
   const { video, objectUrl, srcWidth, srcHeight, duration } = await loadVideoMetadata(mediaFile);
   URL.revokeObjectURL(objectUrl);
   video.removeAttribute('src');
@@ -3219,10 +3226,15 @@ export async function renderHardsubVideoViaNativeFfmpeg(
       : 'Running Native FFmpeg Ultrafast (libx264 + HarfBuzz Padauk libass)...',
   });
 
+  if (signal?.aborted) {
+    throw new DOMException('Native FFmpeg render cancelled.', 'AbortError');
+  }
+
   const startedAt = performance.now();
   const renderRes = await fetch(`${apiBase}/api/media/render-hardsub`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal,
     body: JSON.stringify({
       jobId: renderSourceRef.jobId,
       uploadId: renderSourceRef.uploadId,
@@ -3262,7 +3274,7 @@ export async function renderHardsubVideoViaNativeFfmpeg(
     ? renderJson.downloadUrl
     : `${apiBase}${renderJson.downloadUrl}`;
 
-  const mp4Res = await fetch(resolvedDownloadUrl);
+  const mp4Res = await fetch(resolvedDownloadUrl, { signal });
   if (!mp4Res.ok) {
     throw new Error(`Failed to fetch rendered MP4 file (HTTP ${mp4Res.status}).`);
   }

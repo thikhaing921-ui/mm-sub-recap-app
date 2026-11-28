@@ -1,10 +1,96 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
+
+const RENDER_ABORTED_MSG = 'RENDER_ABORTED';
+
+function spawnFfmpegAndWait(
+  ffArgs: string[],
+  options: { abortSignal?: AbortSignal; timeoutMs: number; maxBuffer: number }
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', ffArgs, { windowsHide: true });
+    let stderr = '';
+    let stderrBytes = 0;
+    let timedOut = false;
+    let abortedBySignal = false;
+
+    const onAbort = () => {
+      if (abortedBySignal) return;
+      abortedBySignal = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      reject(new Error(RENDER_ABORTED_MSG));
+    };
+
+    if (options.abortSignal) {
+      if (options.abortSignal.aborted) {
+        onAbort();
+        return;
+      }
+      options.abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      reject(new Error(`FFmpeg timed out after ${options.timeoutMs}ms`));
+    }, options.timeoutMs);
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const piece = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const pieceBytes = Buffer.byteLength(piece, 'utf8');
+      if (stderrBytes + pieceBytes <= options.maxBuffer) {
+        stderr += piece;
+        stderrBytes += pieceBytes;
+      } else if (stderrBytes < options.maxBuffer) {
+        const remain = options.maxBuffer - stderrBytes;
+        stderr += piece.slice(0, remain);
+        stderrBytes = options.maxBuffer;
+      }
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      if (options.abortSignal) {
+        options.abortSignal.removeEventListener('abort', onAbort);
+      }
+      if (abortedBySignal) return;
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (options.abortSignal) {
+        options.abortSignal.removeEventListener('abort', onAbort);
+      }
+      if (abortedBySignal) return;
+      if (timedOut) return;
+      if (code === 0) {
+        resolve();
+        return;
+      }
+      const err = new Error(stderr.trim() || `FFmpeg exited with code ${String(code)}`) as Error & {
+        code?: number | null;
+        stderr?: string;
+      };
+      err.code = code;
+      err.stderr = stderr;
+      reject(err);
+    });
+  });
+}
 
 export type SupportedBrowserCookieSource =
   | 'none'
@@ -148,6 +234,7 @@ export interface NativeFfmpegHardsubParams {
     lumaRadius: number;
     bgOpacity?: number;
   };
+  abortSignal?: AbortSignal;
 }
 
 /**
@@ -296,8 +383,9 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
         '+faststart',
         params.outputVideoPath,
       ];
-      await execFileAsync('ffmpeg', ffArgs, {
-        timeout: 900000,
+      await spawnFfmpegAndWait(ffArgs, {
+        abortSignal: params.abortSignal,
+        timeoutMs: 900000,
         maxBuffer: 25 * 1024 * 1024,
       });
       if (fs.existsSync(params.outputVideoPath) && fs.statSync(params.outputVideoPath).size > 1024) {
@@ -307,6 +395,9 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
         };
       }
     } catch (err) {
+      if (err instanceof Error && err.message === RENDER_ABORTED_MSG) {
+        throw err;
+      }
       lastErr = formatExecStderr(err);
     }
   }

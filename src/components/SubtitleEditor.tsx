@@ -498,9 +498,29 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
   const displayedOverlaySegment = useMemo(() => {
     if (activeAudioSegment) return activeAudioSegment;
     if (!showBottomAudioOverlay) return null;
-    if (selectedSegment && !isVisualOcrSegment(selectedSegment)) return selectedSegment;
-    return firstAudioSegment;
-  }, [activeAudioSegment, showBottomAudioOverlay, selectedSegment, firstAudioSegment]);
+
+    const selectedInRange =
+      selectedSegment &&
+      !isVisualOcrSegment(selectedSegment) &&
+      currentTime >= selectedSegment.startTime &&
+      currentTime <= selectedSegment.endTime;
+    if (selectedInRange) return selectedSegment;
+
+    const isInitialPausedPreview =
+      !isPlaying &&
+      currentTime <= 0.25 &&
+      (!selectedSegment || !isVisualOcrSegment(selectedSegment));
+    if (isInitialPausedPreview && firstAudioSegment) return firstAudioSegment;
+
+    return null;
+  }, [
+    activeAudioSegment,
+    showBottomAudioOverlay,
+    selectedSegment,
+    firstAudioSegment,
+    currentTime,
+    isPlaying,
+  ]);
 
   const resolvedOverlay = useMemo(
     () =>

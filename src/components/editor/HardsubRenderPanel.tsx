@@ -82,6 +82,7 @@ export const HardsubRenderPanel: React.FC<HardsubRenderPanelProps> = ({
   onRenderStateChange,
 }) => {
   const renderAbortRef = useRef<boolean>(false);
+  const renderAbortControllerRef = useRef<AbortController | null>(null);
 
   const resolvedSubtitleSegments = useMemo(
     () => subtitleSegments ?? (previewSourceMode === 'original' ? segments : []),
@@ -182,6 +183,8 @@ export const HardsubRenderPanel: React.FC<HardsubRenderPanelProps> = ({
     onPauseVideo();
 
     renderAbortRef.current = false;
+    renderAbortControllerRef.current = new AbortController();
+    const renderSignal = renderAbortControllerRef.current.signal;
     setIsRenderingVideo(true);
     setRenderError(null);
 
@@ -222,10 +225,11 @@ export const HardsubRenderPanel: React.FC<HardsubRenderPanelProps> = ({
             },
             (msg, lvl) => {
               onAppendLog?.('Native FFmpeg Render', msg, lvl);
-            }
+            },
+            renderSignal
           );
         } catch (nativeErr) {
-          if (renderAbortRef.current) {
+          if (renderAbortRef.current || renderSignal.aborted) {
             throw nativeErr;
           }
           const errMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
@@ -300,7 +304,11 @@ export const HardsubRenderPanel: React.FC<HardsubRenderPanelProps> = ({
       triggerMp4Download(result.blob, outFilename);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (renderAbortRef.current) {
+      const wasAborted =
+        renderAbortRef.current ||
+        renderAbortControllerRef.current?.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError');
+      if (wasAborted) {
         setRenderProgress({
           stage: 'cancelled',
           percent: 0,
@@ -316,12 +324,14 @@ export const HardsubRenderPanel: React.FC<HardsubRenderPanelProps> = ({
         onAppendLog?.('Video Render', `Render failed: ${msg}`, 'error');
       }
     } finally {
+      renderAbortControllerRef.current = null;
       setIsRenderingVideo(false);
     }
   };
 
   const handleCancelHardsubRender = () => {
     renderAbortRef.current = true;
+    renderAbortControllerRef.current?.abort();
   };
 
   return (
