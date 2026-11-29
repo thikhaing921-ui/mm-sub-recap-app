@@ -113,11 +113,11 @@ async function fetchYouTubeOEmbedMeta(rawUrl: string): Promise<{
       },
     });
     if (!resp.ok) return null;
-    const data = (await resp.json()) as {
+    const data = await readPlatformJson<{
       title?: string;
       author_name?: string;
       thumbnail_url?: string;
-    };
+    }>(resp, 'youtube-oembed');
     return {
       videoId: videoId || '',
       title: data.title || (videoId ? `YouTube_${videoId}` : 'YouTube Video'),
@@ -390,6 +390,55 @@ function normalizeSubtitleToSrt(rawContent: string, fileName: string): string {
 const BILIBILI_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
+/** Stable anonymous buvid3. Used only when the user supplied no cookies.txt and no SESSDATA. */
+const BILIBILI_DEFAULT_BUVID3 = '8F3A1C2E-6B47-4D9A-9E15-2C7B0A4F6D81infoc';
+
+const BILIBILI_412_USER_MESSAGE =
+  'Bilibili anti-bot စစ်ဆေးမှု (HTTP 412) က အကောင့်မ၀င်ဘဲ ဝင်ရောက်မှုကို ပိတ်ထားပါသည်။ Link Tools တွင် Bilibili cookies.txt သို့မဟုတ် SESSDATA ကို ထည့်ပါ။';
+
+function mapBilibiliHttp412Error(rawMsg: string): string | null {
+  if (/HTTP Error 412|Precondition Failed/i.test(rawMsg)) {
+    return BILIBILI_412_USER_MESSAGE;
+  }
+  return null;
+}
+
+function bilibiliYtDlpHeaderArgs(anonymousCookie: boolean): string[] {
+  const args = [
+    '--add-header',
+    'Referer:https://www.bilibili.com/',
+    '--add-header',
+    `User-Agent:${BILIBILI_UA}`,
+  ];
+  if (anonymousCookie) {
+    args.push('--add-header', `Cookie:buvid3=${BILIBILI_DEFAULT_BUVID3}`);
+  }
+  return args;
+}
+
+async function readPlatformJson<T>(resp: globalThis.Response, label: string): Promise<T> {
+  const text = await resp.text();
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  const trimmed = text.trimStart();
+  const looksHtml =
+    /^<!doctype/i.test(trimmed) ||
+    /^<html/i.test(trimmed) ||
+    (trimmed.startsWith('<') && !contentType.includes('json'));
+  if (resp.status === 412) {
+    throw new Error(`HTTP Error 412: Precondition Failed (${label})`);
+  }
+  if (resp.status === 403 || looksHtml) {
+    throw new Error(
+      `HTTP ${resp.status} at ${label} — remote platform returned HTML instead of JSON`
+    );
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`HTTP ${resp.status} at ${label} — response was not JSON`);
+  }
+}
+
 function isBilibiliUrl(rawUrl: string): boolean {
   return /(?:bilibili\.com\/video\/|b23\.tv\/)/i.test(rawUrl);
 }
@@ -434,6 +483,10 @@ function buildBilibiliCookieHeader(cookiesText?: string, bilibiliSessdata?: stri
     if (cleanSess) {
       cookieMap.set('SESSDATA', cleanSess);
     }
+  }
+
+  if (!rawCookies && !rawSess) {
+    cookieMap.set('buvid3', BILIBILI_DEFAULT_BUVID3);
   }
 
   return Array.from(cookieMap.entries())
@@ -495,7 +548,7 @@ async function resolveBilibiliMetadata(
   const viewResp = await fetch(`https://api.bilibili.com/x/web-interface/view?${queryParam}`, {
     headers,
   });
-  const viewJson = (await viewResp.json()) as {
+  const viewJson = await readPlatformJson<{
     code?: number;
     message?: string;
     data?: {
@@ -508,7 +561,7 @@ async function resolveBilibiliMetadata(
       pages?: Array<{ page?: number; cid?: number; part?: string; duration?: number }>;
       subtitle?: { list?: BilibiliSubtitleItem[] };
     };
-  };
+  }>(viewResp, 'bilibili-view');
 
   if (viewJson.code !== 0 || !viewJson.data) {
     throw new Error(`Bilibili API error: ${viewJson.message || 'Video not found'}`);
@@ -544,9 +597,9 @@ async function resolveBilibiliMetadata(
       `https://api.bilibili.com/x/player/wbi/v2?bvid=${encodeURIComponent(bvid)}&cid=${cid}`,
       { headers }
     );
-    const playerJson = (await playerResp.json()) as {
+    const playerJson = await readPlatformJson<{
       data?: { subtitle?: { subtitles?: BilibiliSubtitleItem[] } };
-    };
+    }>(playerResp, 'bilibili-player');
     for (const s of playerJson.data?.subtitle?.subtitles || []) {
       if (s.lan && s.subtitle_url) subMap.set(s.lan, s);
     }
@@ -787,6 +840,12 @@ export function createMediaRouter(port: number): Router {
 
       const ytDlp = await ensureYtDlpBinary();
       const jsArgs = getYtDlpJsArgs();
+      const biliInspectHeaders = isBilibiliUrl(safeUrl)
+        ? bilibiliYtDlpHeaderArgs(!cookieFile)
+        : [];
+      const biliInspectBrowserHeaders = isBilibiliUrl(safeUrl)
+        ? bilibiliYtDlpHeaderArgs(false)
+        : [];
 
       const baseInspectArgs = [
         '--dump-single-json',
@@ -805,7 +864,13 @@ export function createMediaRouter(port: number): Router {
         try {
           const resBrowser = await execFileAsync(
             ytDlp,
-            [...baseInspectArgs, '--cookies-from-browser', validBrowserSource, safeUrl],
+            [
+              ...baseInspectArgs,
+              ...biliInspectBrowserHeaders,
+              '--cookies-from-browser',
+              validBrowserSource,
+              safeUrl,
+            ],
             { timeout: 45000, maxBuffer: 25 * 1024 * 1024 }
           );
           stdout = resBrowser.stdout;
@@ -817,7 +882,12 @@ export function createMediaRouter(port: number): Router {
       if (!stdout) {
         const resFallback = await execFileAsync(
           ytDlp,
-          [...baseInspectArgs, ...(cookieFile ? ['--cookies', cookieFile] : []), safeUrl],
+          [
+            ...baseInspectArgs,
+            ...biliInspectHeaders,
+            ...(cookieFile ? ['--cookies', cookieFile] : []),
+            safeUrl,
+          ],
           { timeout: 45000, maxBuffer: 25 * 1024 * 1024 }
         );
         stdout = resFallback.stdout;
@@ -896,6 +966,7 @@ export function createMediaRouter(port: number): Router {
           : String(err);
       const friendlyMsg =
         mapYtDlpWindowsCookieLockError(rawMsg) ??
+        mapBilibiliHttp412Error(rawMsg) ??
         (/Sign in to confirm you.?re not a bot/i.test(rawMsg)
           ? 'Cloud Server IP ကို YouTube Bot-Check ကန့်သတ်ထားပါသည် — အောက်ပါ "⚡ မိမိစက်/ဖုန်း IP Hybrid စနစ်" ဖြင့် 1-Click ဆွဲချပြီး တိုက်ရိုက် ဘာသာပြန်နိုင်ပါသည်။'
           : rawMsg);
@@ -1028,7 +1099,7 @@ export function createMediaRouter(port: number): Router {
         )}&cid=${biliMeta.cid}&qn=${desiredQn}&fnval=16&fourk=1`;
 
         const playResp = await fetch(playUrl, { headers: playHeaders });
-        const playJson = (await playResp.json()) as {
+        const playJson = await readPlatformJson<{
           code?: number;
           message?: string;
           data?: {
@@ -1058,7 +1129,7 @@ export function createMediaRouter(port: number): Router {
               backup_url?: string[];
             }>;
           };
-        };
+        }>(playResp, 'bilibili-playurl');
 
         if (playJson.code !== 0 || !playJson.data) {
           throw new Error(
@@ -1229,6 +1300,9 @@ export function createMediaRouter(port: number): Router {
         : [];
       const jsArgs = getYtDlpJsArgs();
       const isYt = isYouTubeUrl(safeUrl);
+      const isBili = isBilibiliUrl(safeUrl);
+      const biliHeaders = (anonymous: boolean) =>
+        isBili ? bilibiliYtDlpHeaderArgs(anonymous) : [];
 
       // 1. Get video title & basic info
       let videoTitle = 'remote_video';
@@ -1244,6 +1318,7 @@ export function createMediaRouter(port: number): Router {
             '--socket-timeout',
             '20',
             ...jsArgs,
+            ...biliHeaders(false),
             ...browserCookieArgs,
             safeUrl,
           ]);
@@ -1255,6 +1330,7 @@ export function createMediaRouter(port: number): Router {
           '--socket-timeout',
           '20',
           ...jsArgs,
+          ...biliHeaders(!cookieFile),
           ...(isYt
             ? ['--extractor-args', 'youtube:player_client=web_safari,mweb,tv,web']
             : []),
@@ -1309,6 +1385,7 @@ export function createMediaRouter(port: number): Router {
             '--sub-format',
             'srt/vtt/json3/best',
             ...jsArgs,
+            ...biliHeaders(false),
             ...browserCookieArgs,
             '-o',
             subOutTemplate,
@@ -1326,6 +1403,7 @@ export function createMediaRouter(port: number): Router {
           '--sub-format',
           'srt/vtt/json3/best',
           ...jsArgs,
+          ...biliHeaders(!cookieFile),
           ...(isYt
             ? ['--extractor-args', 'youtube:player_client=web_safari,mweb,tv,web']
             : []),
@@ -1456,6 +1534,9 @@ export function createMediaRouter(port: number): Router {
                 'mp3',
                 '--audio-quality',
                 '64K',
+                ...biliHeaders(
+                  !(strat.useBrowserCookies || (strat.useCookies && cookieFile))
+                ),
                 ...(strat.useCookies && cookieFile ? ['--cookies', cookieFile] : []),
                 '-o',
                 audioOutTemplate,
@@ -1573,6 +1654,12 @@ export function createMediaRouter(port: number): Router {
               '--no-warnings',
               ...jsArgs,
               ...strat.extraArgs,
+              ...biliHeaders(
+                !(
+                  strat.extraArgs.includes('--cookies-from-browser') ||
+                  (strat.useCookies && cookieFile)
+                )
+              ),
               ...(strat.useCookies && cookieFile ? ['--cookies', cookieFile] : []),
               '-o',
               videoOutTemplate,
@@ -1627,6 +1714,7 @@ export function createMediaRouter(port: number): Router {
           : String(err);
       const friendlyMsg =
         mapYtDlpWindowsCookieLockError(rawMsg) ??
+        mapBilibiliHttp412Error(rawMsg) ??
         (/Sign in to confirm you.?re not a bot|Requested format is not available/i.test(rawMsg)
           ? 'Cloud Server IP ကို YouTube Bot-Check ကန့်သတ်ထားပါသည် — အောက်ပါ "⚡ မိမိစက်/ဖုန်း IP Hybrid စနစ်" ခလုတ်များဖြင့် မိမိဖုန်း/စက်မှ .srt သို့မဟုတ် .mp4 ကို 1-Click ဆွဲချပြီး တိုက်ရိုက် အလိုအလျောက် ဘာသာပြန်နိုင်ပါသည်။'
           : rawMsg);
@@ -1775,7 +1863,7 @@ export function createMediaRouter(port: number): Router {
           )}&cid=${biliMeta.cid}&qn=${desiredQn}&fnval=16&fourk=1`,
           { headers: playHeaders }
         );
-        const playJson = (await playResp.json()) as {
+        const playJson = await readPlatformJson<{
           code?: number;
           message?: string;
           data?: {
@@ -1799,7 +1887,7 @@ export function createMediaRouter(port: number): Router {
             };
             durl?: Array<{ url?: string; backup_url?: string[] }>;
           };
-        };
+        }>(playResp, 'bilibili-playurl-section');
 
         if (playJson.code !== 0 || !playJson.data) {
           throw new Error(
@@ -2076,6 +2164,7 @@ export function createMediaRouter(port: number): Router {
       const rawMsg = formatFfmpegStderrError(err);
       const friendlyMsg =
         mapYtDlpWindowsCookieLockError(rawMsg) ??
+        mapBilibiliHttp412Error(rawMsg) ??
         (/Sign in to confirm you.?re not a bot|Requested format is not available/i.test(rawMsg)
           ? 'Cloud Server IP ကို YouTube Bot-Check ကန့်သတ်ထားပါသည် — Cookies ထည့်သွင်းပါ သို့မဟုတ် Local MP4 ဖိုင်ဖြင့် Part-by-Part သုံးစွဲပါ။'
           : rawMsg);
