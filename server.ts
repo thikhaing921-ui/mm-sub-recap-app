@@ -3,7 +3,10 @@ import express, { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { startTempMediaGarbageCollector } from './server/shared.ts';
+import {
+  appendDebugSessionLog,
+  startTempMediaGarbageCollector,
+} from './server/shared.ts';
 import { createGeminiRouter } from './server/routes/geminiRoutes.ts';
 import { createMediaRouter } from './server/routes/mediaRoutes.ts';
 import { createRecapRouter } from './server/routes/recapRoutes.ts';
@@ -83,6 +86,19 @@ async function startServer() {
 
   app.use(express.json({ limit: '25mb' }));
 
+  app.post('/api/debug/session-log', (req: Request, res: Response) => {
+    try {
+      appendDebugSessionLog(
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : { message: 'empty_body' }
+      );
+      res.status(204).end();
+    } catch {
+      res.status(500).json({ error: 'debug log append failed' });
+    }
+  });
+
   // Mount modular API route groups
   app.use(createGeminiRouter());
   app.use(createMediaRouter(PORT));
@@ -128,6 +144,12 @@ async function startServer() {
   startTempMediaGarbageCollector();
 
   app.listen(PORT, HOST, () => {
+    appendDebugSessionLog({
+      location: 'server.ts:listen',
+      message: 'dev_server_started',
+      data: { host: HOST, port: PORT },
+      runId: 'post-fix-v4',
+    });
     console.log(`Server running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   });
 }

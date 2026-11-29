@@ -212,10 +212,44 @@ export async function probeAudioChunkDurationSeconds(
   return { durationSeconds: fallbackSeconds, exact: false };
 }
 
+async function assertSourceHasAudioStream(sourcePath: string): Promise<void> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'a:0',
+        '-show_entries',
+        'stream=codec_type',
+        '-of',
+        'csv=p=0',
+        sourcePath,
+      ],
+      { timeout: 20_000, maxBuffer: 256 * 1024 }
+    );
+  const hint = String(stdout || '').trim().toLowerCase();
+    if (!hint.includes('audio')) {
+      throw new Error(
+        'ဗီဒီယိုအပိုင်း/ဖိုင်တွင် audio stream မတွေ့ပါ။ Part ကို server fallback slicer သို့ပြန်ဖြတ်ပါ သို့မဟုတ် H.264/AAC MP4 အဖြစ် remux လုပ်ပါ။ (No audio stream found in source media for native FFmpeg extraction.)'
+      );
+    }
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message.includes('No audio stream')) {
+      throw err;
+    }
+    throw new Error(
+      `Native FFmpeg could not probe audio stream (${formatFfmpegStderrError(err)}).`
+    );
+  }
+}
+
 export async function runNativeAudioExtractionJob(params: {
   sourcePath: string;
   chunkSeconds: number;
 }): Promise<{ jobId: string; jobDir: string; chunks: NativeAudioChunkInfo[] }> {
+  await assertSourceHasAudioStream(params.sourcePath);
   const safeSegmentSec = Math.max(60, Math.min(900, Math.round(params.chunkSeconds || 300)));
   const jobId = `audiocut_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const jobDir = resolveNativeTempSubdir(jobId);
@@ -277,6 +311,19 @@ export async function runNativeAudioExtractionJob(params: {
       const filename = chunkFiles[i];
       const chunkPath = path.join(jobDir, filename);
       const stat = fs.statSync(chunkPath);
+      if (stat.size < 256) {
+        throw new Error(
+          `Native FFmpeg produced an empty/invalid MP3 chunk "${filename}" (${stat.size} bytes). Source audio may be missing or corrupt.`
+        );
+      }
+      const head = fs.readFileSync(chunkPath).subarray(0, 4);
+      const isId3 = head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33;
+      const isMp3Sync = head[0] === 0xff && (head[1] & 0xe0) === 0xe0;
+      if (!isId3 && !isMp3Sync) {
+        throw new Error(
+          `Native FFmpeg chunk "${filename}" failed MP3 header validation (magic ${head.toString('hex')}).`
+        );
+      }
       const { durationSeconds, exact } = await probeAudioChunkDurationSeconds(
         chunkPath,
         safeSegmentSec
@@ -309,6 +356,24 @@ export async function runNativeAudioExtractionJob(params: {
     safeRemoveNativeTempDir(jobDir);
     throw err;
   }
+}
+
+export function readNativeAudioChunkBuffer(jobId: string, index: number): Buffer | null {
+  const jobDir = resolveNativeTempSubdir(jobId);
+  if (!jobDir) return null;
+  const chunkName = `chunk_${String(index).padStart(3, '0')}.mp3`;
+  const chunkPath = path.join(jobDir, chunkName);
+  if (!chunkPath.startsWith(`${jobDir}${path.sep}`) || !fs.existsSync(chunkPath)) {
+    return null;
+  }
+  return fs.readFileSync(chunkPath);
+}
+
+export function releaseNativeAudioExtractionJob(jobId: string): void {
+  const jobDir = resolveNativeTempSubdir(jobId);
+  if (!jobDir) return;
+  safeRemoveNativeTempDir(jobDir);
+  audioJobTrackers.delete(jobId);
 }
 
 export interface NativeVisionFrameItem {

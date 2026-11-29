@@ -35,7 +35,10 @@ import {
   resolveSupportedModel,
   resolveSupportedTranslationModel,
   withHardTimeout,
+  appendDebugSessionLog,
 } from '../shared.ts';
+import { readNativeAudioChunkBuffer } from '../services/nativeMediaHelper.ts';
+import { transcribeGroqAudioViaCurl } from '../services/groqSttUpload.ts';
 
 function parseOptionalPositiveHeader(headers: Headers, name: string): number | undefined {
   const raw = headers.get(name);
@@ -473,8 +476,7 @@ export function createGeminiRouter(): Router {
   // ============================================================================
 
   router.post('/api/groq/transcribe', async (req: Request, res: Response) => {
-    const upstreamController = new AbortController();
-    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let safeTimeoutMs = DEFAULT_SERVER_STT_TIMEOUT_MS;
     try {
       const {
         audioBase64,
@@ -486,6 +488,8 @@ export function createGeminiRouter(): Router {
         temperature,
         groqApiKey,
         timeoutMs,
+        nativeAudioJobId,
+        nativeChunkIndex,
       } = req.body as {
         audioBase64?: string;
         filename?: string;
@@ -496,6 +500,8 @@ export function createGeminiRouter(): Router {
         temperature?: string | number;
         groqApiKey?: string;
         timeoutMs?: number;
+        nativeAudioJobId?: string;
+        nativeChunkIndex?: number;
       };
 
       const cleanKey = (groqApiKey || '').trim();
@@ -503,86 +509,169 @@ export function createGeminiRouter(): Router {
         res.status(400).json({ error: 'groqApiKey is required.' });
         return;
       }
-      if (!audioBase64 || typeof audioBase64 !== 'string') {
-        res.status(400).json({ error: 'audioBase64 is required.' });
-        return;
-      }
 
-      const safeTimeoutMs =
+      safeTimeoutMs =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
           ? Math.max(10_000, Math.min(55_000, Math.round(timeoutMs)))
           : DEFAULT_SERVER_STT_TIMEOUT_MS;
 
-      const audioBuffer = Buffer.from(audioBase64, 'base64');
-      const formData = new FormData();
-      const blob = new Blob([audioBuffer], { type: mimeType || 'audio/mpeg' });
-      formData.append('file', blob, filename);
-      formData.append('model', model);
-      formData.append('response_format', 'verbose_json');
-      formData.append('timestamp_granularities[]', 'segment');
+      let audioBuffer: Buffer | null = null;
+      let sttPayloadMode: 'native_disk' | 'base64' = 'base64';
+      const cleanJobId =
+        typeof nativeAudioJobId === 'string' ? nativeAudioJobId.trim() : '';
+      const chunkIdx = Number(nativeChunkIndex);
+      if (cleanJobId && Number.isInteger(chunkIdx) && chunkIdx >= 0) {
+        audioBuffer = readNativeAudioChunkBuffer(cleanJobId, chunkIdx);
+        if (audioBuffer) {
+          sttPayloadMode = 'native_disk';
+        } else {
+          appendDebugSessionLog({
+            location: 'geminiRoutes.ts:groq_transcribe',
+            message: 'groq_stt_native_chunk_missing',
+            data: { nativeAudioJobId: cleanJobId, nativeChunkIndex: chunkIdx },
+            hypothesisId: 'W',
+            runId: 'post-fix-v9',
+          });
+          if (audioBase64 && typeof audioBase64 === 'string') {
+            audioBuffer = Buffer.from(audioBase64, 'base64');
+            sttPayloadMode = 'base64';
+          } else {
+            res.status(400).json({
+              error:
+                'GROQ_STT_NATIVE_CHUNK_MISSING: extracted MP3 chunk is not on server disk. Re-extract audio or retry with base64 payload.',
+            });
+            return;
+          }
+        }
+      }
+      if (!audioBuffer) {
+        if (!audioBase64 || typeof audioBase64 !== 'string') {
+          res.status(400).json({ error: 'audioBase64 is required.' });
+          return;
+        }
+        audioBuffer = Buffer.from(audioBase64, 'base64');
+      }
+
+      appendDebugSessionLog({
+        location: 'geminiRoutes.ts:groq_transcribe',
+        message: 'groq_stt_request',
+        data: {
+          sttPayloadMode,
+          audioBytes: audioBuffer.length,
+          mp3MagicHex: audioBuffer.subarray(0, 4).toString('hex'),
+          nativeAudioJobId: sttPayloadMode === 'native_disk' ? cleanJobId : undefined,
+          nativeChunkIndex: sttPayloadMode === 'native_disk' ? chunkIdx : undefined,
+        },
+        hypothesisId: 'U',
+        runId: 'post-fix-v7',
+      });
+      if (audioBuffer.length < 256) {
+        appendDebugSessionLog({
+          location: 'geminiRoutes.ts:groq_transcribe',
+          message: 'groq_stt_audio_too_small',
+          data: { audioBytes: audioBuffer.length, filename: String(filename || '') },
+          hypothesisId: 'U',
+          runId: 'post-fix-v6',
+        });
+        res.status(400).json({
+          error: `Audio payload too small for Whisper (${audioBuffer.length} bytes). Re-extract audio chunks.`,
+        });
+        return;
+      }
+
       const parsedTemp = Number(temperature);
       const safeTempStr =
         temperature !== undefined && Number.isFinite(parsedTemp) && parsedTemp >= 0 && parsedTemp <= 1
           ? String(parsedTemp)
           : '0';
-      formData.append('temperature', safeTempStr);
       const cleanLang = typeof language === 'string' ? language.trim().toLowerCase() : '';
-      if (/^[a-z]{2}$/.test(cleanLang)) {
-        formData.append('language', cleanLang);
-      }
-      if (typeof prompt === 'string' && prompt.trim()) {
-        formData.append('prompt', prompt.trim().slice(0, 200));
-      }
+      const safeFilename =
+        typeof filename === 'string' && filename.trim() ? filename.trim() : 'chunk.mp3';
 
-      timeoutHandle = setTimeout(() => upstreamController.abort(), safeTimeoutMs);
-
-      const upstream = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${cleanKey}`,
-        },
-        body: formData,
-        signal: upstreamController.signal,
+      const curlResult = await transcribeGroqAudioViaCurl({
+        audioBuffer,
+        filename: safeFilename,
+        model: String(model || 'whisper-large-v3'),
+        apiKey: cleanKey,
+        temperature: safeTempStr,
+        language: cleanLang,
+        prompt: typeof prompt === 'string' ? prompt : undefined,
+        timeoutMs: safeTimeoutMs,
       });
 
-      const rateLimits = extractGroqLiveRateLimits(upstream.headers);
-
-      if (!upstream.ok) {
-        const errText = await upstream.text();
-        res.status(upstream.status).json({
-          error: errText || `Groq Whisper HTTP ${upstream.status}`,
-          rateLimits,
+      if (!curlResult.ok) {
+        appendDebugSessionLog({
+          location: 'geminiRoutes.ts:groq_transcribe',
+          message: 'groq_stt_upstream_error',
+          data: {
+            httpStatus: curlResult.status,
+            model: String(model || ''),
+            keyFp: getProviderKeyFingerprint('groq', cleanKey),
+            audioBytes: audioBuffer.length,
+            sttPayloadMode,
+            transport: 'curl',
+            errorSnippet: (curlResult.bodyText || '').slice(0, 160),
+          },
+          hypothesisId: 'U',
+          runId: 'post-fix-v8',
+        });
+        res.status(curlResult.status).json({
+          error: curlResult.bodyText || `Groq Whisper HTTP ${curlResult.status}`,
         });
         return;
       }
 
-      const data = (await upstream.json()) as {
+      appendDebugSessionLog({
+        location: 'geminiRoutes.ts:groq_transcribe',
+        message: 'groq_stt_upstream_ok',
+        data: {
+          httpStatus: 200,
+          model: String(model || ''),
+          keyFp: getProviderKeyFingerprint('groq', cleanKey),
+          audioBytes: audioBuffer.length,
+          sttPayloadMode,
+          transport: 'curl',
+        },
+        hypothesisId: 'U',
+        runId: 'post-fix-v8',
+      });
+
+      let data: {
         segments?: Array<{ id: number; start: number; end: number; text: string }>;
         text?: string;
-      };
+      } = {};
+      try {
+        data = JSON.parse(curlResult.bodyText) as typeof data;
+      } catch {
+        res.status(502).json({
+          error: 'Groq Whisper returned non-JSON response.',
+        });
+        return;
+      }
 
       res.json({
         segments: data.segments ?? [],
         text: data.text ?? '',
-        rateLimits,
       });
     } catch (err: unknown) {
-      const isAbortTimeout =
-        upstreamController.signal.aborted ||
-        (err instanceof Error && err.name === 'AbortError');
-      res.status(isAbortTimeout ? 504 : 500).json({
-        error: isAbortTimeout
+      const errSnippet = (err instanceof Error ? err.message : String(err)).slice(0, 160);
+      const isTimeout = /timed out|ETIMEDOUT|timeout/i.test(errSnippet);
+      appendDebugSessionLog({
+        location: 'geminiRoutes.ts:groq_transcribe',
+        message: 'groq_stt_proxy_exception',
+        data: { isTimeout, errSnippet, transport: 'curl' },
+        hypothesisId: 'U',
+        runId: 'post-fix-v8',
+      });
+      res.status(isTimeout ? 504 : 500).json({
+        error: isTimeout
           ? `SERVER_TIMEOUT: Groq Whisper transcription timed out after ${Math.round(
-              DEFAULT_SERVER_STT_TIMEOUT_MS / 1000
+              safeTimeoutMs / 1000
             )}s.`
           : err instanceof Error
           ? err.message
           : String(err),
       });
-    } finally {
-      if (timeoutHandle !== null) {
-        clearTimeout(timeoutHandle);
-      }
     }
   });
 

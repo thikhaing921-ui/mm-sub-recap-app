@@ -14,7 +14,9 @@ import {
   getKeyStatus,
   isExplicitDailyRpdText,
   markKeyStatus,
+  MAX_RPM_COOLDOWN_MS,
 } from '../utils/keyHealthStore';
+import { debugSessionLog } from '../utils/debugSessionLog';
 import { GROQ_STT_MODELS } from '../config/aiModels';
 import {
   computeEarliestRunnableWaitMs,
@@ -23,6 +25,9 @@ import {
 } from '../utils/modelFirstKeySweep';
 
 export const GROQ_STT_LOCKED_CHAIN: readonly WhisperModelOption[] = GROQ_STT_MODELS;
+
+/** Match keyHealthStore RPM clamp so Option A never skips wait and hits pool_exhausted. */
+const GROQ_STT_MAX_RPM_WAIT_MS = MAX_RPM_COOLDOWN_MS + 5_000;
 
 /**
  * Builds a concise (<= 200 char) Whisper `prompt` hint so Simplified Chinese punctuation
@@ -99,6 +104,25 @@ async function abortableSleep(
     }
     await sleep(Math.min(250, Math.max(50, endAt - Date.now())));
   }
+}
+
+function isGroqInvalidMediaErrorText(text: string): boolean {
+  const lower = (text || '').toLowerCase();
+  return (
+    lower.includes('invalid_media_file') ||
+    lower.includes('valid media file') ||
+    lower.includes('could not process file')
+  );
+}
+
+function isGroqNativeDiskProxyError(text: string): boolean {
+  const lower = (text || '').toLowerCase();
+  return (
+    lower.includes('groq_stt_native_chunk_missing') ||
+    lower.includes('audioBase64 is required') ||
+    lower.includes('extracted audio chunk not found') ||
+    lower.includes('already cleaned up')
+  );
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -211,6 +235,78 @@ function loadCandidateGroqKeys(primaryKey: string): string[] {
   return ordered;
 }
 
+function resolveGroqSttCandidateKeys(primaryKey: string, extraPool?: string[]): string[] {
+  const ordered = loadCandidateGroqKeys(primaryKey);
+  if (!extraPool?.length) return ordered;
+  for (const k of extraPool) {
+    const t = (k || '').trim();
+    if (t && !ordered.includes(t)) {
+      ordered.push(t);
+    }
+  }
+  return ordered;
+}
+
+function summarizeGroqSttPoolHealth(
+  keys: string[],
+  model: WhisperModelOption,
+  now: number = Date.now()
+): Record<string, number> {
+  const summary = {
+    total: keys.length,
+    ready: 0,
+    rpm_cooldown: 0,
+    busy_503: 0,
+    rpd_exhausted: 0,
+    dead_key: 0,
+    no_entry: 0,
+  };
+  for (const key of keys) {
+    const st = getKeyStatus('groq', key, model, now);
+  const wildcard = getKeyStatus('groq', key, '*', now);
+    if (wildcard?.status === 'dead_key') {
+      summary.dead_key++;
+      continue;
+    }
+    if (!st) {
+      summary.no_entry++;
+      summary.ready++;
+      continue;
+    }
+    if (st.status === 'dead_key') {
+      summary.dead_key++;
+    } else if (st.status === 'rpd_exhausted') {
+      summary.rpd_exhausted++;
+    } else if (st.status === 'rpm_cooldown') {
+      summary.rpm_cooldown++;
+    } else if (st.status === 'busy_503') {
+      summary.busy_503++;
+    } else {
+      summary.ready++;
+    }
+  }
+  return summary;
+}
+
+function countRunnableGroqSttKeys(keys: string[], model: WhisperModelOption): number {
+  const now = Date.now();
+  let runnable = 0;
+  for (const key of keys) {
+    const st = getKeyStatus('groq', key, model, now);
+    if (st?.status === 'dead_key' || st?.status === 'rpd_exhausted') {
+      continue;
+    }
+    if (
+      (st?.status === 'rpm_cooldown' || st?.status === 'busy_503') &&
+      st.expiresAtMs > now
+    ) {
+      continue;
+    }
+    runnable++;
+  }
+  return runnable;
+}
+
 /**
  * Stage 1 — Audio STT (Groq Dedicated, 0% Gemini Quota)
  * Locked Chain: `['whisper-large-v3', 'whisper-large-v3-turbo']`
@@ -227,9 +323,25 @@ async function transcribeSingleChunkWithRetry(
   shouldAbort?: () => boolean,
   languageHint?: string,
   preferredKeyOffset = 0,
-  promptHint?: string
+  promptHint?: string,
+  cooldownRetryBudget = 2,
+  groqApiKeyPool?: string[]
 ): Promise<GroqVerboseSegment[]> {
-  const candidateKeys = loadCandidateGroqKeys(groqApiKey);
+  const candidateKeys = resolveGroqSttCandidateKeys(groqApiKey, groqApiKeyPool);
+  // #region agent log
+  debugSessionLog({
+    location: 'groqService.ts:transcribeSingleChunkWithRetry',
+    message: 'stt_single_chunk_start',
+    data: {
+      candidateKeyCount: candidateKeys.length,
+      preferredKeyOffset,
+      chunkFilename: chunk.filename,
+      cooldownRetryBudget,
+    },
+    hypothesisId: 'A',
+    runId: 'post-fix-v2',
+  });
+  // #endregion
   if (candidateKeys.length === 0) {
     throw new Error(
       'STAGE_POOL_EXHAUSTED [Groq Audio STT (whisper-large-v3 -> whisper-large-v3-turbo)]: မိမိကိုယ်ပိုင် Groq API Key ထည့်သွင်းရန် လိုအပ်ပါသည် — Settings (AI Key & စနစ်) သို့မဟုတ် Link/ဖိုင် ကဏ္ဍတွင် သင့်ကိုယ်ပိုင် Groq API Key (gsk_...) ကို ထည့်သွင်းပြီး Resume နှိပ်ပါ။ (No Groq API key configured for Stage 1 Audio STT. Add a Groq API key and click Resume.)'
@@ -238,6 +350,7 @@ async function transcribeSingleChunkWithRetry(
 
   let audioBase64Cache: string | null = null;
   let useDirectFallback = false;
+  let forceBase64Proxy = false;
   let lastErrorText = 'Groq Whisper request failed across all keys and models.';
   const deadKeyIndices = new Set<number>();
 
@@ -256,7 +369,22 @@ async function transcribeSingleChunkWithRetry(
           minWaitMs = st ? Math.min(minWaitMs, Math.max(0, st.expiresAtMs - now)) : 0;
         }
       }
-      if (!hasNonExhausted || !Number.isFinite(minWaitMs) || minWaitMs > 70_000) {
+      // #region agent log
+      debugSessionLog({
+        location: 'groqService.ts:pass2',
+        message: 'stt_pass2_cooldown_eval',
+        data: {
+          pass,
+          hasNonExhausted,
+          minWaitMs: Number.isFinite(minWaitMs) ? minWaitMs : null,
+          deadKeyCount: deadKeyIndices.size,
+          maxWaitMs: GROQ_STT_MAX_RPM_WAIT_MS,
+        },
+        hypothesisId: 'E',
+        runId: 'post-fix-v2',
+      });
+      // #endregion
+      if (!hasNonExhausted || !Number.isFinite(minWaitMs) || minWaitMs > GROQ_STT_MAX_RPM_WAIT_MS) {
         break;
       }
       if (minWaitMs > 0) {
@@ -270,8 +398,9 @@ async function transcribeSingleChunkWithRetry(
       }
     }
 
-  for (const activeModel of GROQ_STT_LOCKED_CHAIN) {
-    // Strictly per-model scope: reset rate-limit set before trying Model 2 across the key pool
+  let sttModelIdx = 0;
+  sttModelLoop: while (sttModelIdx < GROQ_STT_LOCKED_CHAIN.length) {
+    const activeModel = GROQ_STT_LOCKED_CHAIN[sttModelIdx];
     const rateLimitedKeyIndices = new Set<number>();
 
     for (let kStep = 0; kStep < candidateKeys.length; kStep++) {
@@ -286,12 +415,33 @@ async function transcribeSingleChunkWithRetry(
       const currentKey = candidateKeys[keyIdx];
       const persistedStatus = getKeyStatus('groq', currentKey, activeModel);
       if (persistedStatus) {
+        // #region agent log
+        debugSessionLog({
+          location: 'groqService.ts:persisted_skip',
+          message: 'stt_skip_persisted_health',
+          data: {
+            keyIdx,
+            activeModel,
+            status: persistedStatus.status,
+            remainingSec: Math.max(0, Math.round((persistedStatus.expiresAtMs - Date.now()) / 1000)),
+            pass,
+          },
+          hypothesisId: 'B',
+          runId: 'post-fix-v2',
+        });
+        // #endregion
         if (persistedStatus.status === 'dead_key') {
           deadKeyIndices.add(keyIdx);
-        } else {
-          rateLimitedKeyIndices.add(keyIdx);
+          continue;
         }
-        continue;
+        if (persistedStatus.status === 'rpd_exhausted') {
+          rateLimitedKeyIndices.add(keyIdx);
+          continue;
+        }
+        if (persistedStatus.status === 'rpm_cooldown' || persistedStatus.status === 'busy_503') {
+          rateLimitedKeyIndices.add(keyIdx);
+          continue;
+        }
       }
       const sttController = new AbortController();
       let sttTimedOut = false;
@@ -315,18 +465,59 @@ async function transcribeSingleChunkWithRetry(
         let data: GroqVerboseResponse = {};
         let errorText = '';
         let liveRateLimits: LiveProviderRateLimits | undefined;
+        let useNativeDisk = false;
 
         if (!useDirectFallback) {
-          if (!audioBase64Cache) {
-            audioBase64Cache = await blobToBase64(chunk.blob);
+          if (chunk.sizeBytes > 0 && chunk.blob.size > 0 && chunk.blob.size < 256) {
+            throw new Error(
+              `GROQ_STT_INVALID_AUDIO [${chunk.filename}]: Audio chunk is too small (${chunk.blob.size} bytes). Re-extract audio for this Part.`
+            );
           }
-          const proxyResp = await fetch('/api/groq/transcribe', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
+          // In-memory blob is already loaded after native FFmpeg download — avoid server disk path
+          // (early job cleanup caused false quota_paused when native_disk missed files).
+          const hasInMemoryMp3 = chunk.blob.size >= 256;
+          useNativeDisk =
+            !hasInMemoryMp3 &&
+            !forceBase64Proxy &&
+            typeof chunk.nativeAudioJobId === 'string' &&
+            chunk.nativeAudioJobId.trim().length > 0;
+          // #region agent log
+          debugSessionLog({
+            location: 'groqService.ts:proxy_payload',
+            message: 'stt_proxy_payload_choice',
+            data: {
+              hasInMemoryMp3,
+              useNativeDisk,
+              blobBytes: chunk.blob.size,
+              chunkFilename: chunk.filename,
             },
-            signal: sttController.signal,
-            body: JSON.stringify({
+            hypothesisId: 'W',
+            runId: 'post-fix-v10',
+          });
+          // #endregion
+          let proxyBody: Record<string, unknown>;
+          if (useNativeDisk) {
+            proxyBody = {
+              nativeAudioJobId: chunk.nativeAudioJobId,
+              nativeChunkIndex: chunk.index,
+              filename: chunk.filename,
+              mimeType: 'audio/mpeg',
+              model: activeModel,
+              temperature: '0',
+              ...(languageHint && /^[a-z]{2}$/i.test(languageHint.trim())
+                ? { language: languageHint.trim().toLowerCase() }
+                : {}),
+              ...(promptHint && promptHint.trim()
+                ? { prompt: promptHint.trim().slice(0, 200) }
+                : {}),
+              groqApiKey: currentKey,
+              timeoutMs: 45_000,
+            };
+          } else {
+            if (!audioBase64Cache) {
+              audioBase64Cache = await blobToBase64(chunk.blob);
+            }
+            proxyBody = {
               audioBase64: audioBase64Cache,
               filename: chunk.filename,
               mimeType: chunk.blob.type || 'audio/mpeg',
@@ -340,7 +531,15 @@ async function transcribeSingleChunkWithRetry(
                 : {}),
               groqApiKey: currentKey,
               timeoutMs: 45_000,
-            }),
+            };
+          }
+          const proxyResp = await fetch('/api/groq/transcribe', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            signal: sttController.signal,
+            body: JSON.stringify(proxyBody),
           });
 
           if (proxyResp.status === 404) {
@@ -421,6 +620,21 @@ async function transcribeSingleChunkWithRetry(
         if (status === 429) {
           rateLimitedKeyIndices.add(keyIdx);
           const isDaily = isExplicitDailyRpdText(errorText, retryAfterSec);
+          // #region agent log
+          debugSessionLog({
+            location: 'groqService.ts:429',
+            message: 'stt_groq_429',
+            data: {
+              keyIdx,
+              activeModel,
+              isDaily,
+              retryAfterSec,
+              errorSnippet: (errorText || '').slice(0, 120),
+            },
+            hypothesisId: 'C',
+            runId: 'post-fix-v2',
+          });
+          // #endregion
           markKeyStatus({
             provider: 'groq',
             apiKey: currentKey,
@@ -461,6 +675,56 @@ async function transcribeSingleChunkWithRetry(
             errorSummary: `Groq Credit Limit (HTTP 402 · ${activeModel})`,
             liveRateLimits,
           });
+        } else if (
+          status === 400 &&
+          !useDirectFallback &&
+          useNativeDisk &&
+          isGroqNativeDiskProxyError(errorText || lastErrorText)
+        ) {
+          forceBase64Proxy = true;
+          // #region agent log
+          debugSessionLog({
+            location: 'groqService.ts:native_disk_miss',
+            message: 'stt_native_disk_fallback_base64',
+            data: {
+              keyIdx,
+              chunkFilename: chunk.filename,
+              errorSnippet: (errorText || lastErrorText).slice(0, 160),
+            },
+            hypothesisId: 'W',
+            runId: 'post-fix-v9',
+          });
+          // #endregion
+          onLog(
+            `[Groq STT] Native disk chunk unavailable — retrying proxy with in-memory MP3 (${chunk.filename})...`,
+            'warn'
+          );
+          continue;
+        } else if (status === 400 && isGroqInvalidMediaErrorText(errorText || lastErrorText)) {
+          debugSessionLog({
+            location: 'groqService.ts:invalid_media',
+            message: 'stt_groq_invalid_media',
+            data: {
+              keyIdx,
+              chunkFilename: chunk.filename,
+              chunkBytes: chunk.blob.size,
+              useDirectFallback,
+              errorSnippet: (errorText || '').slice(0, 160),
+            },
+            hypothesisId: 'U',
+            runId: 'post-fix-v6',
+          });
+          if (!useDirectFallback && chunk.blob.size >= 256) {
+            useDirectFallback = true;
+            onLog(
+              `[Groq STT] Server proxy could not send audio — retrying direct Groq upload (${chunk.filename}, ${(chunk.blob.size / 1024).toFixed(1)} KB)...`,
+              'warn'
+            );
+            continue;
+          }
+          throw new Error(
+            `GROQ_STT_INVALID_AUDIO [${chunk.filename}]: Groq Whisper rejected the audio file (HTTP 400 invalid_media_file). Part အသံချပြန်ထုတ်ပါ သို့မဟုတ် ဗီဒီယိုအပိုင်းကို ပြန်ဖြတ်ပါ။ (Whisper could not decode this MP3 chunk — re-run audio extraction.) [${(errorText || lastErrorText).slice(0, 140)}]`
+          );
         } else if (status === 401 || status === 403) {
           deadKeyIndices.add(keyIdx);
           markKeyStatus({
@@ -546,7 +810,7 @@ async function transcribeSingleChunkWithRetry(
     }
 
     if (deadKeyIndices.size >= candidateKeys.length) {
-      break;
+      break sttModelLoop;
     }
 
     const groqModelDeps = {
@@ -559,66 +823,197 @@ async function transcribeSingleChunkWithRetry(
     };
 
     if (
-      activeModel === GROQ_STT_LOCKED_CHAIN[0] &&
-      GROQ_STT_LOCKED_CHAIN.length > 1
+      !everyKeyTerminalOnModel(
+        'groq',
+        candidateKeys,
+        activeModel,
+        groqModelDeps.isRouterDeadKey,
+        deadKeyIndices
+      ) &&
+      hasAnyNonTerminalKeyOnModel(
+        'groq',
+        candidateKeys,
+        activeModel,
+        groqModelDeps.isRouterDeadKey,
+        deadKeyIndices
+      )
     ) {
-      if (
-        !everyKeyTerminalOnModel(
-          'groq',
-          candidateKeys,
+      const waitPlan = computeEarliestRunnableWaitMs(
+        'groq',
+        candidateKeys,
+        activeModel,
+        groqModelDeps,
+        deadKeyIndices
+      );
+      // #region agent log
+      debugSessionLog({
+        location: 'groqService.ts:option_a_wait',
+        message: 'stt_option_a_wait_plan',
+        data: {
           activeModel,
-          groqModelDeps.isRouterDeadKey,
-          deadKeyIndices
-        ) &&
-        hasAnyNonTerminalKeyOnModel(
-          'groq',
-          candidateKeys,
-          activeModel,
-          groqModelDeps.isRouterDeadKey,
-          deadKeyIndices
-        )
-      ) {
-        const waitPlan = computeEarliestRunnableWaitMs(
-          'groq',
-          candidateKeys,
-          activeModel,
-          groqModelDeps,
-          deadKeyIndices
+          hasCandidate: waitPlan.hasCandidate,
+          minWaitMs: waitPlan.minWaitMs,
+          sttModelIdx,
+          maxWaitMs: GROQ_STT_MAX_RPM_WAIT_MS,
+        },
+        hypothesisId: 'I',
+        runId: 'post-fix-v2',
+      });
+      // #endregion
+      if (waitPlan.hasCandidate) {
+        const effectiveWaitMs = Math.min(
+          Math.max(0, waitPlan.minWaitMs),
+          GROQ_STT_MAX_RPM_WAIT_MS
         );
-        if (waitPlan.hasCandidate && waitPlan.minWaitMs <= 70_000) {
-          if (waitPlan.minWaitMs > 0) {
-            onLog(
-              `[Groq STT · Option A] ${activeModel} — RPM/cooldown slot ${Math.ceil(
-                waitPlan.minWaitMs / 1000
-              )}s စောင့်နေသည် (turbo သို့ မကျော်ပါ)`,
-              'warn'
-            );
-            await abortableSleep(waitPlan.minWaitMs, shouldAbort);
-          }
-          rateLimitedKeyIndices.clear();
-          continue;
+        if (effectiveWaitMs > 0) {
+          onLog(
+            `[Groq STT · Option A] ${activeModel} — RPM/cooldown slot ${Math.ceil(
+              effectiveWaitMs / 1000
+            )}s စောင့်နေသည် (နောက်ထပ် model သို့ မကျော်ပါ)`,
+            'warn'
+          );
+          await abortableSleep(effectiveWaitMs + 300, shouldAbort);
         }
-      }
-
-      if (
-        everyKeyTerminalOnModel(
-          'groq',
-          candidateKeys,
-          activeModel,
-          groqModelDeps.isRouterDeadKey,
-          deadKeyIndices
-        )
-      ) {
-        onLog(
-          `[Groq STT Pool] whisper-large-v3 — key အားလုံး RPD/dead။ whisper-large-v3-turbo သို့ ကူးပြောင်းမည်...`,
-          'warn'
-        );
         rateLimitedKeyIndices.clear();
-        await abortableSleep(250, shouldAbort);
+        continue sttModelLoop;
       }
     }
+
+    if (
+      everyKeyTerminalOnModel(
+        'groq',
+        candidateKeys,
+        activeModel,
+        groqModelDeps.isRouterDeadKey,
+        deadKeyIndices
+      )
+    ) {
+      const nextModel = GROQ_STT_LOCKED_CHAIN[sttModelIdx + 1];
+      if (nextModel) {
+        onLog(
+          `[Groq STT Pool] ${activeModel} — key အားလုံး RPD/dead။ ${nextModel} သို့ ကူးပြောင်းမည်...`,
+          'warn'
+        );
+      }
+      rateLimitedKeyIndices.clear();
+      sttModelIdx++;
+      await abortableSleep(250, shouldAbort);
+      continue sttModelLoop;
+    }
+
+    const rescueWait = computeEarliestRunnableWaitMs(
+      'groq',
+      candidateKeys,
+      activeModel,
+      groqModelDeps,
+      deadKeyIndices
+    );
+    debugSessionLog({
+      location: 'groqService.ts:stt_model_rescue_wait',
+      message: 'stt_model_loop_rescue_wait',
+      data: {
+        activeModel,
+        sttModelIdx,
+        deadKeyCount: deadKeyIndices.size,
+        hasCandidate: rescueWait.hasCandidate,
+        minWaitMs: rescueWait.minWaitMs,
+      },
+      hypothesisId: 'I',
+      runId: 'post-fix-v5',
+    });
+    if (rescueWait.hasCandidate) {
+      const effectiveWaitMs = Math.min(
+        Math.max(0, rescueWait.minWaitMs),
+        GROQ_STT_MAX_RPM_WAIT_MS
+      );
+      if (effectiveWaitMs > 0) {
+        onLog(
+          `[Groq STT · Option A rescue] ${activeModel} — ${Math.ceil(
+            effectiveWaitMs / 1000
+          )}s စောင့်ပြီး ပြန်ကြိုးစားမည်`,
+          'warn'
+        );
+        await abortableSleep(effectiveWaitMs + 300, shouldAbort);
+      }
+      rateLimitedKeyIndices.clear();
+      continue sttModelLoop;
+    }
+    break sttModelLoop;
   }
   }
+
+  // #region agent log
+  const poolExhaustedData = {
+    candidateKeyCount: candidateKeys.length,
+    deadKeyCount: deadKeyIndices.size,
+    lastErrorText: lastErrorText.slice(0, 200),
+    cooldownRetryBudget,
+  };
+  debugSessionLog({
+    location: 'groqService.ts:pool_exhausted',
+    message: 'stt_stage_pool_exhausted',
+    data: poolExhaustedData,
+    hypothesisId: 'B',
+    runId: 'post-fix-v2',
+  });
+  onLog(`[debug-e8d88a] pool_exhausted keys=${poolExhaustedData.candidateKeyCount} dead=${poolExhaustedData.deadKeyCount} retryBudget=${cooldownRetryBudget}`, 'warn');
+  // #endregion
+
+  if (cooldownRetryBudget > 0) {
+    const groqModelDeps = {
+      isRouterDeadKey: (_provider: QuotaProvider, apiKey: string) => {
+        const idx = candidateKeys.indexOf(apiKey);
+        return idx >= 0 && deadKeyIndices.has(idx);
+      },
+      getRouterCooldownUntil: () => 0,
+      getRpmWaitMs: () => 0,
+    };
+    const waitPlan = computeEarliestRunnableWaitMs(
+      'groq',
+      candidateKeys,
+      GROQ_STT_LOCKED_CHAIN[0],
+      groqModelDeps,
+      deadKeyIndices
+    );
+    // #region agent log
+    onLog(
+      `[debug-e8d88a] final_cooldown_wait candidate=${waitPlan.hasCandidate} waitSec=${Math.ceil((waitPlan.minWaitMs || 0) / 1000)}`,
+      'warn'
+    );
+    if (waitPlan.hasCandidate && waitPlan.minWaitMs > 0 && waitPlan.minWaitMs <= GROQ_STT_MAX_RPM_WAIT_MS) {
+      onLog(
+        `[Groq STT] Pool busy (RPM) — final wait ${Math.ceil(waitPlan.minWaitMs / 1000)}s then one retry (${chunk.filename})...`,
+        'warn'
+      );
+      await abortableSleep(waitPlan.minWaitMs + 300, shouldAbort);
+      return transcribeSingleChunkWithRetry(
+        chunk,
+        groqApiKey,
+        _preferredModel,
+        onLog,
+        shouldAbort,
+        languageHint,
+        preferredKeyOffset,
+        promptHint,
+        cooldownRetryBudget - 1,
+        groqApiKeyPool
+      );
+    }
+    // #endregion
+  }
+
+  const poolHealth = summarizeGroqSttPoolHealth(candidateKeys, GROQ_STT_LOCKED_CHAIN[0]);
+  debugSessionLog({
+    location: 'groqService.ts:pool_exhausted_health',
+    message: 'stt_pool_health_at_exhaust',
+    data: { poolHealth, ...poolExhaustedData },
+    hypothesisId: 'C',
+    runId: 'post-fix-v4',
+  });
+  onLog(
+    `[debug-e8d88a] pool_health v3=${JSON.stringify(poolHealth)} lastErr=${poolExhaustedData.lastErrorText.slice(0, 100)}`,
+    'warn'
+  );
 
   throw new Error(
     `STAGE_POOL_EXHAUSTED [Groq Audio STT (${GROQ_STT_LOCKED_CHAIN.join(' -> ')})]: Groq API Key အားလုံး (${GROQ_STT_LOCKED_CHAIN.join(' နှင့် ')}) တွင် Quota/Rate-Limit ပြည့်သွားပါပြီ။ Groq API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး Resume နှိပ်ပါ။ (All Groq API keys exhausted across ${GROQ_STT_LOCKED_CHAIN.join(' -> ')}. Add a new Groq API key or wait briefly and click Resume.) [${lastErrorText.slice(0, 180)}]`
@@ -728,6 +1123,7 @@ export async function transcribeSingleAudioChunkWithGroq(
 }
 
 export interface TranscribeOptions {
+  groqApiKeyPool?: string[];
   startChunkIndex?: number;
   existingSegments?: SubtitleSegment[];
   onChunkCompleted?: (completedChunksCount: number, accumulatedSegments: SubtitleSegment[]) => void;
@@ -760,13 +1156,32 @@ export async function transcribeAudioChunksWithGroq(
   onProgress: (percent: number, subText: string) => void,
   options: TranscribeOptions = {}
 ): Promise<SubtitleSegment[]> {
-  const candidateKeys = loadCandidateGroqKeys(groqApiKey);
+  const candidateKeys = resolveGroqSttCandidateKeys(groqApiKey, options.groqApiKeyPool);
+  // #region agent log
+  debugSessionLog({
+    location: 'groqService.ts:transcribeAudioChunksWithGroq',
+    message: 'stt_batch_start',
+    data: {
+      candidateKeyCount: candidateKeys.length,
+      settingsPoolCount: options.groqApiKeyPool?.length ?? 0,
+      poolHealthV3: summarizeGroqSttPoolHealth(candidateKeys, GROQ_STT_LOCKED_CHAIN[0]),
+    },
+    hypothesisId: 'A',
+    runId: 'post-fix-v4',
+  });
+  onLog(
+    `[debug-e8d88a] stt_batch keys=${candidateKeys.length} settingsPool=${options.groqApiKeyPool?.length ?? 0}`,
+    'info'
+  );
+  // #endregion
+  const nativeAudioJobIdForCleanup = chunks.find((c) => c.nativeAudioJobId)?.nativeAudioJobId;
   if (candidateKeys.length === 0) {
     throw new Error(
       'မိမိကိုယ်ပိုင် Groq API Key ထည့်သွင်းရန် လိုအပ်ပါသည် — Settings (AI Key & စနစ်) သို့မဟုတ် Link/ဖိုင် ကဏ္ဍတွင် သင့်ကိုယ်ပိုင် Groq API Key (gsk_...) ကို ထည့်သွင်းပါ။'
     );
   }
 
+  try {
   const startChunkIndex = options.startChunkIndex ?? 0;
   const interChunkDelaySec = Math.max(0, Math.min(30, options.interChunkDelaySeconds ?? 10));
   const allSegments: SubtitleSegment[] = options.existingSegments
@@ -787,12 +1202,37 @@ export async function transcribeAudioChunksWithGroq(
     );
   }
 
-  const availableGroqKeyCount = loadCandidateGroqKeys(groqApiKey).length;
+  const availableGroqKeyCount = candidateKeys.length;
   const remainingChunks = Math.max(0, chunks.length - startChunkIndex);
+  const runnableKeyCount = countRunnableGroqSttKeys(candidateKeys, GROQ_STT_LOCKED_CHAIN[0]);
   const groqParallelWaveSize = Math.max(
     1,
-    Math.min(3, availableGroqKeyCount, remainingChunks)
+    Math.min(
+      runnableKeyCount >= 3 ? 3 : 1,
+      availableGroqKeyCount,
+      Math.max(1, runnableKeyCount),
+      remainingChunks
+    )
   );
+  // #region agent log
+  debugSessionLog({
+    location: 'groqService.ts:transcribeAudioChunksWithGroq',
+    message: 'stt_wave_config',
+    data: {
+      availableGroqKeyCount,
+      runnableKeyCount,
+      groqParallelWaveSize,
+      remainingChunks,
+      interChunkDelaySec,
+    },
+    hypothesisId: 'D',
+    runId: 'post-fix-v2',
+  });
+  onLog(
+    `[debug-e8d88a] wave keys=${availableGroqKeyCount} runnable=${runnableKeyCount} parallel=${groqParallelWaveSize}`,
+    'info'
+  );
+  // #endregion
 
   if (groqParallelWaveSize > 1) {
     onLog(
@@ -808,6 +1248,49 @@ export async function transcribeAudioChunksWithGroq(
   ) {
     if (options.shouldAbort?.()) {
       throw new Error('PIPELINE_PAUSED_BY_USER');
+    }
+
+    const keysForWave = resolveGroqSttCandidateKeys(groqApiKey, options.groqApiKeyPool);
+    const runnableBeforeWave = countRunnableGroqSttKeys(keysForWave, GROQ_STT_LOCKED_CHAIN[0]);
+    if (runnableBeforeWave === 0 && keysForWave.length > 0) {
+      const preWaveDeps = {
+        isRouterDeadKey: () => false,
+        getRouterCooldownUntil: () => 0,
+        getRpmWaitMs: () => 0,
+      };
+      const preWaveWait = computeEarliestRunnableWaitMs(
+        'groq',
+        keysForWave,
+        GROQ_STT_LOCKED_CHAIN[0],
+        preWaveDeps
+      );
+      // #region agent log
+      debugSessionLog({
+        location: 'groqService.ts:pre_wave_wait',
+        message: 'stt_pre_wave_cooldown_wait',
+        data: {
+          waveStart,
+          hasCandidate: preWaveWait.hasCandidate,
+          minWaitMs: preWaveWait.minWaitMs,
+          availableGroqKeyCount: keysForWave.length,
+        },
+        hypothesisId: 'R',
+        runId: 'post-fix-v3',
+      });
+      // #endregion
+      if (
+        preWaveWait.hasCandidate &&
+        preWaveWait.minWaitMs > 0 &&
+        preWaveWait.minWaitMs <= GROQ_STT_MAX_RPM_WAIT_MS
+      ) {
+        onLog(
+          `[Groq STT] Wave pause — keys in cooldown, waiting ${Math.ceil(
+            preWaveWait.minWaitMs / 1000
+          )}s before chunk wave...`,
+          'warn'
+        );
+        await abortableSleep(preWaveWait.minWaitMs + 300, options.shouldAbort);
+      }
     }
 
     const waveEnd = Math.min(chunks.length, waveStart + groqParallelWaveSize);
@@ -850,8 +1333,11 @@ export async function transcribeAudioChunksWithGroq(
     let waveRawResults: GroqVerboseSegment[][];
     try {
       waveRawResults = await Promise.all(
-        waveIndices.map((chunkIdx, posInWave) =>
-          transcribeSingleChunkWithRetry(
+        waveIndices.map(async (chunkIdx, posInWave) => {
+          if (posInWave > 0) {
+            await abortableSleep(posInWave * 1_200, options.shouldAbort);
+          }
+          return transcribeSingleChunkWithRetry(
             chunks[chunkIdx],
             groqApiKey,
             whisperModel,
@@ -859,9 +1345,11 @@ export async function transcribeAudioChunksWithGroq(
             options.shouldAbort,
             validLangHint,
             (waveStart + posInWave) % Math.max(1, availableGroqKeyCount),
-            whisperPrompt
-          )
-        )
+            whisperPrompt,
+            2,
+            options.groqApiKeyPool
+          );
+        })
       );
     } catch (chunkErr) {
       if (options.onChunkCompleted) {
@@ -981,4 +1469,12 @@ export async function transcribeAudioChunksWithGroq(
     `Transcribed ${cleanedSegments.length} total subtitle segments across ${chunks.length} chunk(s).`
   );
   return cleanedSegments;
+  } finally {
+    if (nativeAudioJobIdForCleanup) {
+      void fetch(
+        `/api/media/extract-audio-chunks/${encodeURIComponent(nativeAudioJobIdForCleanup)}`,
+        { method: 'DELETE' }
+      ).catch(() => {});
+    }
+  }
 }

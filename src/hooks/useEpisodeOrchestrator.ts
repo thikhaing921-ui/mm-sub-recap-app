@@ -69,6 +69,7 @@ import {
   loadGroqKeysOrdered,
   resetAllRouterCooldowns,
 } from '../services/aiTaskRouter';
+import { debugSessionLog } from '../utils/debugSessionLog';
 import {
   buildSrtContent,
   downloadSrtFile,
@@ -135,6 +136,9 @@ function makePartOutputKey(sessionId: string, partNumber: number): string {
 
 function isQuotaExhaustedError(err: unknown): boolean {
   const msg = String(err instanceof Error ? err.message : err || '');
+  if (msg.includes('GROQ_STT_INVALID_AUDIO') || msg.includes('invalid_media_file')) {
+    return false;
+  }
   return (
     msg.includes('STAGE_POOL_EXHAUSTED') ||
     /429|RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(msg)
@@ -818,6 +822,7 @@ export function useEpisodeOrchestrator({
             {
               shouldAbort: () => signal.aborted || pauseRequestedRef.current,
               interChunkDelaySeconds: curSettings.chunkCooldownSeconds ?? 4,
+              groqApiKeyPool: curSettings.groqApiKeyPool,
               glossaryEntries: glossaryRef.current,
             }
           );
@@ -1460,6 +1465,21 @@ export function useEpisodeOrchestrator({
 
         if (isQuotaExhaustedError(err)) {
           const providerLabel = detectQuotaProviderLabel(errMsg, isMy);
+          // #region agent log
+          debugSessionLog({
+            location: 'useEpisodeOrchestrator.ts:quota_paused',
+            message: 'episode_quota_paused',
+            data: {
+              partNumber,
+              providerLabel,
+              groqKeysLoaded: loadGroqKeysOrdered().length,
+              geminiKeysLoaded: loadGeminiKeysOrdered().length,
+              errSnippet: errMsg.slice(0, 320),
+            },
+            hypothesisId: 'T',
+            runId: 'post-fix-v5',
+          });
+          // #endregion
           updatePartState(partNumber, {
             status: 'quota_paused',
             checkpointSummary: latestCheckpointSummary || undefined,

@@ -287,6 +287,16 @@ export async function extractAudioChunksViaNativeServer(
       }
       const rawBlob = await dlRes.blob();
       const audioBlob = rawBlob.type === 'audio/mpeg' ? rawBlob : new Blob([rawBlob], { type: 'audio/mpeg' });
+      const head = new Uint8Array(await audioBlob.slice(0, 4).arrayBuffer());
+      const isId3 = head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33;
+      const isMp3Sync = head[0] === 0xff && (head[1] & 0xe0) === 0xe0;
+      if (!isId3 && !isMp3Sync) {
+        throw new Error(
+          `Native FFmpeg chunk "${meta.filename}" is not a valid MP3 (header ${Array.from(head)
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('')}). Re-extract audio for this Part.`
+        );
+      }
 
       downloaded.push({
         index: meta.index,
@@ -296,6 +306,7 @@ export async function extractAudioChunksViaNativeServer(
         durationSeconds: meta.durationSeconds,
         startOffsetSeconds: meta.startOffsetSeconds,
         measuredDurationExact: Boolean(meta.measuredDurationExact),
+        nativeAudioJobId: jobId,
       });
 
       const pct = Math.round(65 + ((i + 1) / serverChunks.length) * 33);
@@ -304,10 +315,11 @@ export async function extractAudioChunksViaNativeServer(
         `Downloading extracted MP3 chunk ${i + 1}/${serverChunks.length} from Local FFmpeg...`
       );
     }
-  } finally {
+  } catch (downloadErr) {
     void fetch(`/api/media/extract-audio-chunks/${encodeURIComponent(jobId)}`, {
       method: 'DELETE',
     }).catch(() => {});
+    throw downloadErr;
   }
 
   const totalDurSec = downloaded.reduce((sum, c) => sum + (c.durationSeconds || 0), 0);

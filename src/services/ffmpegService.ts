@@ -20,6 +20,8 @@ export interface ExtractedAudioChunk {
   durationSeconds?: number;
   startOffsetSeconds?: number;
   measuredDurationExact?: boolean;
+  /** When set, server reads MP3 from native FFmpeg job dir (avoids base64 round-trip). */
+  nativeAudioJobId?: string;
 }
 
 export type AudioChunk = ExtractedAudioChunk;

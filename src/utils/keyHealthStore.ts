@@ -66,7 +66,7 @@ interface KeyHealthStorePayload {
 const KEY_HEALTH_STORAGE_KEY = 'mm_sub_key_health_v1';
 const DEFAULT_RPM_COOLDOWN_MS = 65_000;
 const MIN_RPM_COOLDOWN_MS = 15_000;
-const MAX_RPM_COOLDOWN_MS = 180_000;
+export const MAX_RPM_COOLDOWN_MS = 180_000;
 const BUSY_503_COOLDOWN_MS = 20_000;
 const MIN_RPD_COOLDOWN_MS = 12 * 60 * 60 * 1000; // 12 hours minimum
 const DEAD_KEY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (cleared on key edit/reset)

@@ -24,6 +24,29 @@ import { computeNextPacificMidnightOr12hExpiryMs } from '../src/utils/keyHealthS
 
 export { detectNativeFfmpegCapabilities, ensurePadaukFontDir };
 
+export const DEBUG_SESSION_LOG_PATH = path.join(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
+  '.cursor',
+  'debug-e8d88a.log'
+);
+
+export function appendDebugSessionLog(entry: Record<string, unknown>): void {
+  try {
+    const line = `${JSON.stringify({
+      sessionId: 'e8d88a',
+      timestamp: Date.now(),
+      ...entry,
+    })}\n`;
+    fs.mkdirSync(path.dirname(DEBUG_SESSION_LOG_PATH), { recursive: true });
+    fs.appendFileSync(DEBUG_SESSION_LOG_PATH, line, 'utf8');
+    if (process.env.NODE_ENV !== 'production' && typeof entry.message === 'string') {
+      console.log(`[debug-e8d88a] ${entry.message}`);
+    }
+  } catch {
+    // ignore debug log failures
+  }
+}
+
 export const execFileAsync = promisify(execFile);
 
 /**

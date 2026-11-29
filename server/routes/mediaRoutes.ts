@@ -509,8 +509,51 @@ interface BilibiliResolvedMeta {
   safeTitle: string;
   duration: number;
   thumbnail: string;
+  description: string;
   subtitles: BilibiliSubtitleItem[];
 }
+
+function buildOriginalSourceFields(params: {
+  title?: string;
+  description?: string;
+  thumbnail?: string;
+}): {
+  originalTitle: string;
+  originalDescription: string;
+  originalThumbnailUrl: string;
+} {
+  const originalTitle = String(params.title ?? '').trim() || 'Remote Video';
+  const originalDescription = String(params.description ?? '').trim();
+  const originalThumbnailUrl = String(params.thumbnail ?? '').trim();
+  return { originalTitle, originalDescription, originalThumbnailUrl };
+}
+
+function resolveThumbnailProxyReferer(
+  imageUrl: string,
+  sourceUrl?: string
+): string | undefined {
+  const host = (() => {
+    try {
+      return new URL(imageUrl).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  })();
+  if (/bilibili\.com|hdslb\.com/i.test(host)) {
+    return 'https://www.bilibili.com/';
+  }
+  const safeSource = sourceUrl ? validateSafeRemoteMediaUrl(sourceUrl) : null;
+  if (safeSource) {
+    try {
+      return new URL(safeSource).origin;
+    } catch {
+      // ignore
+    }
+  }
+  return undefined;
+}
+
+const THUMBNAIL_PROXY_MAX_BYTES = 8 * 1024 * 1024;
 
 async function resolveBilibiliMetadata(
   inputUrl: string,
@@ -556,6 +599,7 @@ async function resolveBilibiliMetadata(
       aid?: number;
       cid?: number;
       title?: string;
+      desc?: string;
       duration?: number;
       pic?: string;
       pages?: Array<{ page?: number; cid?: number; part?: string; duration?: number }>;
@@ -615,6 +659,7 @@ async function resolveBilibiliMetadata(
     safeTitle,
     duration,
     thumbnail: vData.pic || '',
+    description: String(vData.desc ?? '').trim(),
     subtitles: Array.from(subMap.values()),
   };
 }
@@ -752,6 +797,72 @@ export function createMediaRouter(port: number): Router {
     res.send(scriptContent);
   });
 
+  router.get('/api/media/thumbnail-proxy', async (req: Request, res: Response) => {
+    const rawImageUrl = String(req.query.url ?? '').trim();
+    const rawSourceUrl = String(req.query.sourceUrl ?? '').trim();
+    const wantDownload = String(req.query.download ?? '') === '1';
+
+    const safeImageUrl = validateSafeRemoteMediaUrl(rawImageUrl);
+    if (!safeImageUrl) {
+      res.status(400).json({ error: 'Invalid or blocked thumbnail URL.' });
+      return;
+    }
+
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': BILIBILI_UA,
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      };
+      const referer = resolveThumbnailProxyReferer(safeImageUrl, rawSourceUrl);
+      if (referer) {
+        headers.Referer = referer;
+      }
+
+      const upstream = await fetch(safeImageUrl, { headers, redirect: 'follow' });
+      if (!upstream.ok) {
+        res.status(502).json({
+          error: `Thumbnail fetch failed (HTTP ${upstream.status}).`,
+        });
+        return;
+      }
+
+      const contentType = (upstream.headers.get('content-type') || 'image/jpeg')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!contentType.startsWith('image/')) {
+        res.status(400).json({ error: 'Remote URL did not return an image.' });
+        return;
+      }
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.length === 0 || buf.length > THUMBNAIL_PROXY_MAX_BYTES) {
+        res.status(400).json({ error: 'Thumbnail image is empty or too large.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      if (wantDownload) {
+        const ext = contentType.includes('png')
+          ? 'png'
+          : contentType.includes('webp')
+          ? 'webp'
+          : 'jpg';
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="original_cover.${ext}"`
+        );
+      }
+      res.send(buf);
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Thumbnail proxy failed.',
+      });
+    }
+  });
+
   router.post('/api/media/inspect-url', async (req: Request, res: Response) => {
     const { jobDir } = createTempJobDir('inspect');
     const { url, cookiesText, bilibiliSessdata, cookiesFromBrowser } = req.body as {
@@ -786,6 +897,7 @@ export function createMediaRouter(port: number): Router {
           extractor: 'direct',
           isDirectMedia: true,
           availableSubtitles: [],
+          ...buildOriginalSourceFields({ title: cleanName }),
         });
         return;
       }
@@ -810,6 +922,11 @@ export function createMediaRouter(port: number): Router {
             extractor: 'BiliBili (Akamai CDN Ready)',
             isDirectMedia: false,
             availableSubtitles,
+            ...buildOriginalSourceFields({
+              title: biliMeta.title,
+              description: biliMeta.description,
+              thumbnail: biliMeta.thumbnail,
+            }),
           });
           return;
         } catch {
@@ -833,6 +950,10 @@ export function createMediaRouter(port: number): Router {
             availableSubtitles: [],
             youtubeVideoId: ytOembed.videoId || undefined,
             requiresHybridDeviceIp: true,
+            ...buildOriginalSourceFields({
+              title: ytOembed.title,
+              thumbnail: ytOembed.thumbnail,
+            }),
           });
           return;
         }
@@ -895,13 +1016,21 @@ export function createMediaRouter(port: number): Router {
 
       const info = JSON.parse(stdout) as {
         title?: string;
+        description?: string;
         duration?: number;
         thumbnail?: string;
+        thumbnails?: Array<{ url?: string }>;
         extractor_key?: string;
         extractor?: string;
         subtitles?: Record<string, Array<{ ext?: string; name?: string }>>;
         automatic_captions?: Record<string, Array<{ ext?: string; name?: string }>>;
       };
+
+      const resolvedThumb =
+        info.thumbnail ||
+        (Array.isArray(info.thumbnails)
+          ? info.thumbnails.find((t) => t.url)?.url || ''
+          : '');
 
       const availableSubtitles: Array<{
         lang: string;
@@ -936,12 +1065,17 @@ export function createMediaRouter(port: number): Router {
       res.json({
         title: info.title || 'Remote Video',
         duration: info.duration || 0,
-        thumbnail: info.thumbnail || '',
+        thumbnail: resolvedThumb,
         extractor: info.extractor_key || info.extractor || 'yt-dlp',
         isDirectMedia: false,
         availableSubtitles,
         youtubeVideoId: extractYouTubeVideoId(safeUrl) || undefined,
         requiresHybridDeviceIp: false,
+        ...buildOriginalSourceFields({
+          title: info.title,
+          description: info.description,
+          thumbnail: resolvedThumb,
+        }),
       });
     } catch (err: unknown) {
       if (isYouTubeUrl(safeUrl)) {
@@ -956,6 +1090,10 @@ export function createMediaRouter(port: number): Router {
             availableSubtitles: [],
             youtubeVideoId: ytOembed.videoId || undefined,
             requiresHybridDeviceIp: true,
+            ...buildOriginalSourceFields({
+              title: ytOembed.title,
+              thumbnail: ytOembed.thumbnail,
+            }),
           });
           return;
         }
@@ -2645,8 +2783,10 @@ export function createMediaRouter(port: number): Router {
     stream.pipe(res);
 
     res.on('finish', () => {
-      const allDownloaded = markNativeAudioChunkDownloaded(jobId, index);
-      if (allDownloaded || req.query.cleanup === '1') {
+      // Keep extracted MP3 files on disk until Groq STT finishes (client DELETE). Early cleanup
+      // caused native_disk transcribe to miss chunks → false "quota_paused" after key rotation.
+      markNativeAudioChunkDownloaded(jobId, index);
+      if (req.query.cleanup === '1') {
         setTimeout(() => safeRemoveNativeTempDir(jobDir), 3000);
       }
     });
