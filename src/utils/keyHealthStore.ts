@@ -149,19 +149,9 @@ export function computeNextUtcMidnightOr12hExpiryMs(now: number = Date.now()): n
 
 export function isExplicitDailyRpdText(
   msg: string,
-  retryAfterSec?: number
+  _retryAfterSec?: number
 ): boolean {
-  if (typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 180) {
-    return true;
-  }
   const lower = (msg || '').toLowerCase();
-  const isQuotaOr429 =
-    msg.includes('429') ||
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    lower.includes('quota') ||
-    lower.includes('rate limit') ||
-    lower.includes('rate_limit') ||
-    lower.includes('ratelimitreached');
 
   if (
     lower.includes('per day') ||
@@ -169,13 +159,17 @@ export function isExplicitDailyRpdText(
     lower.includes('per_day') ||
     lower.includes('perday') ||
     lower.includes('daily') ||
-    lower.includes('requestsperday')
+    lower.includes('requestsperday') ||
+    lower.includes('generaterequestsperday')
   ) {
     return true;
   }
 
+  const hasHardExhaustedStatus =
+    msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+
   return (
-    isQuotaOr429 &&
+    hasHardExhaustedStatus &&
     (lower.includes('limit: 0') ||
       lower.includes('limit:0') ||
       /"quotaValue"\s*:\s*"0"/.test(msg) ||

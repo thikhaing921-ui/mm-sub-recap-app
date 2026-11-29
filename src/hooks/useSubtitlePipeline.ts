@@ -838,7 +838,7 @@ export function useSubtitlePipeline({
                 startChunkIndex: startWhisperChunkIdx,
                 existingSegments: startWhisperChunkIdx > 0 ? initialAudioSegments : [],
                 shouldAbort: () => abortRef.current,
-                interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 12,
+                interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
                 onBeforeMergeChunkSegments: runVadTimingSyncForChunk,
                 groqFallback: {
                   groqApiKey: settings.groqApiKey,
@@ -1482,9 +1482,9 @@ export function useSubtitlePipeline({
       });
       appendLog(
         'Stage 3',
-        `${resumeMode ? 'Resuming' : 'Starting'} ${settings.geminiBatchSize ?? 20}-line chunk translation (${settings.genre}${
+        `${resumeMode ? 'Resuming' : 'Starting'} ${settings.geminiBatchSize ?? 35}-line chunk translation (${settings.genre}${
           settings.slangMode ? ' + Myanmar Slang Mode' : ''
-        } · Cooldown: ${settings.chunkCooldownSeconds ?? 12}s · Glossary: ${effectiveGlossaryEntries.length} terms)...`,
+        } · Cooldown: ${settings.chunkCooldownSeconds ?? 2}s · Glossary: ${effectiveGlossaryEntries.length} terms)...`,
         'info'
       );
 
@@ -1514,8 +1514,8 @@ export function useSubtitlePipeline({
           onlyUntranslated: resumeMode,
           shouldAbort: () => abortRef.current,
           glossaryEntries: effectiveGlossaryEntries,
-          batchSize: settings.geminiBatchSize ?? 20,
-          interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 12,
+          batchSize: settings.geminiBatchSize ?? 35,
+          interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
           visualSceneLog: activeVisualSceneLog || undefined,
         }
       );
@@ -1687,8 +1687,8 @@ export function useSubtitlePipeline({
           onlyUntranslated,
           shouldAbort: () => abortRef.current,
           glossaryEntries: effectiveGlossaryEntries,
-          batchSize: settings.geminiBatchSize ?? 20,
-          interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 12,
+          batchSize: settings.geminiBatchSize ?? 35,
+          interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
           visualSceneLog:
             selectedFile &&
             masterAnalysisCache?.videoFingerprint === getVideoFingerprint(selectedFile)
@@ -2024,8 +2024,8 @@ export function useSubtitlePipeline({
               onlyUntranslated: false,
               shouldAbort: () => abortRef.current,
               glossaryEntries: activeGlossaryEntries,
-              batchSize: settings.geminiBatchSize ?? 20,
-              interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 12,
+              batchSize: settings.geminiBatchSize ?? 35,
+              interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
             }
           );
 
@@ -2144,8 +2144,8 @@ export function useSubtitlePipeline({
           onlyMissingEnglish: true,
           shouldAbort: () => abortRef.current,
           glossaryEntries: activeGlossaryEntries,
-          batchSize: settings.geminiBatchSize ?? 20,
-          interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 12,
+          batchSize: settings.geminiBatchSize ?? 35,
+          interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
         }
       );
 
@@ -2272,8 +2272,8 @@ export function useSubtitlePipeline({
             onlyMissingSlang: true,
             shouldAbort: () => abortRef.current,
             glossaryEntries: activeGlossaryEntries,
-            batchSize: settings.geminiBatchSize ?? 20,
-            interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 12,
+            batchSize: settings.geminiBatchSize ?? 35,
+            interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
           }
         );
 
@@ -3040,8 +3040,8 @@ export function useSubtitlePipeline({
             onlyUntranslated: true,
             shouldAbort: () => abortRef.current,
             glossaryEntries: activeGlossaryEntries,
-            batchSize: settings.geminiBatchSize ?? 20,
-            interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 12,
+            batchSize: settings.geminiBatchSize ?? 35,
+            interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
             visualSceneLog: ocrResult.visualSceneLog || undefined,
           }
         );

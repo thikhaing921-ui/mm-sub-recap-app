@@ -38,7 +38,7 @@ import {
   applySmartInterBatchPacing,
   executeBurmeseTranslateTask,
   executeGeneralTextTask,
-  getGeminiConcurrencyCapacity,
+  getGeminiTranslateWorkerCount,
 } from './aiTaskRouter';
 
 const DEFAULT_BATCH_SIZE = 35;
@@ -358,10 +358,7 @@ export async function translateSubtitlesInBatches(
     ? 'မြန်မာ + တရုတ် (中文) [English မူရင်းစာ မထည့်ပါ]'
     : 'မြန်မာ + English [တရုတ် မူရင်းစာ မထည့်ပါ]';
 
-  const geminiParallelWorkers = Math.max(
-    1,
-    Math.min(2, getGeminiConcurrencyCapacity())
-  );
+  const geminiParallelWorkers = getGeminiTranslateWorkerCount(model);
 
   onLog(
     `Gemini Turbo Chunking: ${effectiveBatchSize} lines/chunk · ${geminiParallelWorkers}x key-aware worker(s) · ${interChunkDelaySec}s same-key cooldown · ${pairLabel}${
@@ -834,28 +831,12 @@ export async function translateSubtitlesInBatches(
       onBatchUpdated([...workingSegments]);
     }
 
-    // Smart Inter-Batch Pacing: only needed when running single-worker sequential mode
-    // (2x multi-key workers rely on per-key RPM sliding window + inFlightKeySet isolation)
-    const remainingSlices = workingSegments.slice(endIdx);
-    const hasMoreWork =
-      resolvedWorkerCount === 1 &&
-      batchIdx < totalBatches - 1 &&
-      getLinesNeedingTranslation(remainingSlices).length > 0;
-    if (hasMoreWork && interChunkDelaySec > 0) {
-      const pctAfterBatch = Math.round((completedBatchCount / totalBatches) * 100);
-      await applySmartInterBatchPacing({
-        profile: 'burmese_translate',
-        sameKeyCooldownSeconds: interChunkDelaySec,
-        nextLabel: `Chunk ${batchIdx + 2}/${totalBatches}`,
-        progressPercent: pctAfterBatch,
-        onLog,
-        onProgress,
-        shouldAbort: isBatchRunAborted,
-      });
-    }
   };
 
-  const runTranslationWorker = async () => {
+  const runTranslationWorker = async (workerIndex: number) => {
+    if (workerIndex > 0) {
+      await abortableSleep(workerIndex * 1_500, options.shouldAbort);
+    }
     while (true) {
       if (isBatchRunAborted()) return;
       const idx = nextBatchCursor++;
@@ -872,7 +853,9 @@ export async function translateSubtitlesInBatches(
   };
 
   await Promise.all(
-    Array.from({ length: resolvedWorkerCount }, () => runTranslationWorker())
+    Array.from({ length: resolvedWorkerCount }, (_, workerIndex) =>
+      runTranslationWorker(workerIndex)
+    )
   );
 
   if (fatalBatchError) {

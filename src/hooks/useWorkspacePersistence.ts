@@ -19,7 +19,9 @@ import {
   SubtitleSegment,
   TargetLanguageMode,
   TranslationGenre,
+  MasterPromoLock,
   PromoKitResult,
+  ProjectSourceMetadata,
   UILanguage,
   WhisperModelOption,
   getVideoFingerprint,
@@ -67,7 +69,10 @@ import {
   saveProjectSnapshot,
   saveRenderedRecapFileToIDB,
   saveWorkspaceToIDB,
+  sanitizeMasterPromoLock,
+  sanitizeSourceMetadata,
 } from '../utils/persistence';
+import type { UrlInspectResult } from '../services/urlMediaService';
 import { resetAllRouterCooldowns } from '../services/aiTaskRouter';
 import { clearKeyHealth } from '../utils/keyHealthStore';
 import { ExtractedAudioChunk } from '../services/ffmpegService';
@@ -232,7 +237,7 @@ function loadInitialSettings(): AppSettings {
   const chunkCooldownSeconds =
     Number.isFinite(rawCooldown) && localStorage.getItem(STORAGE_KEYS.CHUNK_COOLDOWN) !== null
       ? Math.max(0, Math.min(60, Math.round(rawCooldown)))
-      : 12;
+      : 2;
 
   const QUALITY_DEFAULTS_MIGRATION_KEY = 'subtitle_quality_first_defaults_v2_migrated';
   const alreadyMigratedQualityDefaults =
@@ -244,11 +249,11 @@ function loadInitialSettings(): AppSettings {
   let geminiBatchSize =
     Number.isFinite(rawGeminiBatch) && rawGeminiBatch >= 10
       ? Math.max(10, Math.min(60, Math.round(rawGeminiBatch)))
-      : 20;
+      : 35;
   if (!alreadyMigratedQualityDefaults && rawGeminiBatch === 30) {
-    geminiBatchSize = 20;
+    geminiBatchSize = 35;
     try {
-      localStorage.setItem(STORAGE_KEYS.GEMINI_BATCH_SIZE, '20');
+      localStorage.setItem(STORAGE_KEYS.GEMINI_BATCH_SIZE, '35');
     } catch {
       // ignore storage quota errors
     }
@@ -385,11 +390,11 @@ function persistAppSettingsToLocalStorage(s: AppSettings): void {
     localStorage.setItem(STORAGE_KEYS.WHISPER_MODEL, s.whisperModel);
     localStorage.setItem(
       STORAGE_KEYS.CHUNK_COOLDOWN,
-      String(s.chunkCooldownSeconds ?? 12)
+      String(s.chunkCooldownSeconds ?? 2)
     );
     localStorage.setItem(
       STORAGE_KEYS.GEMINI_BATCH_SIZE,
-      String(s.geminiBatchSize ?? 20)
+      String(s.geminiBatchSize ?? 35)
     );
     localStorage.setItem(
       STORAGE_KEYS.GROQ_CHUNK_MINUTES,
@@ -539,6 +544,12 @@ export function useWorkspacePersistence() {
   );
   const [promoKit, setPromoKit] = useState<PromoKitResult | null>(
     () => initialPersisted?.promoKit ?? null
+  );
+  const [sourceMetadata, setSourceMetadata] = useState<ProjectSourceMetadata | undefined>(
+    () => initialPersisted?.sourceMetadata
+  );
+  const [masterPromoLock, setMasterPromoLock] = useState<MasterPromoLock | undefined>(
+    () => initialPersisted?.masterPromoLock
   );
   const [isGeneratingPromoKit, setIsGeneratingPromoKit] = useState(false);
   const [checkpoint, setCheckpoint] = useState<PipelineCheckpoint>(
@@ -726,6 +737,8 @@ export function useWorkspacePersistence() {
         slangMode: override?.slangMode ?? settings.slangMode,
         timingOffsetSeconds: override?.timingOffsetSeconds ?? timingOffsetSeconds,
         promoKit: override?.promoKit ?? promoKit ?? undefined,
+        sourceMetadata: override?.sourceMetadata ?? sourceMetadata,
+        masterPromoLock: override?.masterPromoLock ?? masterPromoLock,
       });
     },
     [
@@ -735,7 +748,9 @@ export function useWorkspacePersistence() {
       baseFileName,
       checkpoint,
       masterAnalysisCache,
+      masterPromoLock,
       promoKit,
+      sourceMetadata,
       overlayStyle,
       recapBurnedInSubtitles,
       recapRemappedOriginalSegments,
@@ -901,6 +916,8 @@ export function useWorkspacePersistence() {
             setRecapBurnedInSubtitles(Boolean(projSnap.recapBurnedInSubtitles));
             setMasterAnalysisCache(projSnap.masterAnalysisCache ?? null);
             setPromoKit(projSnap.promoKit ?? null);
+            setSourceMetadata(projSnap.sourceMetadata);
+            setMasterPromoLock(projSnap.masterPromoLock);
             setCheckpoint(projSnap.checkpoint);
             resolvedExpectedMedia =
               projSnap.mediaFileName || projSnap.checkpoint?.mediaFileName || null;
@@ -914,6 +931,8 @@ export function useWorkspacePersistence() {
         setRecapBurnedInSubtitles(Boolean(idbWorkspace.recapBurnedInSubtitles));
         setMasterAnalysisCache(idbWorkspace.masterAnalysisCache ?? null);
         setPromoKit(idbWorkspace.promoKit ?? null);
+        setSourceMetadata(idbWorkspace.sourceMetadata);
+        setMasterPromoLock(idbWorkspace.masterPromoLock);
         setCheckpoint(idbWorkspace.checkpoint || DEFAULT_CHECKPOINT);
         setProgress(normalizeRestoredProgress(idbWorkspace.progress));
         if (Array.isArray(idbWorkspace.logs) && idbWorkspace.logs.length > 0) {
@@ -1011,6 +1030,8 @@ export function useWorkspacePersistence() {
         recapBurnedInSubtitles,
         masterAnalysisCache: masterAnalysisCache ?? undefined,
         promoKit: promoKit ?? undefined,
+        sourceMetadata,
+        masterPromoLock,
         progress,
         logs,
         checkpoint,
@@ -1034,6 +1055,8 @@ export function useWorkspacePersistence() {
     recapBurnedInSubtitles,
     masterAnalysisCache,
     promoKit,
+    sourceMetadata,
+    masterPromoLock,
     progress,
     logs,
     checkpoint,
@@ -1341,11 +1364,11 @@ export function useWorkspacePersistence() {
       providerRoutingMode: normalizedRoutingMode,
       chunkCooldownSeconds: Math.max(
         0,
-        Math.min(60, Math.round(newSettings.chunkCooldownSeconds ?? 12))
+        Math.min(60, Math.round(newSettings.chunkCooldownSeconds ?? 2))
       ),
       geminiBatchSize: Math.max(
         10,
-        Math.min(60, Math.round(newSettings.geminiBatchSize ?? 20))
+        Math.min(60, Math.round(newSettings.geminiBatchSize ?? 35))
       ),
       groqChunkMinutes: Math.max(
         1,
@@ -1536,6 +1559,8 @@ export function useWorkspacePersistence() {
       setRecapBurnedInSubtitles(Boolean(target.recapBurnedInSubtitles));
       setMasterAnalysisCache(target.masterAnalysisCache ?? null);
       setPromoKit(workspaceState?.promoKit ?? target.promoKit ?? null);
+      setSourceMetadata(workspaceState?.sourceMetadata ?? target.sourceMetadata);
+      setMasterPromoLock(workspaceState?.masterPromoLock ?? target.masterPromoLock);
       setPreviewSourceMode('original');
       setCheckpoint(target.checkpoint);
       setTimingOffsetSeconds(target.timingOffsetSeconds || 0);
@@ -1904,8 +1929,63 @@ export function useWorkspacePersistence() {
     return resolvePromoSourceMode(segments, recapScript) !== null;
   }, [activeProjectId, segments]);
 
+  const applySourceMetadataFromInspect = useCallback(
+    async (sourceUrl: string, inspect: UrlInspectResult) => {
+      const nextMeta = sanitizeSourceMetadata(
+        {
+          sourceUrl: sourceUrl.trim(),
+          originalTitle: inspect.originalTitle || inspect.title,
+          originalDescription: inspect.originalDescription || '',
+          originalThumbnailUrl: inspect.originalThumbnailUrl || inspect.thumbnail || '',
+        },
+        sourceMetadata?.customCoverDataUrl
+      );
+      setSourceMetadata(nextMeta);
+      const snap = buildCurrentProjectSnapshot({
+        sourceMetadata: nextMeta,
+        updatedAt: Date.now(),
+      });
+      await saveProjectSnapshot(snap);
+    },
+    [buildCurrentProjectSnapshot, sourceMetadata?.customCoverDataUrl]
+  );
+
+  const updateSourceMetadata = useCallback(
+    async (patch: Partial<ProjectSourceMetadata>) => {
+      const nextMeta = sanitizeSourceMetadata(
+        { ...sourceMetadata, ...patch },
+        patch.customCoverDataUrl ?? sourceMetadata?.customCoverDataUrl
+      );
+      setSourceMetadata(nextMeta);
+      const snap = buildCurrentProjectSnapshot({
+        sourceMetadata: nextMeta,
+        updatedAt: Date.now(),
+      });
+      await saveProjectSnapshot(snap);
+    },
+    [buildCurrentProjectSnapshot, sourceMetadata]
+  );
+
+  const updateMasterPromoLock = useCallback(
+    async (patch: Partial<MasterPromoLock>) => {
+      const nextLock = sanitizeMasterPromoLock({ ...masterPromoLock, ...patch });
+      setMasterPromoLock(nextLock);
+      const snap = buildCurrentProjectSnapshot({
+        masterPromoLock: nextLock,
+        updatedAt: Date.now(),
+      });
+      await saveProjectSnapshot(snap);
+    },
+    [buildCurrentProjectSnapshot, masterPromoLock]
+  );
+
   const handleGeneratePromoKit = useCallback(
-    async (options?: { preferRecap?: boolean; regenerate?: boolean }) => {
+    async (options?: {
+      preferRecap?: boolean;
+      regenerate?: boolean;
+      partNumber?: number;
+      totalParts?: number;
+    }) => {
       const recapScript = loadRecapScriptSegmentsForProject(activeProjectId);
       const sourceMode = resolvePromoSourceMode(
         segments,
@@ -1952,10 +2032,41 @@ export function useWorkspacePersistence() {
           genreLabel: settings.genre,
           projectName: activeProjectName,
           preferRecap: options?.preferRecap,
+          sourceMetadata,
+          masterPromoLock,
+          partNumber: options?.partNumber,
+          totalParts: options?.totalParts,
           onLog: (message, level) => appendLog('Promo Kit', message, level),
         });
         setPromoKit(result);
-        const snap = buildCurrentProjectSnapshot({ promoKit: result, updatedAt: Date.now() });
+        let nextLock = masterPromoLock;
+        if (result.viralStyle?.masterTitle || result.viralStyle?.coverHeadline) {
+          nextLock = sanitizeMasterPromoLock({
+            masterBurmeseTitle:
+              masterPromoLock?.masterBurmeseTitle ||
+              result.viralStyle?.masterTitle ||
+              result.hookTitles[0] ||
+              '',
+            coverHeadline:
+              masterPromoLock?.coverHeadline ||
+              result.viralStyle?.coverHeadline ||
+              result.coverHeadline ||
+              '',
+            directTranslatedTitle:
+              masterPromoLock?.directTranslatedTitle || result.directTranslation?.title,
+            directTranslatedDescription:
+              masterPromoLock?.directTranslatedDescription ||
+              result.directTranslation?.description,
+          });
+          if (nextLock) {
+            setMasterPromoLock(nextLock);
+          }
+        }
+        const snap = buildCurrentProjectSnapshot({
+          promoKit: result,
+          masterPromoLock: nextLock,
+          updatedAt: Date.now(),
+        });
         await saveProjectSnapshot(snap);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1971,8 +2082,10 @@ export function useWorkspacePersistence() {
       appendLog,
       buildCurrentProjectSnapshot,
       masterAnalysisCache,
+      masterPromoLock,
       promoKit,
       segments,
+      sourceMetadata,
       settings.genre,
       settings.uiLanguage,
     ]
@@ -2051,5 +2164,10 @@ export function useWorkspacePersistence() {
     isGeneratingPromoKit,
     canGeneratePromoKit,
     handleGeneratePromoKit,
+    sourceMetadata,
+    masterPromoLock,
+    applySourceMetadataFromInspect,
+    updateSourceMetadata,
+    updateMasterPromoLock,
   };
 }

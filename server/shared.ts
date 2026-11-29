@@ -314,19 +314,45 @@ export function isZeroQuotaModelError(msg: string): boolean {
   );
 }
 
-export function isExplicitDailyRpdError(msg: string, retryAfterSec?: number): boolean {
+export function isExplicitDailyRpdError(msg: string, _retryAfterSec?: number): boolean {
   const lower = (msg || '').toLowerCase();
-  if (typeof retryAfterSec === 'number' && retryAfterSec > 180) {
-    return true;
-  }
-  return (
+  if (
     lower.includes('per day') ||
     lower.includes('per-day') ||
     lower.includes('per_day') ||
     lower.includes('perday') ||
     lower.includes('daily') ||
     lower.includes('requestsperday') ||
-    isZeroQuotaModelError(msg)
+    lower.includes('generaterequestsperday')
+  ) {
+    return true;
+  }
+  return isZeroQuotaModelError(msg);
+}
+
+export const GEMINI_ERROR_RPM = 'RPM_RATE_LIMIT' as const;
+export const GEMINI_ERROR_RPD = 'RPD_EXHAUSTED' as const;
+
+export function formatGeminiPoolExhaustedError(params: {
+  chain: string[];
+  kind: 'rpm' | 'rpd';
+  detail: string;
+  label?: string;
+}): string {
+  const chainLabel = params.chain.join(' -> ');
+  const chainJoin = params.chain.join(' နှင့် ');
+  const detail = params.detail.slice(0, 180);
+  const labelSuffix = params.label ? ` · ${params.label}` : '';
+
+  if (params.kind === 'rpd') {
+    return (
+      `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${chainLabel})${labelSuffix}] · ${GEMINI_ERROR_RPD}: Gemini API Key အားလုံး (${chainJoin}) တွင် နေ့စဉ် RPD/Quota ပြည့်သွားပါပြီ။ Gemini API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် Pacific အလိုက် နောက်တစ်ရက် Reset အထိ စောင့်ပါ။ ` +
+      `(All Gemini API keys exhausted (daily RPD) across ${chainLabel}. Add a new API key or wait until daily reset.) [${detail}]`
+    );
+  }
+  return (
+    `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${chainLabel})${labelSuffix}] · ${GEMINI_ERROR_RPM}: Gemini API Key များတွင် ၁ မိနစ် RPM နှုန်းထား ခေတ္တပြည့်သွားပါသည် (နေ့စဉ် RPD ကုန်ခြင်းမဟုတ်ပါ)။ ခေတ္တစောင့်ပြီး Resume ပြန်နှိပ်ပါ (သို့) Gemini Key ထပ်ထည့်ပါ။ ` +
+    `(Transient per-minute RPM limit across ${chainLabel} — not daily RPD. Wait briefly and click Resume.) [${detail}]`
   );
 }
 
@@ -382,7 +408,7 @@ export function getServerRpmPolicy(
   if (provider === 'gemini') {
     if (m.includes('hydrogen') || m.includes('pro')) {
       // Official Free Tier: 5 RPM -> Safe Cap: 4 RPM, min 15s same-key spacing
-      return { maxRpm: 4, minIntervalMs: 15_000, bucket: 'gemini-flagship' };
+      return { maxRpm: 4, minIntervalMs: 15_500, bucket: 'gemini-flagship' };
     }
     if (m.includes('3.8')) {
       // Translation Flash tier isolated from Vision 3.6 / 3.5-lite
@@ -778,10 +804,12 @@ export async function generateJsonWithModelFallback(
 
   let lastError: unknown = null;
   let lastRateLimitError: unknown = null;
+  let sawExplicitDailyRpd = false;
   let sawServerOverload = false;
   const deadKeyIndices = new Set<number>();
   let attemptedLiveModelsCount = 0;
   const rrStartIdx = nextServerRrStartIndex('gemini', clients.length);
+  const clientPinnedKey = Boolean(options.pinnedApiKey?.trim());
 
   for (const candidateModel of fullChain) {
     if (attemptedLiveModelsCount >= maxAttemptsCap) {
@@ -818,15 +846,16 @@ export async function generateJsonWithModelFallback(
         continue;
       }
 
-      // Zero-RPM-Hit Pre-Flight Guard: wait if this key is still inside its 60s RPM spacing window
-      const rpmWaitMs = getServerKeyRpmWaitMs('gemini', keyFingerprint, candidateModel);
-      if (rpmWaitMs > 0) {
-        if (rpmWaitMs <= 18_000) {
-          await sleepServerAbortable(rpmWaitMs);
-        } else {
-          // Too long to wait when another model/key may be ready
-          rateLimitedKeyIndices.add(clientIdx);
-          continue;
+      // Client router with pinnedApiKey already applies RPM pacing — skip duplicate server sleep
+      if (!clientPinnedKey) {
+        const rpmWaitMs = getServerKeyRpmWaitMs('gemini', keyFingerprint, candidateModel);
+        if (rpmWaitMs > 0) {
+          if (rpmWaitMs <= 18_000) {
+            await sleepServerAbortable(rpmWaitMs);
+          } else {
+            rateLimitedKeyIndices.add(clientIdx);
+            continue;
+          }
         }
       }
 
@@ -883,13 +912,6 @@ export async function generateJsonWithModelFallback(
               ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
               : {};
 
-          const recentCallsBefore = getRecentServerKeyCallCount(
-            'gemini',
-            keyFingerprint,
-            candidateModel
-          );
-          recordServerKeyCall('gemini', keyFingerprint, candidateModel);
-
           const response = await withHardTimeout(
             client.models.generateContent({
               model: candidateModel,
@@ -906,7 +928,7 @@ export async function generateJsonWithModelFallback(
             `Gemini JSON (${candidateModel})`
           );
 
-          void recentCallsBefore;
+          recordServerKeyCall('gemini', keyFingerprint, candidateModel);
           return {
             response,
             modelUsed: candidateModel,
@@ -964,12 +986,11 @@ export async function generateJsonWithModelFallback(
           if (isGeminiQuotaError(msg)) {
             rateLimitedKeyIndices.add(clientIdx);
             lastRateLimitError = err;
-            // Only mark 30-minute daily RPD exhaustion when error explicitly indicates daily/RPD limit,
-            // NEVER on transient per-minute RPM/TPM 429s after a restart or fresh window.
             if (isExplicitDailyRpdError(msg)) {
+              sawExplicitDailyRpd = true;
               markServerKeyModelDailyExhausted('gemini', keyFingerprint, candidateModel);
             }
-            break; // rotate to next key on this model first; once all keys tried, outer loop advances to next model
+            break; // abort variant loop — rotate to next key on this model
           }
 
           if (isTimeoutErrorMessage(msg)) {
@@ -988,8 +1009,14 @@ export async function generateJsonWithModelFallback(
   if (lastRateLimitError) {
     const rawDetail =
       lastRateLimitError instanceof Error ? lastRateLimitError.message : String(lastRateLimitError);
+    const kind: 'rpm' | 'rpd' =
+      sawExplicitDailyRpd || isExplicitDailyRpdError(rawDetail) ? 'rpd' : 'rpm';
     throw new Error(
-      `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${fullChain.join(' -> ')})]: Gemini API Key အားလုံး (${fullChain.join(' နှင့် ')}) တွင် နေ့စဉ် RPD/Quota ပြည့်သွားပါပြီ။ API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး Resume နှိပ်ပါ။ (All Gemini API keys exhausted across ${fullChain.join(' -> ')}. Add a new API key or wait briefly and click Resume.) [${rawDetail.slice(0, 180)}]`
+      formatGeminiPoolExhaustedError({
+        chain: fullChain,
+        kind,
+        detail: rawDetail,
+      })
     );
   }
   if (sawServerOverload) {

@@ -15,6 +15,7 @@ import {
   execFileAsync,
   getRecentServerKeyCallCount,
   getServerKeyRpmWaitMs,
+  formatGeminiPoolExhaustedError,
   isExplicitDailyRpdError,
   isGeminiQuotaError,
   isGeminiServerOverloadError,
@@ -688,6 +689,7 @@ ${chunkSrtLines}`
   const startKeyIdx = nextServerRrStartIndex('gemini', candidateClients.length);
   const deadGeminiKeyIndices = new Set<number>();
   let sawQuotaExhausted = false;
+  let sawExplicitDailyRpd = false;
   let sawServerOverload = false;
   let sawTimeout = false;
 
@@ -856,9 +858,10 @@ ${chunkSrtLines}`
             sawQuotaExhausted = true;
             rateLimitedGeminiKeyIndices.add(clientIdx);
             if (isExplicitDailyRpdError(msg)) {
+              sawExplicitDailyRpd = true;
               markServerKeyModelDailyExhausted('gemini', keyFingerprint, modelName);
             }
-            break; // rotate to next Gemini key on this model first
+            break;
           }
 
           if (isTimeoutErrorMessage(msg)) {
@@ -886,8 +889,15 @@ ${chunkSrtLines}`
         `ထည့်သွင်းထားသော Gemini API Key များသည် Free Tier သုံးခွင့်မရှိသော Project (HTTP 403) သို့မဟုတ် Key မှားယွင်းနေပါသည်။ API Key Monitor တွင် "Key စစ်မည်" နှိပ်၍ စစ်ဆေးပါ။ [${lastChunkError.slice(0, 180)}]`
       );
     }
+    const poolKind: 'rpm' | 'rpd' =
+      sawExplicitDailyRpd || isExplicitDailyRpdError(lastChunkError) ? 'rpd' : 'rpm';
     throw new Error(
-      `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${geminiModelChain.join(' -> ')})]: Chunk ${chunkIndex + 1}/${totalChunks} အတွက် Gemini API Key အားလုံး (${geminiModelChain.join(' နှင့် ')}) တွင် နေ့စဉ် RPD/Quota ပြည့်သွားပါပြီ။ Gemini API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး Resume နှိပ်ပါ။ (All Gemini API keys exhausted across ${geminiModelChain.join(' -> ')}. Add a new Gemini API key or wait briefly and click Resume.) [${lastChunkError.slice(0, 180)}]`
+      formatGeminiPoolExhaustedError({
+        chain: geminiModelChain,
+        kind: poolKind,
+        detail: lastChunkError,
+        label: `Chunk ${chunkIndex + 1}/${totalChunks}`,
+      })
     );
   }
 

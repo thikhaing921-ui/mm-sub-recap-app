@@ -18,6 +18,8 @@ import {
   clearServerProviderKeyHealth,
   createGeminiClient,
   extractOpenAiCompatibleContent,
+  GEMINI_ERROR_RPD,
+  GEMINI_ERROR_RPM,
   generateJsonWithModelFallback,
   getGeminiKeyFingerprint,
   getProviderKeyFingerprint,
@@ -147,6 +149,16 @@ function validateChatMessagesPayload(messages: unknown): Array<{ role: string; c
   return sanitized;
 }
 
+function buildGeminiRouteErrorBody(message: string, status: number): Record<string, string> {
+  if (status === 429 && message.includes(GEMINI_ERROR_RPM)) {
+    return { error: message, errorCode: GEMINI_ERROR_RPM };
+  }
+  if (message.includes(GEMINI_ERROR_RPD)) {
+    return { error: message, errorCode: GEMINI_ERROR_RPD };
+  }
+  return { error: message };
+}
+
 export function createGeminiRouter(): Router {
   const router = Router();
 
@@ -272,7 +284,7 @@ export function createGeminiRouter(): Router {
         ? 404
         : 500;
 
-      res.status(status).json({ error: message });
+      res.status(status).json(buildGeminiRouteErrorBody(message, status));
     }
   });
 
@@ -451,7 +463,7 @@ export function createGeminiRouter(): Router {
         : message.includes('404') || message.includes('NOT_FOUND')
         ? 404
         : 500;
-      res.status(status).json({ error: message });
+      res.status(status).json(buildGeminiRouteErrorBody(message, status));
     }
   });
 
@@ -1510,7 +1522,7 @@ export function createGeminiRouter(): Router {
         : message.includes('404') || message.includes('NOT_FOUND')
         ? 404
         : 500;
-      res.status(status).json({ error: message });
+      res.status(status).json(buildGeminiRouteErrorBody(message, status));
     }
   });
 

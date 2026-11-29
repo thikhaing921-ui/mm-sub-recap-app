@@ -20,6 +20,15 @@ import {
   markKeyStatus,
 } from '../utils/keyHealthStore';
 import {
+  computeEarliestRunnableWaitMs,
+  everyKeyTerminalOnModel,
+  hasActiveKeyModelLease,
+  releaseKeyModelLease,
+  sortKeyIndicesForModelSweep,
+  tryAcquireKeyModelLease,
+  type EarliestRunnableWaitDeps,
+} from '../utils/modelFirstKeySweep';
+import {
   GEMINI_FAST_FREE_MODELS as GEMINI_FAST_MODELS,
   GEMINI_GENERAL_TEXT_MODELS,
   GEMINI_QUALITY_TRANSLATE_MODELS,
@@ -55,7 +64,7 @@ export const SERVER_AI_TIMEOUT_MS = 45_000;
 export const SERVER_VISION_TIMEOUT_MS = 30_000;
 
 const KEY_COOLDOWN_MS = 60_000;
-const KEY_ROTATION_DELAY_MS = 1_200;
+const KEY_ROTATION_DELAY_MS = 250;
 const SERVER_503_BACKOFF_MS = 2_500;
 const DIFFERENT_KEY_PACING_MS = 250;
 const MAX_SHORT_COOLDOWN_WAIT_MS = 20_000;
@@ -312,7 +321,7 @@ export function getClientRpmPolicy(
   if (provider === 'gemini') {
     if (m.includes('hydrogen') || m.includes('pro')) {
       // Official Gemini Pro/Hydrogen Free Tier: 5 RPM -> Safe Cap: 4 RPM, 15s same-key spacing
-      return { maxRpm: 4, minIntervalMs: 15_000, bucket: 'gemini-flagship' };
+      return { maxRpm: 4, minIntervalMs: 15_500, bucket: 'gemini-flagship' };
     }
     if (m.includes('3.8')) {
       // Stage 3 Translation Flash bucket (isolated from Stage 2B Vision)
@@ -510,22 +519,41 @@ export function getVisionConcurrencyCapacity(): number {
  * - 1 healthy key -> 1 sequential worker (zero burst risk)
  * - 2+ healthy keys -> 2 parallel workers (each locked to a distinct key via inFlightKeySet)
  */
-export function getGeminiConcurrencyCapacity(): number {
+export function getGeminiTranslateWorkerCount(
+  activeModel: GeminiModelOption = GEMINI_QUALITY_TRANSLATE_MODELS[0]
+): number {
   const keys = loadGeminiKeysOrdered();
   const now = Date.now();
   let healthyCount = 0;
   for (const key of keys) {
     const id = makeKeyId('gemini', key);
     if (deadKeySet.has(id)) continue;
-    const allModelsBlocked = GEMINI_QUALITY_TRANSLATE_MODELS.every((m) => {
-      if (getRouterKeyCooldownUntil('gemini', key, m) > now) return true;
-      const persisted = getKeyStatus('gemini', key, m, now);
-      return Boolean(persisted) || isClientKeyModelDailyExhausted('gemini', key, m);
-    });
-    if (allModelsBlocked) continue;
+    const persisted = getKeyStatus('gemini', key, activeModel, now);
+    if (persisted?.status === 'dead_key' || persisted?.status === 'rpd_exhausted') {
+      continue;
+    }
+    if (isClientKeyModelDailyExhausted('gemini', key, activeModel)) continue;
     healthyCount++;
   }
-  return Math.max(1, Math.min(2, healthyCount));
+  if (healthyCount <= 1) return 1;
+  if (healthyCount <= 5) return 2;
+  if (healthyCount <= 7) return 3;
+  return 4;
+}
+
+/** @deprecated Use getGeminiTranslateWorkerCount */
+export function getGeminiConcurrencyCapacity(): number {
+  return getGeminiTranslateWorkerCount(GEMINI_QUALITY_TRANSLATE_MODELS[0]);
+}
+
+const modelSweepDeps: EarliestRunnableWaitDeps = {
+  isRouterDeadKey: (provider, apiKey) => deadKeySet.has(makeKeyId(provider, apiKey)),
+  getRouterCooldownUntil: getRouterKeyCooldownUntil,
+  getRpmWaitMs: getClientKeyRpmWaitMs,
+};
+
+export function isGeminiRpmRateLimitMessage(msg: string): boolean {
+  return msg.includes('RPM_RATE_LIMIT') || msg.includes('· RPM_RATE_LIMIT');
 }
 
 export function markRouterKeyCooldown(
@@ -616,7 +644,12 @@ function pickNextHealthyKey(
     if (excludeKeys.has(candidate)) continue;
     const id = makeKeyId(provider, candidate);
     if (deadKeySet.has(id)) continue;
+    if (hasActiveKeyModelLease(provider, candidate, modelName)) continue;
+    const persisted = getKeyStatus(provider, candidate, modelName, now);
+    if (persisted?.status === 'dead_key' || persisted?.status === 'rpd_exhausted') continue;
+    if (isClientKeyModelDailyExhausted(provider, candidate, modelName)) continue;
     if (getRouterKeyCooldownUntil(provider, candidate, modelName) > now) continue;
+    if (persisted?.status === 'rpm_cooldown' || persisted?.status === 'busy_503') continue;
     if (advanceCursor) {
       providerRrCursor[provider] = (idx + 1) % keys.length;
     }
@@ -880,7 +913,7 @@ function classifyHttpFailure(
       (lower.includes('rate_limit') ||
         lower.includes('rate limit') ||
         lower.includes('too many requests') ||
-        (!isNegatedQuota && lower.includes('quota'))));
+        isGeminiRpmRateLimitMessage(errMsg)));
   const isAuthError =
     status === 401 ||
     status === 403 ||
@@ -1011,8 +1044,9 @@ async function executeAcrossProviders<T>(params: {
       let tierHadAttempt = false;
       for (const candidateModel of candidateModels) {
         const triedKeysThisModel = new Set<string>();
+        let modelWaitPasses = 0;
 
-        while (triedKeysThisModel.size < keys.length) {
+        modelRetryLoop: while (modelWaitPasses < 24) {
           if (shouldAbort?.() || signal?.aborted) {
             throw new Error('PIPELINE_PAUSED_BY_USER');
           }
@@ -1025,18 +1059,54 @@ async function executeAcrossProviders<T>(params: {
             candidateModel
           );
           if (!picked) {
-            break;
+            if (
+              !everyKeyTerminalOnModel(
+                provider,
+                keys,
+                candidateModel,
+                modelSweepDeps.isRouterDeadKey
+              )
+            ) {
+              const waitPlan = computeEarliestRunnableWaitMs(
+                provider,
+                keys,
+                candidateModel,
+                modelSweepDeps
+              );
+              if (waitPlan.hasCandidate && waitPlan.minWaitMs <= 90_000) {
+                if (waitPlan.minWaitMs > 0) {
+                  await waitWithRpmCountdown({
+                    waitMs: waitPlan.minWaitMs + 300,
+                    label,
+                    providerLabel: `${providerDisplayName(provider)} ${candidateModel} (RPM slot)`,
+                    progressPercent,
+                    onLog,
+                    onProgress,
+                    shouldAbort,
+                    signal,
+                  });
+                }
+                triedKeysThisModel.clear();
+                modelWaitPasses++;
+                continue modelRetryLoop;
+              }
+            }
+            break modelRetryLoop;
           }
 
           const { key: activeKey, index: keyIdx } = picked;
           triedKeysThisModel.add(activeKey);
 
           const persisted = getKeyStatus(provider, activeKey, candidateModel);
-          if (persisted) {
-            if (persisted.status === 'dead_key') {
-              markRouterKeyDead(provider, activeKey);
-            }
-            continue;
+          if (persisted?.status === 'dead_key') {
+            markRouterKeyDead(provider, activeKey);
+            continue modelRetryLoop;
+          }
+          if (
+            persisted?.status === 'rpd_exhausted' ||
+            isClientKeyModelDailyExhausted(provider, activeKey, candidateModel)
+          ) {
+            continue modelRetryLoop;
           }
 
           tierHadAttempt = true;
@@ -1101,7 +1171,9 @@ async function executeAcrossProviders<T>(params: {
               'warn'
             );
           } else if (outcome.isRateLimit) {
-            const isDaily = isExplicitDailyRpdText(errText, outcome.retryAfterSec);
+            const forceRpmOnly = isGeminiRpmRateLimitMessage(errText);
+            const isDaily =
+              !forceRpmOnly && isExplicitDailyRpdText(errText, outcome.retryAfterSec);
             if (isDaily) {
               markKeyStatus({
                 provider,
@@ -1314,25 +1386,18 @@ export async function executeBurmeseTranslateTask(params: {
       }
     }
 
-  for (let mIdx = 0; mIdx < lockedGeminiChain.length; mIdx++) {
+  let mIdx = 0;
+  modelSweepLoop: while (mIdx < lockedGeminiChain.length) {
     const candidateModel = lockedGeminiChain[mIdx];
-    // Strictly per-model scope: rotate across ALL Gemini keys for Model 1 (gemini-4-hydrogen) first;
-    // only if ALL Gemini keys fail/429 on Model 1, reset rateLimitedKeyIndices and rotate across ALL keys for Model 2 (gemini-3.8-flash).
     const rateLimitedKeyIndices = new Set<number>();
 
-    // Order keys by Round-Robin cursor, prioritizing idle (not in-flight) keys with immediately open 60s RPM slot
-    const orderedGeminiIndices: number[] = [];
-    for (let kOffset = 0; kOffset < geminiKeys.length; kOffset++) {
-      orderedGeminiIndices.push((startKeyIdx + kOffset) % geminiKeys.length);
-    }
-    orderedGeminiIndices.sort((a, b) => {
-      const busyA = inFlightKeySet.has(makeKeyId('gemini', geminiKeys[a])) ? 1 : 0;
-      const busyB = inFlightKeySet.has(makeKeyId('gemini', geminiKeys[b])) ? 1 : 0;
-      if (busyA !== busyB) return busyA - busyB;
-      const waitA = getClientKeyRpmWaitMs('gemini', geminiKeys[a], candidateModel);
-      const waitB = getClientKeyRpmWaitMs('gemini', geminiKeys[b], candidateModel);
-      return waitA - waitB;
-    });
+    const orderedGeminiIndices = sortKeyIndicesForModelSweep(
+      'gemini',
+      geminiKeys,
+      candidateModel,
+      startKeyIdx,
+      modelSweepDeps
+    );
 
     for (let orderPos = 0; orderPos < orderedGeminiIndices.length; orderPos++) {
       if (shouldAbort?.() || signal?.aborted) {
@@ -1365,18 +1430,23 @@ export async function executeBurmeseTranslateTask(params: {
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
-      if (persisted?.status === 'rpm_cooldown' || persisted?.status === 'busy_503') {
-        if (persisted.status === 'rpm_cooldown') {
-          sawQuotaExhausted = true;
-          sawExplicitDailyRpdOnly = false;
-        } else {
-          sawServerOverload = true;
-        }
+      if (persisted?.status === 'busy_503') {
+        sawServerOverload = true;
+        rateLimitedKeyIndices.add(keyIdx);
+        continue;
+      }
+      if (persisted?.status === 'rpm_cooldown') {
+        sawQuotaExhausted = true;
+        sawExplicitDailyRpdOnly = false;
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
 
-      // Zero-RPM-Hit Pre-Flight Guard (Hydrogen: 4 RPM / 15s same-key, Flash: 8 RPM / 7.5s same-key)
+      if (!tryAcquireKeyModelLease('gemini', apiKey, candidateModel)) {
+        continue;
+      }
+
+      // Zero-RPM-Hit Pre-Flight Guard (Hydrogen: 4 RPM / 15.5s same-key, Flash: 8 RPM / 7.5s same-key)
       const rpmWaitMs = getClientKeyRpmWaitMs('gemini', apiKey, candidateModel);
       if (rpmWaitMs > 0) {
         await waitWithRpmCountdown({
@@ -1392,7 +1462,6 @@ export async function executeBurmeseTranslateTask(params: {
       }
 
       recordClientKeyCall('gemini', apiKey, candidateModel);
-      inFlightKeySet.add(keyId);
 
       let fetchOutcome: FetchTimeoutResult;
       try {
@@ -1418,7 +1487,7 @@ export async function executeBurmeseTranslateTask(params: {
           signal
         );
       } finally {
-        inFlightKeySet.delete(keyId);
+        releaseKeyModelLease('gemini', apiKey, candidateModel);
       }
       const { response, timedOut, networkError } = fetchOutcome;
 
@@ -1555,7 +1624,9 @@ export async function executeBurmeseTranslateTask(params: {
       } else if (flags.isRateLimit) {
         sawQuotaExhausted = true;
         rateLimitedKeyIndices.add(keyIdx);
-        const isExplicitDailyRpd = isExplicitDailyRpdText(errMsg, retrySec);
+        const forceRpmOnly = isGeminiRpmRateLimitMessage(errMsg);
+        const isExplicitDailyRpd =
+          !forceRpmOnly && isExplicitDailyRpdText(errMsg, retrySec);
         if (isExplicitDailyRpd) {
           markClientKeyModelDailyExhausted('gemini', apiKey, candidateModel);
         } else {
@@ -1612,13 +1683,57 @@ export async function executeBurmeseTranslateTask(params: {
     }
 
     if (deadGeminiKeyIndices.size >= geminiKeys.length) {
-      break;
+      break modelSweepLoop;
     }
 
-    if (mIdx < lockedGeminiChain.length - 1) {
-      const nextModel = lockedGeminiChain[mIdx + 1];
+    if (
+      everyKeyTerminalOnModel(
+        'gemini',
+        geminiKeys,
+        candidateModel,
+        modelSweepDeps.isRouterDeadKey,
+        deadGeminiKeyIndices
+      )
+    ) {
+      mIdx++;
+      await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
+      continue;
+    }
+
+    const waitPlan = computeEarliestRunnableWaitMs(
+      'gemini',
+      geminiKeys,
+      candidateModel,
+      modelSweepDeps,
+      deadGeminiKeyIndices
+    );
+    if (waitPlan.hasCandidate && waitPlan.minWaitMs <= 120_000) {
+      if (waitPlan.minWaitMs > 0) {
+        onLog?.(
+          `[Gemini Pool · Option A] ${candidateModel} · တိုတောင်းဆုံး RPM slot ${Math.ceil(
+            waitPlan.minWaitMs / 1000
+          )}s စောင့်နေသည် (Model #2 သို့ မကျော်ပါ) — ${label}`,
+          'warn'
+        );
+        await waitWithRpmCountdown({
+          waitMs: waitPlan.minWaitMs + 300,
+          label,
+          providerLabel: `Gemini ${candidateModel} (RPM slot)`,
+          progressPercent: params.progressPercent,
+          onLog,
+          onProgress: params.onProgress,
+          shouldAbort,
+          signal,
+        });
+      }
+      continue modelSweepLoop;
+    }
+
+    mIdx++;
+    if (mIdx < lockedGeminiChain.length) {
+      const nextModel = lockedGeminiChain[mIdx];
       onLog?.(
-        `[Gemini Pool] All ${geminiKeys.length} Gemini key(s) exhausted/busy on ${candidateModel}. Switching to ${nextModel} across healthy keys...`,
+        `[Gemini Pool] Model ${candidateModel} — key အားလုံး RPD/dead ဖြစ်သွားပါပြီ။ ${nextModel} သို့ ကူးပြောင်းမည်...`,
         'warn'
       );
       await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
@@ -1886,23 +2001,18 @@ async function runVisionProviderTier(params: {
   let sawAuthOrPermissionError = false;
   let lastError: string | undefined;
 
-  for (let mIdx = 0; mIdx < models.length; mIdx++) {
+  let mIdx = 0;
+  visionModelLoop: while (mIdx < models.length) {
     const candidateModel = models[mIdx];
     const rateLimitedKeyIndices = new Set<number>();
 
-    const orderedIndices: number[] = [];
-    for (let kOffset = 0; kOffset < keys.length; kOffset++) {
-      orderedIndices.push((startKeyIdx + kOffset) % keys.length);
-    }
-    orderedIndices.sort((a, b) => {
-      const busyA = inFlightKeySet.has(makeKeyId(provider, keys[a])) ? 1 : 0;
-      const busyB = inFlightKeySet.has(makeKeyId(provider, keys[b])) ? 1 : 0;
-      if (busyA !== busyB) return busyA - busyB;
-      return (
-        getClientKeyRpmWaitMs(provider, keys[a], candidateModel) -
-        getClientKeyRpmWaitMs(provider, keys[b], candidateModel)
-      );
-    });
+    const orderedIndices = sortKeyIndicesForModelSweep(
+      provider,
+      keys,
+      candidateModel,
+      startKeyIdx,
+      modelSweepDeps
+    );
 
     for (let orderPos = 0; orderPos < orderedIndices.length; orderPos++) {
       if (shouldAbort?.() || signal?.aborted) {
@@ -1935,14 +2045,21 @@ async function runVisionProviderTier(params: {
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
+      if (persisted?.status === 'busy_503') {
+        sawServerOverload = true;
+        rateLimitedKeyIndices.add(keyIdx);
+        continue;
+      }
       if (
         persisted?.status === 'rpm_cooldown' ||
-        persisted?.status === 'busy_503' ||
         getRouterKeyCooldownUntil(provider, apiKey, candidateModel) > Date.now()
       ) {
-        if (persisted?.status === 'busy_503') sawServerOverload = true;
-        else sawQuotaExhausted = true;
+        sawQuotaExhausted = true;
         rateLimitedKeyIndices.add(keyIdx);
+        continue;
+      }
+
+      if (!tryAcquireKeyModelLease(provider, apiKey, candidateModel)) {
         continue;
       }
 
@@ -1961,7 +2078,6 @@ async function runVisionProviderTier(params: {
       }
 
       recordClientKeyCall(provider, apiKey, candidateModel);
-      inFlightKeySet.add(keyId);
 
       let callOutcome: {
         response: Response | null;
@@ -1972,7 +2088,7 @@ async function runVisionProviderTier(params: {
       try {
         callOutcome = await performCall(apiKey, candidateModel);
       } finally {
-        inFlightKeySet.delete(keyId);
+        releaseKeyModelLease(provider, apiKey, candidateModel);
       }
 
       markRouterKeyUsed(provider, apiKey);
@@ -2064,7 +2180,9 @@ async function runVisionProviderTier(params: {
         effectiveStatus === 429 ||
         (flags.isRateLimit && !isTimeoutResp && !isServer5xx && !flags.isAuthOrCredit);
       const isExplicitDailyRpd =
-        isTrueRateLimit && isExplicitDailyRpdText(errMsg, retrySec);
+        isTrueRateLimit &&
+        !isGeminiRpmRateLimitMessage(errMsg) &&
+        isExplicitDailyRpdText(errMsg, retrySec);
 
       if (effectiveStatus === 402) {
         sawQuotaExhausted = true;
@@ -2185,12 +2303,49 @@ async function runVisionProviderTier(params: {
     }
 
     if (deadIndices.size >= keys.length) {
-      break;
+      break visionModelLoop;
     }
 
-    if (mIdx < models.length - 1) {
+    if (
+      everyKeyTerminalOnModel(
+        provider,
+        keys,
+        candidateModel,
+        modelSweepDeps.isRouterDeadKey,
+        deadIndices
+      )
+    ) {
+      mIdx++;
+      continue visionModelLoop;
+    }
+
+    const waitPlan = computeEarliestRunnableWaitMs(
+      provider,
+      keys,
+      candidateModel,
+      modelSweepDeps,
+      deadIndices
+    );
+    if (waitPlan.hasCandidate && waitPlan.minWaitMs <= 120_000) {
+      if (waitPlan.minWaitMs > 0) {
+        await waitWithRpmCountdown({
+          waitMs: waitPlan.minWaitMs + 300,
+          label,
+          providerLabel: `${provName} ${candidateModel} (RPM slot)`,
+          progressPercent,
+          onLog,
+          onProgress,
+          shouldAbort,
+          signal,
+        });
+      }
+      continue visionModelLoop;
+    }
+
+    mIdx++;
+    if (mIdx < models.length) {
       onLog?.(
-        `[${provName} Vision Pool] All ${keys.length} key(s) exhausted/busy on ${candidateModel}. Switching to ${models[mIdx + 1]} across healthy keys...`,
+        `[${provName} Vision Pool] Model ${candidateModel} RPD/dead — switching to ${models[mIdx]}...`,
         'warn'
       );
       await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);

@@ -1,6 +1,10 @@
 import { GlossaryEntry, LogLevel, SubtitleSegment, WhisperModelOption } from '../types/subtitle';
 import { ExtractedAudioChunk } from './ffmpegService';
-import { LiveProviderRateLimits, recordApiQuotaUsage } from '../utils/quotaTracker';
+import {
+  LiveProviderRateLimits,
+  QuotaProvider,
+  recordApiQuotaUsage,
+} from '../utils/quotaTracker';
 import { RawTranscriptSegment, snapSegmentsToSpeechVAD } from '../utils/audioVadSync';
 import {
   computeCharBigramSimilarity,
@@ -12,6 +16,11 @@ import {
   markKeyStatus,
 } from '../utils/keyHealthStore';
 import { GROQ_STT_MODELS } from '../config/aiModels';
+import {
+  computeEarliestRunnableWaitMs,
+  everyKeyTerminalOnModel,
+  hasAnyNonTerminalKeyOnModel,
+} from '../utils/modelFirstKeySweep';
 
 export const GROQ_STT_LOCKED_CHAIN: readonly WhisperModelOption[] = GROQ_STT_MODELS;
 
@@ -540,12 +549,73 @@ async function transcribeSingleChunkWithRetry(
       break;
     }
 
-    if (activeModel === 'whisper-large-v3') {
-      onLog(
-        `[Groq STT Pool] All ${candidateKeys.length} Groq key(s) rate-limited on whisper-large-v3. Resetting per-model quota set and rotating across all Groq keys for whisper-large-v3-turbo...`,
-        'warn'
-      );
-      await abortableSleep(800, shouldAbort);
+    const groqModelDeps = {
+      isRouterDeadKey: (_provider: QuotaProvider, apiKey: string) => {
+        const idx = candidateKeys.indexOf(apiKey);
+        return idx >= 0 && deadKeyIndices.has(idx);
+      },
+      getRouterCooldownUntil: () => 0,
+      getRpmWaitMs: () => 0,
+    };
+
+    if (
+      activeModel === GROQ_STT_LOCKED_CHAIN[0] &&
+      GROQ_STT_LOCKED_CHAIN.length > 1
+    ) {
+      if (
+        !everyKeyTerminalOnModel(
+          'groq',
+          candidateKeys,
+          activeModel,
+          groqModelDeps.isRouterDeadKey,
+          deadKeyIndices
+        ) &&
+        hasAnyNonTerminalKeyOnModel(
+          'groq',
+          candidateKeys,
+          activeModel,
+          groqModelDeps.isRouterDeadKey,
+          deadKeyIndices
+        )
+      ) {
+        const waitPlan = computeEarliestRunnableWaitMs(
+          'groq',
+          candidateKeys,
+          activeModel,
+          groqModelDeps,
+          deadKeyIndices
+        );
+        if (waitPlan.hasCandidate && waitPlan.minWaitMs <= 70_000) {
+          if (waitPlan.minWaitMs > 0) {
+            onLog(
+              `[Groq STT · Option A] ${activeModel} — RPM/cooldown slot ${Math.ceil(
+                waitPlan.minWaitMs / 1000
+              )}s စောင့်နေသည် (turbo သို့ မကျော်ပါ)`,
+              'warn'
+            );
+            await abortableSleep(waitPlan.minWaitMs, shouldAbort);
+          }
+          rateLimitedKeyIndices.clear();
+          continue;
+        }
+      }
+
+      if (
+        everyKeyTerminalOnModel(
+          'groq',
+          candidateKeys,
+          activeModel,
+          groqModelDeps.isRouterDeadKey,
+          deadKeyIndices
+        )
+      ) {
+        onLog(
+          `[Groq STT Pool] whisper-large-v3 — key အားလုံး RPD/dead။ whisper-large-v3-turbo သို့ ကူးပြောင်းမည်...`,
+          'warn'
+        );
+        rateLimitedKeyIndices.clear();
+        await abortableSleep(250, shouldAbort);
+      }
     }
   }
   }
