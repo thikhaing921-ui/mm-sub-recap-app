@@ -808,6 +808,20 @@ export function createMediaRouter(port: number): Router {
       return;
     }
 
+    const isBilibiliCdnHost = (imageUrl: string): boolean => {
+      try {
+        const host = new URL(imageUrl).hostname.toLowerCase();
+        return (
+          host === 'bilibili.com' ||
+          host.endsWith('.bilibili.com') ||
+          host === 'hdslb.com' ||
+          host.endsWith('.hdslb.com')
+        );
+      } catch {
+        return false;
+      }
+    };
+
     try {
       const headers: Record<string, string> = {
         'User-Agent': BILIBILI_UA,
@@ -817,11 +831,53 @@ export function createMediaRouter(port: number): Router {
       if (referer) {
         headers.Referer = referer;
       }
+      if (isBilibiliCdnHost(safeImageUrl)) {
+        headers.Referer = 'https://www.bilibili.com/';
+        headers['User-Agent'] = BILIBILI_UA;
+      }
 
-      const upstream = await fetch(safeImageUrl, { headers, redirect: 'follow' });
+      const originalHttp =
+        safeImageUrl.startsWith('http://') && isBilibiliCdnHost(safeImageUrl)
+          ? safeImageUrl
+          : null;
+      let fetchUrl = originalHttp ? safeImageUrl.replace(/^http:/i, 'https:') : safeImageUrl;
+
+      const pullThumbnail = (url: string) =>
+        fetch(url, {
+          headers,
+          redirect: 'follow',
+          signal: AbortSignal.timeout(10_000),
+        });
+
+      let upstream: globalThis.Response;
+      try {
+        upstream = await pullThumbnail(fetchUrl);
+        if (!upstream.ok && originalHttp && fetchUrl !== originalHttp) {
+          console.error(
+            `[thumbnail-proxy] HTTPS upstream HTTP ${upstream.status} ${fetchUrl} — retrying original http URL`
+          );
+          fetchUrl = originalHttp;
+          upstream = await pullThumbnail(fetchUrl);
+        }
+      } catch (httpsErr: unknown) {
+        if (!originalHttp || fetchUrl === originalHttp) {
+          throw httpsErr;
+        }
+        const httpsMsg = httpsErr instanceof Error ? httpsErr.message : String(httpsErr);
+        console.error(
+          `[thumbnail-proxy] HTTPS fetch failed for ${fetchUrl}: ${httpsMsg} — retrying original http URL`
+        );
+        fetchUrl = originalHttp;
+        upstream = await pullThumbnail(fetchUrl);
+      }
+
       if (!upstream.ok) {
+        console.error(
+          `[thumbnail-proxy] upstream HTTP ${upstream.status} url=${fetchUrl}`
+        );
         res.status(502).json({
           error: `Thumbnail fetch failed (HTTP ${upstream.status}).`,
+          upstreamStatus: upstream.status,
         });
         return;
       }
@@ -857,8 +913,10 @@ export function createMediaRouter(port: number): Router {
       }
       res.send(buf);
     } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Thumbnail proxy failed.';
+      console.error(`[thumbnail-proxy] ${message}`);
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Thumbnail proxy failed.',
+        error: message,
       });
     }
   });

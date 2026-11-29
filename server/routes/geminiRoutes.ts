@@ -274,17 +274,37 @@ export function createGeminiRouter(): Router {
       res.json({ items, modelUsed, keyIndexUsed, usageMetadata });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
-      const status = isTimeoutErrorMessage(message)
-        ? 504
-        : isGeminiServerOverloadError(message) && !message.includes('429') && !message.includes('RESOURCE_EXHAUSTED')
-        ? 503
-        : message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
-        ? 429
-        : message.includes('403') || message.includes('PERMISSION_DENIED') || message.includes('API_KEY_INVALID')
-        ? 403
-        : message.includes('404') || message.includes('NOT_FOUND')
-        ? 404
-        : 500;
+      const numericStatus = (() => {
+        if (!err || typeof err !== 'object') return undefined;
+        const rec = err as { status?: unknown; statusCode?: unknown; code?: unknown };
+        for (const value of [rec.status, rec.statusCode, rec.code]) {
+          const parsed = typeof value === 'number' ? value : Number(value);
+          if (parsed === 503 || parsed === 504 || parsed === 429 || parsed === 403 || parsed === 404) {
+            return parsed;
+          }
+        }
+        return undefined;
+      })();
+      const status =
+        numericStatus === 503 ||
+        (isGeminiServerOverloadError(message) &&
+          !message.includes('429') &&
+          !message.includes('RESOURCE_EXHAUSTED'))
+          ? 503
+          : isTimeoutErrorMessage(message) || numericStatus === 504
+          ? 504
+          : numericStatus === 429 ||
+            message.includes('429') ||
+            message.includes('RESOURCE_EXHAUSTED')
+          ? 429
+          : numericStatus === 403 ||
+            message.includes('403') ||
+            message.includes('PERMISSION_DENIED') ||
+            message.includes('API_KEY_INVALID')
+          ? 403
+          : numericStatus === 404 || message.includes('404') || message.includes('NOT_FOUND')
+          ? 404
+          : 500;
 
       res.status(status).json(buildGeminiRouteErrorBody(message, status));
     }

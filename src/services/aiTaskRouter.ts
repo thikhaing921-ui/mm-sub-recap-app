@@ -1361,6 +1361,7 @@ export async function executeBurmeseTranslateTask(params: {
   let sawExplicitDailyRpdOnly = false;
   let minTransientRetrySec: number | undefined;
   let lastError = 'All Gemini keys and models exhausted.';
+  let consecutiveHydrogen503 = 0;
 
   for (let pass = 1; pass <= 2; pass++) {
     if (pass === 2) {
@@ -1394,6 +1395,7 @@ export async function executeBurmeseTranslateTask(params: {
   modelSweepLoop: while (mIdx < lockedGeminiChain.length) {
     const candidateModel = lockedGeminiChain[mIdx];
     const rateLimitedKeyIndices = new Set<number>();
+    let leaveHydrogenThisBatch = false;
 
     const orderedGeminiIndices = sortKeyIndicesForModelSweep(
       'gemini',
@@ -1503,6 +1505,9 @@ export async function executeBurmeseTranslateTask(params: {
       if (timedOut || !response) {
         sawTimeout = true;
         lastError = networkError || `Gemini (${candidateModel}) translate timed out.`;
+        if (candidateModel === 'gemini-4-hydrogen') {
+          consecutiveHydrogen503 = 0;
+        }
         rateLimitedKeyIndices.add(keyIdx);
         markKeyStatus({
           provider: 'gemini',
@@ -1569,6 +1574,9 @@ export async function executeBurmeseTranslateTask(params: {
         errMsg.includes('UNAVAILABLE') ||
         errMsg.toLowerCase().includes('high demand') ||
         errMsg.toLowerCase().includes('overloaded');
+      if (candidateModel === 'gemini-4-hydrogen' && !isServer503) {
+        consecutiveHydrogen503 = 0;
+      }
 
       if (effectiveStatus === 402) {
         sawQuotaExhausted = true;
@@ -1614,15 +1622,18 @@ export async function executeBurmeseTranslateTask(params: {
         });
       } else if (isServer503 && !flags.isRateLimit) {
         sawServerOverload = true;
+        if (candidateModel === 'gemini-4-hydrogen') {
+          consecutiveHydrogen503 += 1;
+          if (consecutiveHydrogen503 >= 3) {
+            onLog?.(
+              '[Stage 3] gemini-4-hydrogen hit 3 consecutive 503s — temporarily falling back to gemini-3.8-flash for this batch',
+              'warn'
+            );
+            leaveHydrogenThisBatch = true;
+            break;
+          }
+        }
         rateLimitedKeyIndices.add(keyIdx);
-        markKeyStatus({
-          provider: 'gemini',
-          apiKey,
-          model: candidateModel,
-          status: 'busy_503',
-          detail: errMsg,
-        });
-        markRouterKeyCooldown('gemini', apiKey, 20_000, candidateModel);
         onLog?.(
           `[Gemini Server Busy 503] Key #${keyIdx + 1}/${geminiKeys.length} တွင် Google Server ခေတ္တကျပ်နေသည် (${candidateModel} — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ 2.5s စောင့်ပြီး နောက် Key ဖြင့် စမ်းပါမည်...`,
           'warn'
@@ -1688,6 +1699,11 @@ export async function executeBurmeseTranslateTask(params: {
         );
         await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
       }
+    }
+
+    if (leaveHydrogenThisBatch) {
+      mIdx++;
+      continue;
     }
 
     if (deadGeminiKeyIndices.size >= geminiKeys.length) {
