@@ -96,6 +96,8 @@ export interface EarliestRunnableWaitDeps {
   isRouterDeadKey: (provider: QuotaProvider, apiKey: string) => boolean;
   getRouterCooldownUntil: (provider: QuotaProvider, apiKey: string, model: string) => number;
   getRpmWaitMs: (provider: QuotaProvider, apiKey: string, model: string, now: number) => number;
+  /** 0 = never used. Sweep prefers the least-recently-used healthy key. */
+  getLastUsedAtMs?: (provider: QuotaProvider, apiKey: string) => number;
 }
 
 export function computeEarliestRunnableWaitMs(
@@ -166,13 +168,17 @@ export function sortKeyIndicesForModelSweep(
   for (let kOffset = 0; kOffset < keys.length; kOffset++) {
     ordered.push((startKeyIdx + kOffset) % keys.length);
   }
+  const n = keys.length;
   ordered.sort((a, b) => {
     const leaseA = hasActiveKeyModelLease(provider, keys[a], model) ? 1 : 0;
     const leaseB = hasActiveKeyModelLease(provider, keys[b], model) ? 1 : 0;
     if (leaseA !== leaseB) return leaseA - leaseB;
-    const waitA = deps.getRpmWaitMs(provider, keys[a], model, now);
-    const waitB = deps.getRpmWaitMs(provider, keys[b], model, now);
-    return waitA - waitB;
+    const usedA = deps.getLastUsedAtMs?.(provider, keys[a]) ?? 0;
+    const usedB = deps.getLastUsedAtMs?.(provider, keys[b]) ?? 0;
+    if (usedA !== usedB) return usedA - usedB;
+    const distA = (a - startKeyIdx + n) % n;
+    const distB = (b - startKeyIdx + n) % n;
+    return distA - distB;
   });
   return ordered;
 }

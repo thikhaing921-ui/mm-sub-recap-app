@@ -286,6 +286,13 @@ export async function extractAudioChunksViaNativeServer(
         throw new Error(`Failed to fetch extracted audio chunk ${i + 1}/${serverChunks.length}.`);
       }
       const rawBlob = await dlRes.blob();
+      if (rawBlob.size < 1024) {
+        onLog?.(
+          `[Native FFmpeg] Skipping tiny audio chunk "${meta.filename}" (${rawBlob.size} bytes).`,
+          'warn'
+        );
+        continue;
+      }
       const audioBlob = rawBlob.type === 'audio/mpeg' ? rawBlob : new Blob([rawBlob], { type: 'audio/mpeg' });
       const head = new Uint8Array(await audioBlob.slice(0, 4).arrayBuffer());
       const isId3 = head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33;
@@ -322,13 +329,20 @@ export async function extractAudioChunksViaNativeServer(
     throw downloadErr;
   }
 
+  if (downloaded.length === 0) {
+    void fetch(`/api/media/extract-audio-chunks/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+    throw new Error('Native FFmpeg produced no audio chunks larger than 1024 bytes.');
+  }
+
   const totalDurSec = downloaded.reduce((sum, c) => sum + (c.durationSeconds || 0), 0);
   onProgress?.(
     100,
     `Native FFmpeg extracted ${downloaded.length} audio chunk(s) (${totalDurSec.toFixed(1)}s total).`
   );
   onLog?.(
-    `[Native FFmpeg] Extracted ${downloaded.length} chunk(s) (${safeChunkMinutes}-min, 16kHz mono 32kbps MP3, ${totalDurSec.toFixed(2)}s total) without WASM memory copy.`,
+    `[Native FFmpeg] Extracted ${downloaded.length} chunk(s) (${safeChunkMinutes}-min, 16kHz mono 64kbps MP3, ${totalDurSec.toFixed(2)}s total) without WASM memory copy.`,
     'success'
   );
 

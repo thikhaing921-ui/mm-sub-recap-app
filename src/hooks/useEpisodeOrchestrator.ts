@@ -69,7 +69,6 @@ import {
   loadGroqKeysOrdered,
   resetAllRouterCooldowns,
 } from '../services/aiTaskRouter';
-import { debugSessionLog } from '../utils/debugSessionLog';
 import {
   buildSrtContent,
   downloadSrtFile,
@@ -1465,21 +1464,6 @@ export function useEpisodeOrchestrator({
 
         if (isQuotaExhaustedError(err)) {
           const providerLabel = detectQuotaProviderLabel(errMsg, isMy);
-          // #region agent log
-          debugSessionLog({
-            location: 'useEpisodeOrchestrator.ts:quota_paused',
-            message: 'episode_quota_paused',
-            data: {
-              partNumber,
-              providerLabel,
-              groqKeysLoaded: loadGroqKeysOrdered().length,
-              geminiKeysLoaded: loadGeminiKeysOrdered().length,
-              errSnippet: errMsg.slice(0, 320),
-            },
-            hypothesisId: 'T',
-            runId: 'post-fix-v5',
-          });
-          // #endregion
           updatePartState(partNumber, {
             status: 'quota_paused',
             checkpointSummary: latestCheckpointSummary || undefined,

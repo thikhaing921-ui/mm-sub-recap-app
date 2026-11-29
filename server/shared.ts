@@ -24,29 +24,6 @@ import { computeNextPacificMidnightOr12hExpiryMs } from '../src/utils/keyHealthS
 
 export { detectNativeFfmpegCapabilities, ensurePadaukFontDir };
 
-export const DEBUG_SESSION_LOG_PATH = path.join(
-  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
-  '.cursor',
-  'debug-e8d88a.log'
-);
-
-export function appendDebugSessionLog(entry: Record<string, unknown>): void {
-  try {
-    const line = `${JSON.stringify({
-      sessionId: 'e8d88a',
-      timestamp: Date.now(),
-      ...entry,
-    })}\n`;
-    fs.mkdirSync(path.dirname(DEBUG_SESSION_LOG_PATH), { recursive: true });
-    fs.appendFileSync(DEBUG_SESSION_LOG_PATH, line, 'utf8');
-    if (process.env.NODE_ENV !== 'production' && typeof entry.message === 'string') {
-      console.log(`[debug-e8d88a] ${entry.message}`);
-    }
-  } catch {
-    // ignore debug log failures
-  }
-}
-
 export const execFileAsync = promisify(execFile);
 
 /**
@@ -1034,6 +1011,12 @@ export async function generateJsonWithModelFallback(
       lastRateLimitError instanceof Error ? lastRateLimitError.message : String(lastRateLimitError);
     const kind: 'rpm' | 'rpd' =
       sawExplicitDailyRpd || isExplicitDailyRpdError(rawDetail) ? 'rpd' : 'rpm';
+    if (clientPinnedKey) {
+      const tag = kind === 'rpd' ? 'PINNED_KEY_RPD_EXHAUSTED' : 'PINNED_KEY_RPM_LIMIT';
+      throw new Error(
+        `${tag} [${fullChain.join(' -> ')}]: ဤ Gemini key တစ်ခုတည်း (${kind === 'rpd' ? 'နေ့စဉ် RPD' : '၁ မိနစ် RPM'}) ကန့်သတ်ချက် ပြည့်ပါသည်။ [${rawDetail.slice(0, 180)}]`
+      );
+    }
     throw new Error(
       formatGeminiPoolExhaustedError({
         chain: fullChain,

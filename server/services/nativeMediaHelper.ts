@@ -278,7 +278,7 @@ export async function runNativeAudioExtractionJob(params: {
           '-ac',
           '1',
           '-b:a',
-          '32k',
+          '64k',
           '-avoid_negative_ts',
           'make_zero',
           '-f',
@@ -304,17 +304,19 @@ export async function runNativeAudioExtractionJob(params: {
       throw new Error('Native FFmpeg produced no audio chunks. Verify the file contains an audio stream.');
     }
 
-    const chunks: NativeAudioChunkInfo[] = [];
-    let cumulativeOffsetSec = 0;
+    const keptPaths: Array<{
+      path: string;
+      sizeBytes: number;
+      durationSeconds: number;
+      exact: boolean;
+    }> = [];
 
-    for (let i = 0; i < chunkFiles.length; i++) {
-      const filename = chunkFiles[i];
+    for (const filename of chunkFiles) {
       const chunkPath = path.join(jobDir, filename);
       const stat = fs.statSync(chunkPath);
-      if (stat.size < 256) {
-        throw new Error(
-          `Native FFmpeg produced an empty/invalid MP3 chunk "${filename}" (${stat.size} bytes). Source audio may be missing or corrupt.`
-        );
+      if (stat.size < 1024) {
+        fs.unlinkSync(chunkPath);
+        continue;
       }
       const head = fs.readFileSync(chunkPath).subarray(0, 4);
       const isId3 = head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33;
@@ -328,16 +330,44 @@ export async function runNativeAudioExtractionJob(params: {
         chunkPath,
         safeSegmentSec
       );
+      if (durationSeconds < 0.2) {
+        fs.unlinkSync(chunkPath);
+        continue;
+      }
+      keptPaths.push({
+        path: chunkPath,
+        sizeBytes: stat.size,
+        durationSeconds,
+        exact,
+      });
+    }
+
+    if (keptPaths.length === 0) {
+      throw new Error(
+        'Native FFmpeg produced no usable MP3 chunks (empty or shorter than 0.2s were dropped). Verify the file contains an audio stream.'
+      );
+    }
+
+    const chunks: NativeAudioChunkInfo[] = [];
+    let cumulativeOffsetSec = 0;
+
+    for (let i = 0; i < keptPaths.length; i++) {
+      const kept = keptPaths[i];
+      const filename = `chunk_${String(i).padStart(3, '0')}.mp3`;
+      const renamedPath = path.join(jobDir, filename);
+      if (path.resolve(kept.path) !== path.resolve(renamedPath)) {
+        fs.renameSync(kept.path, renamedPath);
+      }
       chunks.push({
         index: i,
         filename,
-        sizeBytes: stat.size,
-        durationSeconds,
+        sizeBytes: kept.sizeBytes,
+        durationSeconds: kept.durationSeconds,
         startOffsetSeconds: Number(cumulativeOffsetSec.toFixed(4)),
-        measuredDurationExact: exact,
+        measuredDurationExact: kept.exact,
         downloadUrl: `/api/media/extract-audio-chunks/${encodeURIComponent(jobId)}/${i}`,
       });
-      cumulativeOffsetSec += durationSeconds;
+      cumulativeOffsetSec += kept.durationSeconds;
     }
 
     audioJobTrackers.set(jobId, {

@@ -550,10 +550,15 @@ const modelSweepDeps: EarliestRunnableWaitDeps = {
   isRouterDeadKey: (provider, apiKey) => deadKeySet.has(makeKeyId(provider, apiKey)),
   getRouterCooldownUntil: getRouterKeyCooldownUntil,
   getRpmWaitMs: getClientKeyRpmWaitMs,
+  getLastUsedAtMs: (provider, apiKey) => getRouterKeyLastUsedAt(provider, apiKey),
 };
 
 export function isGeminiRpmRateLimitMessage(msg: string): boolean {
-  return msg.includes('RPM_RATE_LIMIT') || msg.includes('· RPM_RATE_LIMIT');
+  return (
+    msg.includes('PINNED_KEY_RPM_LIMIT') ||
+    msg.includes('RPM_RATE_LIMIT') ||
+    msg.includes('· RPM_RATE_LIMIT')
+  );
 }
 
 export function markRouterKeyCooldown(
@@ -1347,14 +1352,13 @@ export async function executeBurmeseTranslateTask(params: {
     estimateTextTokens(systemInstruction) + estimateTextTokens(promptContent);
 
   const startKeyIdx = providerRrCursor.gemini % geminiKeys.length;
-  providerRrCursor.gemini = (providerRrCursor.gemini + 1) % geminiKeys.length;
 
   const deadGeminiKeyIndices = new Set<number>();
   let sawQuotaExhausted = false;
   let sawServerOverload = false;
   let sawTimeout = false;
   let sawNonQuotaError = false;
-  let sawExplicitDailyRpdOnly = true;
+  let sawExplicitDailyRpdOnly = false;
   let minTransientRetrySec: number | undefined;
   let lastError = 'All Gemini keys and models exhausted.';
 
@@ -1437,7 +1441,6 @@ export async function executeBurmeseTranslateTask(params: {
       }
       if (persisted?.status === 'rpm_cooldown') {
         sawQuotaExhausted = true;
-        sawExplicitDailyRpdOnly = false;
         rateLimitedKeyIndices.add(keyIdx);
         continue;
       }
@@ -1462,6 +1465,10 @@ export async function executeBurmeseTranslateTask(params: {
       }
 
       recordClientKeyCall('gemini', apiKey, candidateModel);
+      onLog?.(
+        `[Stage 3] Key #${keyIdx + 1}/${geminiKeys.length} (…${apiKey.slice(-4)}) -> ${candidateModel}`,
+        'info'
+      );
 
       let fetchOutcome: FetchTimeoutResult;
       try {
@@ -1529,6 +1536,7 @@ export async function executeBurmeseTranslateTask(params: {
       if (response.ok && Array.isArray(payload.items)) {
         const usedModel = payload.modelUsed || candidateModel;
         persistHealthyKey('gemini', apiKey);
+        providerRrCursor.gemini = (keyIdx + 1) % geminiKeys.length;
         lastSuccessKeyByProfile.set('burmese_translate', {
           provider: 'gemini',
           apiKey,
@@ -1628,9 +1636,9 @@ export async function executeBurmeseTranslateTask(params: {
         const isExplicitDailyRpd =
           !forceRpmOnly && isExplicitDailyRpdText(errMsg, retrySec);
         if (isExplicitDailyRpd) {
+          sawExplicitDailyRpdOnly = true;
           markClientKeyModelDailyExhausted('gemini', apiKey, candidateModel);
         } else {
-          sawExplicitDailyRpdOnly = false;
           const entry = markKeyStatus({
             provider: 'gemini',
             apiKey,
@@ -1756,15 +1764,31 @@ export async function executeBurmeseTranslateTask(params: {
       `Google Gemini (${lockedGeminiChain.join(' -> ')}) ${label} တွင် Request/Response အမှားဖြစ်ပွားပါသည် (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ [${lastError.slice(0, 180)}]`
     );
   }
-  if (sawQuotaExhausted && !sawExplicitDailyRpdOnly) {
+  const everyKeyTerminalOnChain = lockedGeminiChain.every((modelName) =>
+    everyKeyTerminalOnModel(
+      'gemini',
+      geminiKeys,
+      modelName,
+      modelSweepDeps.isRouterDeadKey,
+      deadGeminiKeyIndices
+    )
+  );
+
+  if (sawQuotaExhausted && !everyKeyTerminalOnChain) {
     const retryHintSec = minTransientRetrySec ?? 60;
     throw new Error(
       `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${lockedGeminiChain.join(' -> ')}) · 1-Min RPM]: ${label} အတွက် Gemini API Key များတွင် ၁ မိနစ် RPM နှုန်းထား ခေတ္တပြည့်သွားပါသည် (နေ့စဉ် RPD ကုန်ခြင်းမဟုတ်ပါ)။ ~${retryHintSec}s စောင့်ပြီး Resume ပြန်နှိပ်ပါ (သို့) Gemini Key ထပ်ထည့်ပါ။ [${lastError.slice(0, 180)}]`
     );
   }
 
+  if (everyKeyTerminalOnChain && (sawExplicitDailyRpdOnly || sawQuotaExhausted)) {
+    throw new Error(
+      `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${lockedGeminiChain.join(' -> ')})]: ${label} အတွက် Gemini API Key အားလုံး (${lockedGeminiChain.join(' နှင့် ')}) တွင် နေ့စဉ် RPD/Quota ပြည့်သွားပါပြီ။ Gemini API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး Resume နှိပ်ပါ။ (All Gemini API keys exhausted across ${lockedGeminiChain.join(' -> ')}. Add a new Gemini API key or wait briefly and click Resume.) [${lastError.slice(0, 180)}]`
+    );
+  }
+
   throw new Error(
-    `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${lockedGeminiChain.join(' -> ')})]: ${label} အတွက် Gemini API Key အားလုံး (${lockedGeminiChain.join(' နှင့် ')}) တွင် နေ့စဉ် RPD/Quota ပြည့်သွားပါပြီ။ Gemini API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး Resume နှိပ်ပါ။ (All Gemini API keys exhausted across ${lockedGeminiChain.join(' -> ')}. Add a new Gemini API key or wait briefly and click Resume.) [${lastError.slice(0, 180)}]`
+    `Google Gemini (${lockedGeminiChain.join(' -> ')}) ${label} တွင် Request/Response အမှားဖြစ်ပွားပါသည် (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ [${lastError.slice(0, 180)}]`
   );
 }
 

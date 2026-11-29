@@ -35,7 +35,6 @@ import {
   resolveSupportedModel,
   resolveSupportedTranslationModel,
   withHardTimeout,
-  appendDebugSessionLog,
 } from '../shared.ts';
 import { readNativeAudioChunkBuffer } from '../services/nativeMediaHelper.ts';
 import { transcribeGroqAudioViaCurl } from '../services/groqSttUpload.ts';
@@ -516,25 +515,14 @@ export function createGeminiRouter(): Router {
           : DEFAULT_SERVER_STT_TIMEOUT_MS;
 
       let audioBuffer: Buffer | null = null;
-      let sttPayloadMode: 'native_disk' | 'base64' = 'base64';
       const cleanJobId =
         typeof nativeAudioJobId === 'string' ? nativeAudioJobId.trim() : '';
       const chunkIdx = Number(nativeChunkIndex);
       if (cleanJobId && Number.isInteger(chunkIdx) && chunkIdx >= 0) {
         audioBuffer = readNativeAudioChunkBuffer(cleanJobId, chunkIdx);
-        if (audioBuffer) {
-          sttPayloadMode = 'native_disk';
-        } else {
-          appendDebugSessionLog({
-            location: 'geminiRoutes.ts:groq_transcribe',
-            message: 'groq_stt_native_chunk_missing',
-            data: { nativeAudioJobId: cleanJobId, nativeChunkIndex: chunkIdx },
-            hypothesisId: 'W',
-            runId: 'post-fix-v9',
-          });
+        if (!audioBuffer) {
           if (audioBase64 && typeof audioBase64 === 'string') {
             audioBuffer = Buffer.from(audioBase64, 'base64');
-            sttPayloadMode = 'base64';
           } else {
             res.status(400).json({
               error:
@@ -552,27 +540,7 @@ export function createGeminiRouter(): Router {
         audioBuffer = Buffer.from(audioBase64, 'base64');
       }
 
-      appendDebugSessionLog({
-        location: 'geminiRoutes.ts:groq_transcribe',
-        message: 'groq_stt_request',
-        data: {
-          sttPayloadMode,
-          audioBytes: audioBuffer.length,
-          mp3MagicHex: audioBuffer.subarray(0, 4).toString('hex'),
-          nativeAudioJobId: sttPayloadMode === 'native_disk' ? cleanJobId : undefined,
-          nativeChunkIndex: sttPayloadMode === 'native_disk' ? chunkIdx : undefined,
-        },
-        hypothesisId: 'U',
-        runId: 'post-fix-v7',
-      });
-      if (audioBuffer.length < 256) {
-        appendDebugSessionLog({
-          location: 'geminiRoutes.ts:groq_transcribe',
-          message: 'groq_stt_audio_too_small',
-          data: { audioBytes: audioBuffer.length, filename: String(filename || '') },
-          hypothesisId: 'U',
-          runId: 'post-fix-v6',
-        });
+      if (audioBuffer.length < 1024) {
         res.status(400).json({
           error: `Audio payload too small for Whisper (${audioBuffer.length} bytes). Re-extract audio chunks.`,
         });
@@ -600,41 +568,11 @@ export function createGeminiRouter(): Router {
       });
 
       if (!curlResult.ok) {
-        appendDebugSessionLog({
-          location: 'geminiRoutes.ts:groq_transcribe',
-          message: 'groq_stt_upstream_error',
-          data: {
-            httpStatus: curlResult.status,
-            model: String(model || ''),
-            keyFp: getProviderKeyFingerprint('groq', cleanKey),
-            audioBytes: audioBuffer.length,
-            sttPayloadMode,
-            transport: 'curl',
-            errorSnippet: (curlResult.bodyText || '').slice(0, 160),
-          },
-          hypothesisId: 'U',
-          runId: 'post-fix-v8',
-        });
         res.status(curlResult.status).json({
           error: curlResult.bodyText || `Groq Whisper HTTP ${curlResult.status}`,
         });
         return;
       }
-
-      appendDebugSessionLog({
-        location: 'geminiRoutes.ts:groq_transcribe',
-        message: 'groq_stt_upstream_ok',
-        data: {
-          httpStatus: 200,
-          model: String(model || ''),
-          keyFp: getProviderKeyFingerprint('groq', cleanKey),
-          audioBytes: audioBuffer.length,
-          sttPayloadMode,
-          transport: 'curl',
-        },
-        hypothesisId: 'U',
-        runId: 'post-fix-v8',
-      });
 
       let data: {
         segments?: Array<{ id: number; start: number; end: number; text: string }>;
@@ -656,13 +594,6 @@ export function createGeminiRouter(): Router {
     } catch (err: unknown) {
       const errSnippet = (err instanceof Error ? err.message : String(err)).slice(0, 160);
       const isTimeout = /timed out|ETIMEDOUT|timeout/i.test(errSnippet);
-      appendDebugSessionLog({
-        location: 'geminiRoutes.ts:groq_transcribe',
-        message: 'groq_stt_proxy_exception',
-        data: { isTimeout, errSnippet, transport: 'curl' },
-        hypothesisId: 'U',
-        runId: 'post-fix-v8',
-      });
       res.status(isTimeout ? 504 : 500).json({
         error: isTimeout
           ? `SERVER_TIMEOUT: Groq Whisper transcription timed out after ${Math.round(

@@ -152,6 +152,8 @@ export function isExplicitDailyRpdText(
   _retryAfterSec?: number
 ): boolean {
   const lower = (msg || '').toLowerCase();
+  if (msg.includes('PINNED_KEY_RPM_LIMIT')) return false;
+  if (msg.includes('PINNED_KEY_RPD_EXHAUSTED')) return true;
 
   if (
     lower.includes('per day') ||
