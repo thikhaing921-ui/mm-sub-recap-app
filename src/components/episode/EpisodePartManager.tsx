@@ -266,6 +266,22 @@ export const EpisodePartManager: React.FC<EpisodePartManagerProps> = ({
         </div>
       )}
 
+      {!isRunning &&
+        (session.runState === 'paused' || session.runState === 'quota_paused') &&
+        completedCount < totalParts && (
+          <div className="px-3 py-2 border-b border-slate-800 bg-amber-950/40">
+            <button
+              type="button"
+              onClick={onStartAutoNext}
+              disabled={needsLocalReattach}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 text-xs font-bold cursor-pointer font-myanmar"
+            >
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+              <span>ရပ်သွားသည့်နေရာမှ ဆက်လုပ်မည် (Resume)</span>
+            </button>
+          </div>
+        )}
+
       {/* Quota / Error Recovery Action Bar with Checkpoint Resume */}
       {!isRunning &&
         interruptedPart &&

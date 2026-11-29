@@ -384,6 +384,29 @@ export function saveEpisodeSessionToLocalStorage(
   }
 }
 
+function normalizeReloadedEpisodeSession(
+  parsed: EpisodeSessionState | null
+): EpisodeSessionState | null {
+  if (!parsed || !parsed.sessionId || !Array.isArray(parsed.parts)) return null;
+  return {
+    ...parsed,
+    runState: parsed.runState === 'running' ? 'paused' : parsed.runState,
+    parts: parsed.parts.map((p) =>
+      p.status === 'slicing' ||
+      p.status === 'subtitling' ||
+      p.status === 'scripting' ||
+      p.status === 'rendering'
+        ? {
+            ...p,
+            status: 'pending',
+            stageProgressPct: 0,
+            stageMessage: '',
+          }
+        : p
+    ),
+  };
+}
+
 export function loadEpisodeSessionFromLocalStorage(
   projectId?: string
 ): EpisodeSessionState | null {
@@ -391,28 +414,55 @@ export function loadEpisodeSessionFromLocalStorage(
     const key = `${LOCAL_STORAGE_EPISODE_SESSION_PREFIX}${projectId || 'default'}`;
     const raw = localStorage.getItem(key);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as EpisodeSessionState;
-    if (!parsed || !parsed.sessionId || !Array.isArray(parsed.parts)) {
-      return null;
-    }
-    // Reset transient running states cleanly to paused on page reload
-    return {
-      ...parsed,
-      runState: parsed.runState === 'running' ? 'paused' : parsed.runState,
-      parts: parsed.parts.map((p) =>
-        p.status === 'slicing' ||
-        p.status === 'subtitling' ||
-        p.status === 'scripting' ||
-        p.status === 'rendering'
-          ? {
-              ...p,
-              status: 'pending',
-              stageProgressPct: 0,
-              stageMessage: '',
-            }
-          : p
-      ),
-    };
+    return normalizeReloadedEpisodeSession(JSON.parse(raw) as EpisodeSessionState);
+  } catch {
+    return null;
+  }
+}
+
+function episodeSessionWorkspaceKey(projectId?: string): string {
+  const clean = (projectId || 'default').trim() || 'default';
+  return `episodeSession:${clean}`;
+}
+
+export async function saveEpisodeSessionToWorkspace(
+  session: EpisodeSessionState | null,
+  projectId?: string
+): Promise<void> {
+  const key = episodeSessionWorkspaceKey(projectId || session?.projectId);
+  try {
+    const db = await openStudioIndexedDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_WORKSPACE, 'readwrite');
+      const store = tx.objectStore(STORE_WORKSPACE);
+      if (!session) {
+        store.delete(key);
+      } else {
+        store.put(session, key);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('Failed to persist episode session to IndexedDB:', err);
+  }
+}
+
+export async function loadEpisodeSessionFromWorkspace(
+  projectId?: string
+): Promise<EpisodeSessionState | null> {
+  const key = episodeSessionWorkspaceKey(projectId);
+  try {
+    const db = await openStudioIndexedDB();
+    const raw = await new Promise<EpisodeSessionState | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_WORKSPACE, 'readonly');
+      const req = tx.objectStore(STORE_WORKSPACE).get(key);
+      req.onsuccess = () => resolve((req.result as EpisodeSessionState) || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return normalizeReloadedEpisodeSession(raw);
   } catch {
     return null;
   }

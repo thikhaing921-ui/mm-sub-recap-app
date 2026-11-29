@@ -28,7 +28,6 @@ import {
   DEFAULT_EPISODE_OVERLAP_SEC,
   DEFAULT_EPISODE_PART_DURATION_SEC,
   buildEpisodePartSchedule,
-  computeCleanPartBoundaryCutSec,
   createEmptyContinuityMemory,
   filterAndDeduplicatePartRecapBeats,
   filterAndDeduplicatePartSubtitles,
@@ -39,9 +38,15 @@ import {
   deleteEpisodeSessionOutputsFromIDB,
   loadEpisodePartOutputFromIDB,
   loadEpisodeSessionFromLocalStorage,
+  loadEpisodeSessionFromWorkspace,
   saveEpisodePartOutputToIDB,
   saveEpisodeSessionToLocalStorage,
+  saveEpisodeSessionToWorkspace,
 } from '../utils/persistence';
+import {
+  acquirePipelineKeepAlive,
+  releasePipelineKeepAlive,
+} from '../utils/pipelineKeepAlive';
 import {
   isBrowserZeroRamSliceableFile,
   sliceMp4PartZeroRam,
@@ -131,6 +136,59 @@ function sanitizeBaseName(name: string): string {
 
 function makePartOutputKey(sessionId: string, partNumber: number): string {
   return `${sessionId}_part_${partNumber}`;
+}
+
+function sameEpisodePlan(
+  prev: EpisodeSessionState | null,
+  totalDurationSec: number,
+  partDurationSec: number,
+  identity: { url?: string; fileName?: string; fileSize?: number }
+): boolean {
+  if (!prev) return false;
+  if (prev.partDurationSec !== partDurationSec) return false;
+  if (Math.abs(prev.totalDurationSec - totalDurationSec) > 1.5) return false;
+  if (identity.url) {
+    return prev.sourceType === 'remote_url' && (prev.remoteConfig?.url || '') === identity.url;
+  }
+  return (
+    prev.sourceFileName === (identity.fileName || '') &&
+    prev.sourceFileSizeBytes === (identity.fileSize || 0)
+  );
+}
+
+function sessionHasSavedOutput(session: EpisodeSessionState): boolean {
+  return session.parts.some(
+    (part) =>
+      Boolean(part.hasSavedSubtitles) ||
+      part.subtitleCount > 0 ||
+      part.recapSegmentCount > 0 ||
+      (part.renderedSizeBytes ?? 0) > 0
+  );
+}
+
+function partStillNeeded(part: EpisodePartItem, mode: EpisodeOutputMode): boolean {
+  if (part.status !== 'done') return true;
+  const hasSubs = Boolean(part.hasSavedSubtitles) || part.subtitleCount > 0;
+  const hasRecap = part.recapSegmentCount > 0 || (part.renderedSizeBytes ?? 0) > 0;
+  if (mode === 'subtitle_only') return !hasSubs;
+  if (mode === 'recap_only') return !hasRecap;
+  return !(hasSubs && hasRecap);
+}
+
+function savedSubtitleSegments(record: EpisodePartOutputRecord | null | undefined): SubtitleSegment[] {
+  if (!record) return [];
+  if (record.subtitleData?.segments && record.subtitleData.segments.length > 0) {
+    return record.subtitleData.segments;
+  }
+  return record.subtitles || [];
+}
+
+function savedRecapSegments(record: EpisodePartOutputRecord | null | undefined): RecapSegment[] {
+  if (!record) return [];
+  if (record.recapData?.segments && record.recapData.segments.length > 0) {
+    return record.recapData.segments;
+  }
+  return record.recapSegments || [];
 }
 
 function isQuotaExhaustedError(err: unknown): boolean {
@@ -272,6 +330,7 @@ export function useEpisodeOrchestrator({
   useEffect(() => {
     sessionRef.current = session;
     saveEpisodeSessionToLocalStorage(session, projectId);
+    void saveEpisodeSessionToWorkspace(session, projectId);
   }, [projectId, session]);
 
   useEffect(() => {
@@ -285,7 +344,15 @@ export function useEpisodeOrchestrator({
     uploadedFallbackIdRef.current = null;
     setHasLocalFileAttached(false);
     setActivePreviewPartNumber(null);
-    setSession(loadEpisodeSessionFromLocalStorage(projectId));
+    let cancelled = false;
+    void (async () => {
+      const fromWorkspace = await loadEpisodeSessionFromWorkspace(projectId);
+      if (cancelled) return;
+      setSession(fromWorkspace ?? loadEpisodeSessionFromLocalStorage(projectId));
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [projectId]);
 
   const updateSession = useCallback(
@@ -328,8 +395,31 @@ export function useEpisodeOrchestrator({
         pauseRequestedRef.current = true;
         abortControllerRef.current?.abort();
       }
-      if (sessionRef.current?.sessionId) {
-        await deleteEpisodeSessionOutputsFromIDB(sessionRef.current.sessionId);
+      const previous = sessionRef.current;
+      if (
+        previous &&
+        sameEpisodePlan(previous, totalDurationSec, partDurationSec, {
+          fileName: file.name,
+          fileSize: file.size,
+        }) &&
+        sessionHasSavedOutput(previous)
+      ) {
+        const kept: EpisodeSessionState = {
+          ...previous,
+          sourceTitle: sanitizeBaseName(file.name),
+          sourceFileName: file.name,
+          sourceFileSizeBytes: file.size,
+          overlapSec: DEFAULT_EPISODE_OVERLAP_SEC,
+          updatedAt: new Date().toISOString(),
+        };
+        localSourceFileRef.current = file;
+        uploadedFallbackIdRef.current = null;
+        setHasLocalFileAttached(true);
+        updateSession(() => kept);
+        return kept;
+      }
+      if (previous?.sessionId) {
+        await deleteEpisodeSessionOutputsFromIDB(previous.sessionId);
       }
 
       const now = new Date().toISOString();
@@ -372,8 +462,8 @@ export function useEpisodeOrchestrator({
       appendLog(
         'Smart Part Mode',
         settingsRef.current.uiLanguage === 'my'
-          ? `"${file.name}" (${formatEpisodeTimecode(totalDurationSec)}) ကို ၁၀ မိနစ်အပိုင်း ${parts.length} ပိုင်း (+30s ဘေးကင်းဇုန်) ခွဲ၍ Smart Episode Mode ဖွင့်လိုက်ပါပြီ။`
-          : `Auto-enabled Smart Part Mode for "${file.name}" (${formatEpisodeTimecode(totalDurationSec)}) → ${parts.length} parts with 30s overlap.`,
+          ? `"${file.name}" (${formatEpisodeTimecode(totalDurationSec)}) ကို ${parts.length} ပိုင်း (+5s ဘေးကင်းဇုန်) ခွဲ၍ Smart Episode Mode ဖွင့်လိုက်ပါပြီ။`
+          : `Auto-enabled Smart Part Mode for "${file.name}" (${formatEpisodeTimecode(totalDurationSec)}) → ${parts.length} parts with 5s overlap.`,
         'success'
       );
 
@@ -396,8 +486,28 @@ export function useEpisodeOrchestrator({
         pauseRequestedRef.current = true;
         abortControllerRef.current?.abort();
       }
-      if (sessionRef.current?.sessionId) {
-        await deleteEpisodeSessionOutputsFromIDB(sessionRef.current.sessionId);
+      const previous = sessionRef.current;
+      if (
+        previous &&
+        sameEpisodePlan(previous, totalDurationSec, partDurationSec, { url: remoteConfig.url }) &&
+        sessionHasSavedOutput(previous)
+      ) {
+        const kept: EpisodeSessionState = {
+          ...previous,
+          sourceTitle: sanitizeBaseName(title),
+          sourceFileName: `${sanitizeBaseName(title)}.mp4`,
+          remoteConfig,
+          overlapSec: DEFAULT_EPISODE_OVERLAP_SEC,
+          updatedAt: new Date().toISOString(),
+        };
+        localSourceFileRef.current = null;
+        uploadedFallbackIdRef.current = null;
+        setHasLocalFileAttached(false);
+        updateSession(() => kept);
+        return kept;
+      }
+      if (previous?.sessionId) {
+        await deleteEpisodeSessionOutputsFromIDB(previous.sessionId);
       }
 
       const now = new Date().toISOString();
@@ -586,15 +696,15 @@ export function useEpisodeOrchestrator({
       const outputKey = makePartOutputKey(currentSession.sessionId, partNumber);
 
       // Hydrate mid-part checkpoint from IndexedDB so Resume never re-burns completed STT/Vision/Translate/Recap quota!
-      const existingRecord = forceFresh
-        ? null
-        : await loadEpisodePartOutputFromIDB(outputKey).catch(() => null);
-      let checkpoint: EpisodePartPartialCheckpoint = existingRecord?.partialCheckpoint
-        ? { ...existingRecord.partialCheckpoint }
-        : {
-            actualSliceStartSec: part.actualSliceStartSec ?? part.sliceStartSec,
-            savedAt: new Date().toISOString(),
-          };
+      const existingRecord = await loadEpisodePartOutputFromIDB(outputKey).catch(() => null);
+      let savedRecord: EpisodePartOutputRecord | null = existingRecord;
+      let checkpoint: EpisodePartPartialCheckpoint =
+        !forceFresh && existingRecord?.partialCheckpoint
+          ? { ...existingRecord.partialCheckpoint }
+          : {
+              actualSliceStartSec: part.actualSliceStartSec ?? part.sliceStartSec,
+              savedAt: new Date().toISOString(),
+            };
       let latestCheckpointSummary = part.checkpointSummary || '';
 
       const persistPartialCheckpoint = async (
@@ -611,32 +721,50 @@ export function useEpisodeOrchestrator({
           latestCheckpointSummary = summaryLabel;
           updatePartState(partNumber, { checkpointSummary: summaryLabel });
         }
+        const priorSubtitles = savedSubtitleSegments(savedRecord);
+        const priorRecap = savedRecapSegments(savedRecord);
+        const wroteSubtitles = Array.isArray(extraRecord?.subtitles);
+        const wroteRecap = Array.isArray(extraRecord?.recapSegments);
+        const nextSubtitles = wroteSubtitles ? extraRecord?.subtitles || [] : priorSubtitles;
+        const nextRecap = wroteRecap
+          ? extraRecord?.recapSegments || []
+          : checkpoint.recapSegments ?? priorRecap;
         const draftRecord: EpisodePartOutputRecord = {
           key: outputKey,
           sessionId: currentSession.sessionId,
           partNumber,
-          renderedMp4File: extraRecord?.renderedMp4File ?? existingRecord?.renderedMp4File ?? null,
-          sourcePartFile: extraRecord?.sourcePartFile ?? existingRecord?.sourcePartFile ?? null,
-          subtitles: extraRecord?.subtitles ?? existingRecord?.subtitles ?? [],
-          recapSegments:
-            extraRecord?.recapSegments ??
-            checkpoint.recapSegments ??
-            existingRecord?.recapSegments ??
-            [],
+          renderedMp4File: extraRecord?.renderedMp4File ?? savedRecord?.renderedMp4File ?? null,
+          sourcePartFile: extraRecord?.sourcePartFile ?? savedRecord?.sourcePartFile ?? null,
+          subtitles: nextSubtitles,
+          recapSegments: nextRecap,
+          subtitleData: {
+            segments: nextSubtitles,
+            srtReady: nextSubtitles.length > 0,
+          },
+          recapData: {
+            segments: nextRecap,
+            voiceoverReady: nextRecap.length > 0 || Boolean(savedRecord?.recapData?.voiceoverReady),
+            recapVideoReady: Boolean(
+              (extraRecord?.renderedMp4File ?? savedRecord?.renderedMp4File) ||
+                savedRecord?.recapData?.recapVideoReady
+            ),
+          },
           recapSyncedSegments:
-            extraRecord?.recapSyncedSegments ?? existingRecord?.recapSyncedSegments ?? [],
+            extraRecord?.recapSyncedSegments ?? savedRecord?.recapSyncedSegments ?? [],
           remappedOriginalSegments:
             extraRecord?.remappedOriginalSegments ??
-            existingRecord?.remappedOriginalSegments ??
+            savedRecord?.remappedOriginalSegments ??
             [],
           subtitleModeUsed: extraRecord?.subtitleModeUsed ?? preset.subtitleMode,
-          burnedInSubtitles: extraRecord?.burnedInSubtitles ?? false,
-          renderedDurationSec: extraRecord?.renderedDurationSec ?? 0,
+          burnedInSubtitles: extraRecord?.burnedInSubtitles ?? savedRecord?.burnedInSubtitles ?? false,
+          renderedDurationSec:
+            extraRecord?.renderedDurationSec ?? savedRecord?.renderedDurationSec ?? 0,
           actualCutSec:
             extraRecord?.actualCutSec ?? part.actualCutSec ?? part.nominalEndSec,
           partialCheckpoint: checkpoint,
           savedAt: new Date().toISOString(),
         };
+        savedRecord = draftRecord;
         try {
           await saveEpisodePartOutputToIDB(draftRecord);
         } catch {
@@ -843,25 +971,9 @@ export function useEpisodeOrchestrator({
         // --------------------------------------------------------------------
         let visualOcrSegments: SubtitleSegment[] = checkpoint.visualOcrSegments || [];
         let visualSceneLog = checkpoint.visualSceneLog || '';
-        const wantsVisionForMode =
-          Boolean(curSettings.enableVisionOcr) ||
-          (needsRecap && preset.visualAnalysisMode !== 'srt_only');
-        const hasAnyVisionKeys =
-          loadGeminiKeysOrdered().length > 0 ||
-          Boolean(curSettings.geminiApiKey?.trim()) ||
-          loadGroqKeysOrdered().length > 0 ||
-          Boolean(curSettings.groqApiKey?.trim());
+        const wantsVisionForMode = curSettings.enableVisionOcr === true;
 
-        if (wantsVisionForMode && !curSettings.enableVisionOcr && !hasAnyVisionKeys) {
-          appendLog(
-            `Part ${partNumber} · Vision`,
-            isMy
-              ? 'Gemini သို့မဟုတ် Groq API Key မထည့်ရသေးသဖြင့် Vision Scene Scan ကို ကျော်ပြီး SRT Ground-Truth Recap မုဒ်ဖြင့် ဘေးကင်းစွာ ဆက်လုပ်ပါမည်။'
-              : 'No Gemini or Groq API key configured — skipping optional Vision Scene Scan and continuing with SRT Ground-Truth Recap.',
-            'info'
-          );
-          await persistPartialCheckpoint({ visualCompleted: true });
-        } else if (wantsVisionForMode) {
+        if (wantsVisionForMode) {
           if (checkpoint.visualCompleted) {
             setStage(
               'subtitling',
@@ -1098,15 +1210,8 @@ export function useEpisodeOrchestrator({
 
         checkAbort();
 
-        // Compute clean natural sentence boundary inside the 30-second safety zone
-        const actualCutSec = computeCleanPartBoundaryCutSec({
-          localSegments: translatedSegments,
-          actualSliceStartSec,
-          nominalEndSec: part.nominalEndSec,
-          overlapSec: latestSession.overlapSec,
-          isFinalPart,
-          totalDurationSec: latestSession.totalDurationSec,
-        });
+        // Keep the full extracted slice (for example 5:05), including the 5s overlap tail.
+        const actualCutSec = Number(part.sliceEndSec.toFixed(2));
 
         // Resolve previous part's cut point so leading overlap is strictly de-duplicated
         const prevPart = latestSession.parts.find(
@@ -1341,19 +1446,44 @@ export function useEpisodeOrchestrator({
         const savedSourcePartFile =
           !needsRecap && partFile.size <= 160 * 1024 * 1024 ? partFile : null;
 
+        const priorSubtitleSegments = savedSubtitleSegments(savedRecord);
+        const priorRecapSegments = savedRecapSegments(savedRecord);
+        const finalSubtitles = needsSubtitleTranslation ? exportSafeSubtitles : priorSubtitleSegments;
+        const finalRecapSegments = needsRecap ? cleanRecapSegments : priorRecapSegments;
+        const finalRenderedMp4 = needsRecap
+          ? renderedMp4File
+          : savedRecord?.renderedMp4File ?? null;
+
         const outputRecord: EpisodePartOutputRecord = {
           key: outputKey,
           sessionId: currentSession.sessionId,
           partNumber,
-          renderedMp4File,
-          sourcePartFile: savedSourcePartFile,
-          subtitles: needsSubtitleTranslation ? exportSafeSubtitles : [],
-          recapSegments: cleanRecapSegments,
-          recapSyncedSegments,
-          remappedOriginalSegments,
+          renderedMp4File: finalRenderedMp4,
+          sourcePartFile: savedSourcePartFile ?? savedRecord?.sourcePartFile ?? null,
+          subtitles: finalSubtitles,
+          recapSegments: finalRecapSegments,
+          subtitleData: {
+            segments: finalSubtitles,
+            srtReady: finalSubtitles.length > 0,
+          },
+          recapData: {
+            segments: finalRecapSegments,
+            voiceoverReady: finalRecapSegments.length > 0,
+            recapVideoReady: Boolean(finalRenderedMp4),
+          },
+          recapSyncedSegments: needsRecap
+            ? recapSyncedSegments
+            : savedRecord?.recapSyncedSegments ?? [],
+          remappedOriginalSegments: needsRecap
+            ? remappedOriginalSegments
+            : savedRecord?.remappedOriginalSegments ?? [],
           subtitleModeUsed,
-          burnedInSubtitles,
-          renderedDurationSec,
+          burnedInSubtitles: needsRecap
+            ? burnedInSubtitles
+            : Boolean(savedRecord?.burnedInSubtitles),
+          renderedDurationSec: needsRecap
+            ? renderedDurationSec
+            : savedRecord?.renderedDurationSec ?? part.renderedDurationSec ?? 0,
           actualCutSec,
           partialCheckpoint: undefined,
           savedAt: new Date().toISOString(),
@@ -1396,17 +1526,19 @@ export function useEpisodeOrchestrator({
                 stageProgressPct: 100,
                 stageMessage: isMy ? doneSummaryMy : doneSummaryEn,
                 checkpointSummary: undefined,
-                hasSavedSubtitles: needsSubtitleTranslation && cleanSubtitles.length > 0,
-                subtitleCount: needsSubtitleTranslation ? cleanSubtitles.length : 0,
-                recapSegmentCount: cleanRecapSegments.length,
-                renderedDurationSec,
-                renderedSizeBytes: renderedMp4File?.size || 0,
+                hasSavedSubtitles: finalSubtitles.length > 0,
+                subtitleCount: finalSubtitles.length,
+                recapSegmentCount: finalRecapSegments.length,
+                renderedDurationSec: outputRecord.renderedDurationSec,
+                renderedSizeBytes: finalRenderedMp4?.size || part.renderedSizeBytes || 0,
                 outputBlobKey: outputKey,
                 updatedAt: new Date().toISOString(),
                 errorMessage: undefined,
               };
             }
+            const cutIsFullSlice = Math.abs(actualCutSec - part.sliceEndSec) < 0.2;
             if (
+              !cutIsFullSlice &&
               p.partNumber === partNumber + 1 &&
               p.status === 'pending' &&
               Number.isFinite(actualCutSec) &&
@@ -1432,8 +1564,8 @@ export function useEpisodeOrchestrator({
         appendLog(
           `Part ${partNumber}/${totalParts}`,
           isMy
-            ? `Part ${partNumber} ပြီးစီးပါပြီ (${doneSummaryMy} · 30s ဘေးကင်းဇုန် အလိုအလျောက် ဖြတ်ညှိပြီး)။`
-            : `Part ${partNumber} completed (${doneSummaryEn}, 30s overlap auto-deduplicated).`,
+            ? `Part ${partNumber} ပြီးစီးပါပြီ (${doneSummaryMy} · 5s ဘေးကင်းဇုန် အပြည့်သိမ်းထားသည်)။`
+            : `Part ${partNumber} completed (${doneSummaryEn}, full slice kept with 5s overlap).`,
           'success'
         );
 
@@ -1502,6 +1634,7 @@ export function useEpisodeOrchestrator({
       pauseRequestedRef.current = false;
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      await acquirePipelineKeepAlive();
 
       let explicitStartPart = opts?.startFromPartNumber;
       const singlePartOnly = Boolean(opts?.singlePartOnly);
@@ -1531,7 +1664,8 @@ export function useEpisodeOrchestrator({
             targetPart = latest.parts.find((p) => p.partNumber === explicitStartPart);
             explicitStartPart = undefined;
           } else {
-            targetPart = latest.parts.find((p) => p.status !== 'done');
+            const mode = latest.outputMode || 'subtitle_and_recap';
+            targetPart = latest.parts.find((p) => partStillNeeded(p, mode));
           }
 
           if (!targetPart) {
@@ -1588,8 +1722,9 @@ export function useEpisodeOrchestrator({
           }
 
           const afterRun = sessionRef.current;
+          const afterMode = afterRun?.outputMode || 'subtitle_and_recap';
           const allDone = Boolean(
-            afterRun && afterRun.parts.every((p) => p.status === 'done')
+            afterRun && afterRun.parts.every((p) => !partStillNeeded(p, afterMode))
           );
           if (allDone) {
             updateSession((prev) =>
@@ -1608,6 +1743,7 @@ export function useEpisodeOrchestrator({
       } finally {
         isRunningRef.current = false;
         abortControllerRef.current = null;
+        await releasePipelineKeepAlive();
       }
     },
     [runPartInternal, updateSession]
@@ -1691,8 +1827,8 @@ export function useEpisodeOrchestrator({
         makePartOutputKey(current.sessionId, partNumber)
       );
       if (!record) return;
-      const sourceSegs =
-        record.subtitles.length > 0 ? record.subtitles : record.recapSyncedSegments;
+      const savedSubs = savedSubtitleSegments(record);
+      const sourceSegs = savedSubs.length > 0 ? savedSubs : record.recapSyncedSegments;
       if (!sourceSegs.length) return;
       const mode =
         settingsRef.current.targetLanguage === 'bilingual'
@@ -1722,9 +1858,10 @@ export function useEpisodeOrchestrator({
       const record = await loadEpisodePartOutputFromIDB(
         makePartOutputKey(current.sessionId, part.partNumber)
       );
+      const savedSubs = savedSubtitleSegments(record);
       const partSubs =
-        record?.subtitles && record.subtitles.length > 0
-          ? record.subtitles
+        savedSubs.length > 0
+          ? savedSubs
           : record?.recapSyncedSegments && record.recapSyncedSegments.length > 0
           ? record.recapSyncedSegments
           : [];

@@ -88,6 +88,17 @@ export interface EpisodePartItem {
   updatedAt?: string;
 }
 
+export interface EpisodeSubtitleData {
+  segments: SubtitleSegment[];
+  srtReady: boolean;
+}
+
+export interface EpisodeRecapData {
+  segments: RecapSegment[];
+  voiceoverReady: boolean;
+  recapVideoReady: boolean;
+}
+
 export interface EpisodePartOutputRecord {
   key: string;
   sessionId: string;
@@ -96,6 +107,8 @@ export interface EpisodePartOutputRecord {
   sourcePartFile?: File | null;
   subtitles: SubtitleSegment[];
   recapSegments: RecapSegment[];
+  subtitleData?: EpisodeSubtitleData;
+  recapData?: EpisodeRecapData;
   recapSyncedSegments: SubtitleSegment[];
   remappedOriginalSegments: SubtitleSegment[];
   subtitleModeUsed: RecapRenderSubtitleMode;
@@ -117,7 +130,7 @@ export interface EpisodeSessionState {
   serverUploadId?: string;
   remoteConfig?: EpisodeRemoteSourceConfig;
   partDurationSec: number; // 300 | 600 | 900 (default 600 = 10 min)
-  overlapSec: number; // default 30 (30-second safety zone)
+  overlapSec: number; // default 5 (5-second safety zone)
   outputMode?: EpisodeOutputMode; // default 'subtitle_and_recap'
   autoNextEnabled: boolean;
   runState: EpisodeRunState;

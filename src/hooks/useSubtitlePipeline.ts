@@ -33,6 +33,10 @@ import {
 import { UI_TEXT } from '../utils/i18n';
 import { classifyPipelineStopReason } from '../utils/errorClassifier';
 import {
+  acquirePipelineKeepAlive,
+  releasePipelineKeepAlive,
+} from '../utils/pipelineKeepAlive';
+import {
   loadAudioChunksFromIDB,
   loadMediaFileFromIDB,
   saveAudioChunksToIDB,
@@ -455,6 +459,7 @@ export function useSubtitlePipeline({
   ) => {
     abortRef.current = false;
     setIsProcessing(true);
+    await acquirePipelineKeepAlive();
 
     const activeBaseName = explicitBaseFileName || baseFileName;
     let activeStageNumber = 1;
@@ -613,7 +618,7 @@ export function useSubtitlePipeline({
         !hasPartialMasterVisionResume &&
         (Boolean(checkpoint.visualOcrCompleted) ||
           currentSegments.some((s) => s.source === 'visual_ocr' || Boolean(s.isVisualOcr)));
-      const needsStage2B = Boolean(settings.enableVisionOcr) && !alreadyCompletedVisualOcr;
+      const needsStage2B = settings.enableVisionOcr === true && !alreadyCompletedVisualOcr;
 
       if (needsStage2A || needsStage2B) {
         activeStageNumber = 2;
@@ -1613,6 +1618,7 @@ export function useSubtitlePipeline({
     } finally {
       setIsProcessing(false);
       abortRef.current = false;
+      await releasePipelineKeepAlive();
     }
   };
 
@@ -1625,6 +1631,7 @@ export function useSubtitlePipeline({
 
     abortRef.current = false;
     setIsProcessing(true);
+    await acquirePipelineKeepAlive();
     try {
       let effectiveGlossaryEntries = activeGlossaryEntries;
       const geminiOnlyGlossaryKey = buildAutoGlossaryTranscriptKey(
@@ -1746,6 +1753,7 @@ export function useSubtitlePipeline({
     } finally {
       setIsProcessing(false);
       abortRef.current = false;
+      await releasePipelineKeepAlive();
     }
   };
 
@@ -1895,6 +1903,7 @@ export function useSubtitlePipeline({
   ) => {
     abortRef.current = false;
     setIsProcessing(true);
+    await acquirePipelineKeepAlive();
 
     // Immediately clear previous video's subtitles, cached audio chunks, and checkpoint
     // so the Video Preview & Editor never display stale subtitles from an earlier video.
@@ -2083,6 +2092,8 @@ export function useSubtitlePipeline({
       });
       setIsProcessing(false);
       throw err;
+    } finally {
+      await releasePipelineKeepAlive();
     }
   };
 
@@ -2839,6 +2850,7 @@ export function useSubtitlePipeline({
    */
   const handleRunVisionOcrOnly = useCallback(async () => {
     if (isProcessing) return;
+    if (settings.enableVisionOcr !== true) return;
 
     const visionVideoSource = selectedFile || (await loadMediaFileFromIDB(activeProjectId));
     const isVideoFile =
@@ -3085,6 +3097,7 @@ export function useSubtitlePipeline({
     setProgress,
     appendLog,
     settings.uiLanguage,
+    settings.enableVisionOcr,
     settings.chunkCooldownSeconds,
     settings.geminiModel,
     settings.genre,

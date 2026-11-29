@@ -7,7 +7,7 @@ import type { SubtitleSegment } from '../types/subtitle';
 
 export const AUTO_PART_MODE_THRESHOLD_SEC = 600; // Auto-enable for every video > 10 minutes
 export const DEFAULT_EPISODE_PART_DURATION_SEC = 600; // 10 minutes per episode part
-export const DEFAULT_EPISODE_OVERLAP_SEC = 30; // 30-second safety zone overlap
+export const DEFAULT_EPISODE_OVERLAP_SEC = 5; // 5-second safety zone overlap
 
 export function createEmptyContinuityMemory(): EpisodeContinuityMemory {
   return {
@@ -20,7 +20,7 @@ export function createEmptyContinuityMemory(): EpisodeContinuityMemory {
 }
 
 /**
- * Generates deterministic 10-minute (or 5m/15m) Episode Part schedules with a 30-second
+ * Generates deterministic 10-minute (or 5m/15m) Episode Part schedules with a 5-second
  * safety overlap on every non-final part so no sentence or scene is chopped in half.
  * Absorbs tiny trailing remainders (< 90s) into the preceding part.
  */
@@ -31,7 +31,7 @@ export function buildEpisodePartSchedule(
 ): EpisodePartItem[] {
   const safeTotal = Math.max(60, Math.round(totalDurationSec));
   const safePartDur = Math.max(180, Math.min(1200, Math.round(partDurationSec)));
-  const safeOverlap = Math.max(10, Math.min(60, Math.round(overlapSec)));
+  const safeOverlap = Math.max(5, Math.min(60, Math.round(overlapSec)));
 
   const rawWindows: Array<{ nominalStart: number; nominalEnd: number }> = [];
   let cursor = 0;

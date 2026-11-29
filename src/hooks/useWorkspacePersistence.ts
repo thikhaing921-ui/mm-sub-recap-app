@@ -280,11 +280,12 @@ function loadInitialSettings(): AppSettings {
   const AUTO_ENGINE_V4_MIGRATION_KEY = 'subtitle_auto_engine_v4_migrated';
   const alreadyMigratedV4 = localStorage.getItem(AUTO_ENGINE_V4_MIGRATION_KEY) === 'true';
   const rawVisionOcr = localStorage.getItem(STORAGE_KEYS.ENABLE_VISION_OCR);
-  const enableVisionOcr =
-    !alreadyMigratedV4 || rawVisionOcr === null ? true : rawVisionOcr === 'true';
+  const enableVisionOcr = rawVisionOcr === 'true';
   if (!alreadyMigratedV4) {
     try {
-      localStorage.setItem(STORAGE_KEYS.ENABLE_VISION_OCR, 'true');
+      if (rawVisionOcr === null) {
+        localStorage.setItem(STORAGE_KEYS.ENABLE_VISION_OCR, 'false');
+      }
       localStorage.setItem(AUTO_ENGINE_V4_MIGRATION_KEY, 'true');
     } catch {
       // ignore storage quota errors
