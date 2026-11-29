@@ -237,6 +237,35 @@ export function getVideoFingerprint(file: File | null | undefined): string {
   return `${file.name}__${file.size}__${file.lastModified || 0}`;
 }
 
+export interface ProjectSourceMetadata {
+  sourceUrl?: string;
+  originalTitle?: string;
+  originalDescription?: string;
+  originalThumbnailUrl?: string;
+  customCoverDataUrl?: string;
+}
+
+export interface MasterPromoLock {
+  masterBurmeseTitle: string;
+  coverHeadline: string;
+  directTranslatedTitle?: string;
+  directTranslatedDescription?: string;
+}
+
+export interface PromoDirectTranslation {
+  title: string;
+  description: string;
+}
+
+export interface PromoViralStyle {
+  masterTitle: string;
+  coverHeadline: string;
+  partTitle: string;
+  facebookPost: string;
+  tiktokCaption: string;
+  hashtags: string[];
+}
+
 export interface PromoKitResult {
   hookTitles: string[];
   coverHeadline: string;
@@ -246,6 +275,8 @@ export interface PromoKitResult {
   bestCoverTimestampsSec: number[];
   generatedAt: number;
   sourceMode: 'subtitle' | 'recap';
+  directTranslation?: PromoDirectTranslation;
+  viralStyle?: PromoViralStyle;
 }
 
 export interface SavedProject {
@@ -271,6 +302,8 @@ export interface SavedProject {
   slangMode: boolean;
   timingOffsetSeconds: number;
   promoKit?: PromoKitResult | null;
+  sourceMetadata?: ProjectSourceMetadata;
+  masterPromoLock?: MasterPromoLock;
 }
 
 export interface ProjectSummary {

@@ -2,7 +2,9 @@ import type { RecapSegment } from '../types/recap';
 import type {
   LogLevel,
   MasterAnalysisCache,
+  MasterPromoLock,
   PromoKitResult,
+  ProjectSourceMetadata,
   SeriesProfile,
   SubtitleSegment,
 } from '../types/subtitle';
@@ -131,6 +133,10 @@ export async function generatePromoKit(params: {
   genreLabel?: string;
   projectName: string;
   preferRecap?: boolean;
+  sourceMetadata?: ProjectSourceMetadata;
+  masterPromoLock?: MasterPromoLock;
+  partNumber?: number;
+  totalParts?: number;
   onLog?: (message: string, level?: LogLevel) => void;
   onProgress?: (percent: number, subText: string) => void;
   signal?: AbortSignal;
@@ -144,6 +150,10 @@ export async function generatePromoKit(params: {
     seriesProfile,
     genreLabel,
     projectName,
+    sourceMetadata,
+    masterPromoLock,
+    partNumber = 1,
+    totalParts = 1,
     onLog,
     onProgress,
     signal,
@@ -171,18 +181,32 @@ export async function generatePromoKit(params: {
       ? `Suggested high-drama seconds from scene log: ${sceneHints.join(', ')}`
       : 'No scene log timestamps — pick emotional peaks spread across the runtime.';
 
+  const lockedMaster = masterPromoLock?.masterBurmeseTitle?.trim() || '';
+  const lockedHeadline = masterPromoLock?.coverHeadline?.trim() || '';
+  const originalTitle = sourceMetadata?.originalTitle?.trim() || '';
+  const originalDescription = sourceMetadata?.originalDescription?.trim() || '';
+
   const systemInstruction = [
     'You are an expert Myanmar YouTube/Facebook promo copywriter for movie & drama recap channels.',
     'Write natural spoken Burmese (Phase 5D transcreation tone) — NOT stiff translationese.',
-    'Facebook synopsis: engaging, no major spoilers, end with a curiosity cliffhanger.',
-    'TikTok caption: punchy 2-3 short lines, conversational.',
-    'Cover headline: bold 4-7 word Burmese punchline for a thumbnail overlay.',
-    'Hook titles: exactly 3 curiosity-driven variants.',
+    lockedMaster
+      ? `LOCKED series master title (reuse exactly): "${lockedMaster}"`
+      : 'Pick ONE consistent Burmese masterTitle for the whole series.',
+    lockedHeadline
+      ? `LOCKED cover headline (reuse exactly): "${lockedHeadline}"`
+      : 'Cover headline: bold 4-7 word Burmese punchline for thumbnail overlay.',
+    totalParts > 1
+      ? `Multi-part episode ${partNumber}/${totalParts}: viralStyle.partTitle must be "{masterTitle} (အပိုင်း ${partNumber}) - {shortPartHook}" with a fresh 3-8 word hook for THIS part only.`
+      : 'Single video: partTitle can mirror masterTitle with a short hook.',
+    'directTranslation: faithful natural Burmese translation of original platform title/description (no hype).',
+    'viralStyle.facebookPost: engaging Facebook post; stable series intro + 2-line highlight for this part, no major spoilers.',
+    'viralStyle.tiktokCaption: punchy 2-3 short lines.',
+    'Hook titles: exactly 3 curiosity-driven variants (legacy field).',
     'Hashtags: 5-8 tags mixing relevant Burmese and English.',
     `Video duration: ${d.toFixed(1)} seconds. bestCoverTimestampsSec must be 3 numbers within [1, ${Math.max(2, d - 1)}], preferring climax/action moments.`,
     genreLabel ? `Genre: ${genreLabel}` : '',
     'Return ONLY valid JSON (no markdown) with keys:',
-    'hookTitles, coverHeadline, facebookSynopsis, tiktokCaption, hashtags, bestCoverTimestampsSec, sourceMode',
+    'directTranslation{title,description}, viralStyle{masterTitle,coverHeadline,partTitle,facebookPost,tiktokCaption,hashtags}, hookTitles, coverHeadline, facebookSynopsis, tiktokCaption, hashtags, bestCoverTimestampsSec, sourceMode',
   ]
     .filter(Boolean)
     .join('\n');
@@ -190,6 +214,8 @@ export async function generatePromoKit(params: {
   const userMessage = [
     `Project: ${projectName}`,
     `Source mode: ${sourceMode}`,
+    originalTitle ? `Original platform title:\n${originalTitle}` : '',
+    originalDescription ? `Original platform description:\n${originalDescription.slice(0, 2500)}` : '',
     timestampHintLine,
     glossaryBlock ? `Glossary / names:\n${glossaryBlock}` : '',
     sceneLogExcerpt ? `Scene action log excerpt:\n${sceneLogExcerpt}` : '',

@@ -490,6 +490,32 @@ export function renderCoverPhotoCanvas(options: RenderCoverPhotoOptions): HTMLCa
   return canvas;
 }
 
+export function buildThumbnailProxyUrl(
+  imageUrl: string,
+  sourceUrl?: string,
+  download?: boolean
+): string {
+  const params = new URLSearchParams();
+  params.set('url', imageUrl);
+  if (sourceUrl?.trim()) {
+    params.set('sourceUrl', sourceUrl.trim());
+  }
+  if (download) {
+    params.set('download', '1');
+  }
+  return `/api/media/thumbnail-proxy?${params.toString()}`;
+}
+
+export function loadProxiedCoverImage(proxyUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to load thumbnail via local proxy.'));
+    img.src = proxyUrl;
+  });
+}
+
 export function loadImageFromDataUrl(dataUrl: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();

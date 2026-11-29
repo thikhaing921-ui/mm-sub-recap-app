@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, ImageIcon, Loader2, RefreshCw, Scan } from 'lucide-react';
-import type { PromoKitResult, UILanguage } from '../types/subtitle';
+import type {
+  MasterPromoLock,
+  PromoKitResult,
+  ProjectSourceMetadata,
+  UILanguage,
+} from '../types/subtitle';
 import {
   COVER_ACCENT_HEX,
   type CoverAccentPreset,
@@ -8,11 +13,15 @@ import {
   type ExtractedCoverFrame,
   type VerticalFramingMode,
   buildCoverDownloadFilename,
+  buildThumbnailProxyUrl,
   downloadCoverPng,
   extractVideoFramesAtTimestamps,
   loadImageFromDataUrl,
+  loadProxiedCoverImage,
   renderCoverPhotoCanvas,
 } from '../utils/coverCanvasRenderer';
+
+type CoverSourceMode = 'link' | 'custom' | 'frame';
 
 type FrameSlot = ExtractedCoverFrame & { slot: 'a' | 'b' | 'c' | 'custom' };
 
@@ -23,6 +32,10 @@ interface CoverPhotoStudioProps {
   projectScopeKey: string;
   mediaFile: File | null;
   promoKit: PromoKitResult | null;
+  sourceMetadata?: ProjectSourceMetadata;
+  masterPromoLock?: MasterPromoLock;
+  partNumber?: number;
+  onUpdateSourceMetadata?: (patch: Partial<ProjectSourceMetadata>) => void;
   getPreviewCurrentTime?: () => number;
   onSeekPreview?: (sec: number) => void;
 }
@@ -33,11 +46,22 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
   projectScopeKey,
   mediaFile,
   promoKit,
+  sourceMetadata,
+  masterPromoLock,
+  partNumber,
+  onUpdateSourceMetadata,
   getPreviewCurrentTime,
   onSeekPreview,
 }) => {
   const isMy = uiLanguage === 'my';
   const isVideo = Boolean(mediaFile && mediaFile.type.startsWith('video/'));
+  const hasLinkThumb = Boolean(sourceMetadata?.originalThumbnailUrl?.trim());
+
+  const defaultHeadline =
+    masterPromoLock?.coverHeadline ||
+    promoKit?.viralStyle?.coverHeadline ||
+    promoKit?.coverHeadline ||
+    '';
 
   const [frames, setFrames] = useState<FrameSlot[]>([]);
   const [customFrame, setCustomFrame] = useState<ExtractedCoverFrame | null>(null);
@@ -48,8 +72,16 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
 
   const [aspectRatio, setAspectRatio] = useState<CoverAspectRatio>('16:9');
   const [verticalMode, setVerticalMode] = useState<VerticalFramingMode>('blur-backdrop');
-  const [headline, setHeadline] = useState(promoKit?.coverHeadline || '');
-  const [badgeText, setBadgeText] = useState('');
+  const [coverSourceMode, setCoverSourceMode] = useState<CoverSourceMode>(() =>
+    hasLinkThumb ? 'link' : 'frame'
+  );
+  const [linkImage, setLinkImage] = useState<HTMLImageElement | null>(null);
+  const [linkLoadError, setLinkLoadError] = useState<string | null>(null);
+  const [customLinkImage, setCustomLinkImage] = useState<HTMLImageElement | null>(null);
+  const [headline, setHeadline] = useState(defaultHeadline);
+  const [badgeText, setBadgeText] = useState(
+    partNumber && partNumber >= 1 ? `အပိုင်း ${partNumber}` : ''
+  );
   const [accent, setAccent] = useState<CoverAccentPreset>('gold');
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -69,12 +101,75 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
     setCustomFrame(null);
     setSelectedKey('a');
     setExtractError(null);
-    setHeadline(promoKit?.coverHeadline || '');
-    setBadgeText('');
+    setHeadline(
+      masterPromoLock?.coverHeadline ||
+        promoKit?.viralStyle?.coverHeadline ||
+        promoKit?.coverHeadline ||
+        ''
+    );
+    setBadgeText(partNumber && partNumber >= 1 ? `အပိုင်း ${partNumber}` : '');
+    setCoverSourceMode(hasLinkThumb ? 'link' : 'frame');
+    setLinkImage(null);
+    setCustomLinkImage(null);
+    setLinkLoadError(null);
     setAspectRatio('16:9');
     setVerticalMode('blur-backdrop');
     setAccent('gold');
-  }, [projectScopeKey, mediaScopeKey, promoKit?.generatedAt, promoKit?.coverHeadline]);
+  }, [
+    projectScopeKey,
+    mediaScopeKey,
+    promoKit?.generatedAt,
+    promoKit?.coverHeadline,
+    promoKit?.viralStyle?.coverHeadline,
+    masterPromoLock?.coverHeadline,
+    partNumber,
+    hasLinkThumb,
+  ]);
+
+  useEffect(() => {
+    const thumb = sourceMetadata?.originalThumbnailUrl?.trim();
+    if (!thumb) {
+      setLinkImage(null);
+      return;
+    }
+    let cancelled = false;
+    const proxyUrl = buildThumbnailProxyUrl(thumb, sourceMetadata?.sourceUrl);
+    void loadProxiedCoverImage(proxyUrl)
+      .then((img) => {
+        if (!cancelled) {
+          setLinkImage(img);
+          setLinkLoadError(null);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setLinkImage(null);
+          setLinkLoadError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceMetadata?.originalThumbnailUrl, sourceMetadata?.sourceUrl]);
+
+  useEffect(() => {
+    const custom = sourceMetadata?.customCoverDataUrl?.trim();
+    if (!custom) {
+      setCustomLinkImage(null);
+      return;
+    }
+    let cancelled = false;
+    void loadImageFromDataUrl(custom)
+      .then((img) => {
+        if (!cancelled) setCustomLinkImage(img);
+      })
+      .catch(() => {
+        if (!cancelled) setCustomLinkImage(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceMetadata?.customCoverDataUrl]);
 
   useEffect(() => {
     return () => {
@@ -136,15 +231,30 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
     return found || frames[0] || customFrame;
   }, [customFrame, frames, selectedKey]);
 
+  const resolveCoverSourceImage = useCallback(async (): Promise<HTMLImageElement | null> => {
+    if (coverSourceMode === 'link' && linkImage) return linkImage;
+    if (coverSourceMode === 'custom' && customLinkImage) return customLinkImage;
+    if (coverSourceMode === 'frame' && selectedFrame?.dataUrl) {
+      return loadImageFromDataUrl(selectedFrame.dataUrl);
+    }
+    return null;
+  }, [coverSourceMode, customLinkImage, linkImage, selectedFrame?.dataUrl]);
+
   const updatePreview = useCallback(async () => {
-    if (!selectedFrame?.dataUrl || !previewCanvasRef.current) return;
+    if (!previewCanvasRef.current) return;
     try {
-      const img = await loadImageFromDataUrl(selectedFrame.dataUrl);
+      const img = await resolveCoverSourceImage();
+      if (!img) return;
       const rendered = renderCoverPhotoCanvas({
         sourceImage: img,
         aspectRatio,
         verticalMode: aspectRatio === '9:16' ? verticalMode : undefined,
-        headline: headline.trim() || promoKit?.coverHeadline || projectTitle,
+        headline:
+          headline.trim() ||
+          masterPromoLock?.coverHeadline ||
+          promoKit?.viralStyle?.coverHeadline ||
+          promoKit?.coverHeadline ||
+          projectTitle,
         badgeText,
         accentHex: COVER_ACCENT_HEX[accent],
       });
@@ -164,7 +274,9 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
     headline,
     projectTitle,
     promoKit?.coverHeadline,
-    selectedFrame?.dataUrl,
+    promoKit?.viralStyle?.coverHeadline,
+    masterPromoLock?.coverHeadline,
+    resolveCoverSourceImage,
     verticalMode,
   ]);
 
@@ -214,15 +326,20 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
   }, [getPreviewCurrentTime, isVideo, mediaFile]);
 
   const handleDownload = useCallback(async () => {
-    if (!selectedFrame?.dataUrl) return;
     setIsDownloading(true);
     try {
-      const img = await loadImageFromDataUrl(selectedFrame.dataUrl);
+      const img = await resolveCoverSourceImage();
+      if (!img) return;
       const rendered = renderCoverPhotoCanvas({
         sourceImage: img,
         aspectRatio,
         verticalMode: aspectRatio === '9:16' ? verticalMode : undefined,
-        headline: headline.trim() || promoKit?.coverHeadline || projectTitle,
+        headline:
+          headline.trim() ||
+          masterPromoLock?.coverHeadline ||
+          promoKit?.viralStyle?.coverHeadline ||
+          promoKit?.coverHeadline ||
+          projectTitle,
         badgeText,
         accentHex: COVER_ACCENT_HEX[accent],
       });
@@ -237,22 +354,25 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
     headline,
     projectTitle,
     promoKit?.coverHeadline,
-    selectedFrame?.dataUrl,
+    promoKit?.viralStyle?.coverHeadline,
+    masterPromoLock?.coverHeadline,
+    resolveCoverSourceImage,
     verticalMode,
   ]);
 
-  if (!mediaFile) {
-    return null;
-  }
+  const rawDownloadUrl =
+    sourceMetadata?.originalThumbnailUrl?.trim() && sourceMetadata?.sourceUrl
+      ? buildThumbnailProxyUrl(
+          sourceMetadata.originalThumbnailUrl,
+          sourceMetadata.sourceUrl,
+          true
+        )
+      : sourceMetadata?.originalThumbnailUrl?.trim()
+      ? buildThumbnailProxyUrl(sourceMetadata.originalThumbnailUrl, undefined, true)
+      : '';
 
-  if (!isVideo) {
-    return (
-      <p className="text-[11px] text-slate-400 font-myanmar px-1">
-        {isMy
-          ? 'Cover Photo အတွက် ဗီဒီယိုဖိုင် တပ်ထားရပါမည်။'
-          : 'Attach a video file to use Cover Photo Studio.'}
-      </p>
-    );
+  if (!mediaFile && !hasLinkThumb && !sourceMetadata?.customCoverDataUrl) {
+    return null;
   }
 
   return (
@@ -262,6 +382,46 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
           <ImageIcon className="w-3.5 h-3.5" />
           <span>{isMy ? 'Smart Cover Photo Studio' : 'Smart Cover Photo Studio'}</span>
         </div>
+        <div className="flex flex-wrap gap-1">
+          {hasLinkThumb && (
+            <button
+              type="button"
+              onClick={() => setCoverSourceMode('link')}
+              className={`px-2 py-1 rounded-md text-[10px] border font-myanmar cursor-pointer ${
+                coverSourceMode === 'link'
+                  ? 'bg-indigo-600 text-white border-indigo-500'
+                  : 'bg-slate-900 text-slate-300 border-slate-700'
+              }`}
+            >
+              {isMy ? 'မူရင်း Link Cover' : 'Original link cover'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setCoverSourceMode('custom')}
+            className={`px-2 py-1 rounded-md text-[10px] border font-myanmar cursor-pointer ${
+              coverSourceMode === 'custom'
+                ? 'bg-indigo-600 text-white border-indigo-500'
+                : 'bg-slate-900 text-slate-300 border-slate-700'
+            }`}
+          >
+            {isMy ? 'ကိုယ်တိုင်ပြင်ထားသောပုံ' : 'Custom upload'}
+          </button>
+          {isVideo && (
+            <button
+              type="button"
+              onClick={() => setCoverSourceMode('frame')}
+              className={`px-2 py-1 rounded-md text-[10px] border font-myanmar cursor-pointer ${
+                coverSourceMode === 'frame'
+                  ? 'bg-indigo-600 text-white border-indigo-500'
+                  : 'bg-slate-900 text-slate-300 border-slate-700'
+              }`}
+            >
+              {isMy ? 'Video Frame' : 'Video frame'}
+            </button>
+          )}
+        </div>
+        {isVideo && (
         <div className="flex flex-wrap gap-1.5">
           <button
             type="button"
@@ -286,12 +446,54 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
             <span>{isMy ? 'ဖရိမ်များ ပြန်ထုတ်မည်' : 'Refresh frames'}</span>
           </button>
         </div>
+        )}
       </div>
+
+      {coverSourceMode === 'custom' && (
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-[10px] font-semibold bg-slate-900 border border-slate-700 text-slate-200 cursor-pointer font-myanmar">
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = () => {
+                  const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+                  if (dataUrl) onUpdateSourceMetadata?.({ customCoverDataUrl: dataUrl });
+                };
+                reader.readAsDataURL(file);
+              }}
+            />
+            <span>{isMy ? '.png / .jpg တင်ရန်' : 'Upload image'}</span>
+          </label>
+        </div>
+      )}
+
+      {coverSourceMode === 'link' && hasLinkThumb && (
+        <div className="flex flex-wrap items-center gap-2 text-[10px]">
+          {linkLoadError && (
+            <span className="text-rose-300 font-myanmar">{linkLoadError}</span>
+          )}
+          {rawDownloadUrl && (
+            <a
+              href={rawDownloadUrl}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 border border-slate-700 text-emerald-300 hover:text-emerald-200 font-myanmar"
+            >
+              <Download className="w-3 h-3" />
+              {isMy ? '⬇️ မူရင်းပုံအစိမ်း ဒေါင်းမည်' : 'Download raw cover'}
+            </a>
+          )}
+        </div>
+      )}
 
       {extractError && (
         <p className="text-[10px] text-rose-300 font-myanmar">{extractError}</p>
       )}
 
+      {coverSourceMode === 'frame' && isVideo && (
       <div className="grid grid-cols-4 gap-1.5">
         {allFrames.map((frame) => {
           const key = frame.slot;
@@ -322,6 +524,7 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
           </div>
         )}
       </div>
+      )}
 
       <div className="grid grid-cols-2 gap-2">
         <div>
@@ -433,7 +636,7 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
 
       <button
         type="button"
-        disabled={!selectedFrame?.dataUrl || isDownloading}
+        disabled={isDownloading}
         onClick={() => void handleDownload()}
         className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold disabled:opacity-45 cursor-pointer font-myanmar"
       >

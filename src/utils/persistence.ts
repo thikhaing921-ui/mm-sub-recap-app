@@ -8,8 +8,10 @@ import {
   OverlayStyleConfig,
   PipelineCheckpoint,
   PipelineProgress,
+  MasterPromoLock,
   PromoKitResult,
   ProjectSourceLanguage,
+  ProjectSourceMetadata,
   ProjectSummary,
   SavedProject,
   SeriesProfile,
@@ -58,6 +60,8 @@ export interface PersistedWorkspaceState {
   recapScriptSegments?: RecapSegment[];
   masterAnalysisCache?: MasterAnalysisCache;
   promoKit?: PromoKitResult | null;
+  sourceMetadata?: ProjectSourceMetadata;
+  masterPromoLock?: MasterPromoLock;
   progress: PipelineProgress;
   logs: LogEntry[];
   checkpoint: PipelineCheckpoint;
@@ -159,6 +163,12 @@ export function normalizeWorkspacePayload(
           return cleanPromo ? { promoKit: cleanPromo } : { promoKit: undefined };
         })()
       : { promoKit: undefined }),
+    ...(sanitizeSourceMetadata(state.sourceMetadata)
+      ? { sourceMetadata: sanitizeSourceMetadata(state.sourceMetadata) }
+      : {}),
+    ...(sanitizeMasterPromoLock(state.masterPromoLock)
+      ? { masterPromoLock: sanitizeMasterPromoLock(state.masterPromoLock) }
+      : {}),
     logs: trimmedLogs,
   };
 }
@@ -938,6 +948,12 @@ export function createNewProject(
           promoKit: partialSnapshot.promoKit,
         }
       : {}),
+    ...(sanitizeSourceMetadata(partialSnapshot?.sourceMetadata)
+      ? { sourceMetadata: sanitizeSourceMetadata(partialSnapshot?.sourceMetadata) }
+      : {}),
+    ...(sanitizeMasterPromoLock(partialSnapshot?.masterPromoLock)
+      ? { masterPromoLock: sanitizeMasterPromoLock(partialSnapshot?.masterPromoLock) }
+      : {}),
   };
 }
 
@@ -1112,6 +1128,56 @@ function clampPromoTimestamp(sec: number, durationSec: number): number {
   return Math.min(maxSec, Math.max(minSec, Math.round(sec * 10) / 10));
 }
 
+const MAX_SOURCE_METADATA_TEXT = 8000;
+const MAX_CUSTOM_COVER_DATA_URL_CHARS = 4 * 1024 * 1024;
+
+export function sanitizeSourceMetadata(
+  raw: unknown,
+  existingCustomCover?: string
+): ProjectSourceMetadata | undefined {
+  if (!raw || typeof raw !== 'object') {
+    const custom = (existingCustomCover || '').trim();
+    return custom ? { customCoverDataUrl: custom.slice(0, MAX_CUSTOM_COVER_DATA_URL_CHARS) } : undefined;
+  }
+  const o = raw as Record<string, unknown>;
+  const sourceUrl = String(o.sourceUrl ?? '').trim().slice(0, 2048);
+  const originalTitle = String(o.originalTitle ?? '').trim().slice(0, 512);
+  const originalDescription = String(o.originalDescription ?? '')
+    .trim()
+    .slice(0, MAX_SOURCE_METADATA_TEXT);
+  const originalThumbnailUrl = String(o.originalThumbnailUrl ?? '').trim().slice(0, 2048);
+  let customCoverDataUrl = String(o.customCoverDataUrl ?? existingCustomCover ?? '').trim();
+  if (customCoverDataUrl.length > MAX_CUSTOM_COVER_DATA_URL_CHARS) {
+    customCoverDataUrl = '';
+  }
+  const merged: ProjectSourceMetadata = {
+    ...(sourceUrl ? { sourceUrl } : {}),
+    ...(originalTitle ? { originalTitle } : {}),
+    ...(originalDescription ? { originalDescription } : {}),
+    ...(originalThumbnailUrl ? { originalThumbnailUrl } : {}),
+    ...(customCoverDataUrl ? { customCoverDataUrl } : {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+export function sanitizeMasterPromoLock(raw: unknown): MasterPromoLock | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const masterBurmeseTitle = String(o.masterBurmeseTitle ?? o.master_burmese_title ?? '').trim().slice(0, 200);
+  const coverHeadline = String(o.coverHeadline ?? o.cover_headline ?? '').trim().slice(0, 120);
+  if (!masterBurmeseTitle && !coverHeadline) return undefined;
+  const directTranslatedTitle = String(o.directTranslatedTitle ?? '').trim().slice(0, 300);
+  const directTranslatedDescription = String(o.directTranslatedDescription ?? '')
+    .trim()
+    .slice(0, 2000);
+  return {
+    masterBurmeseTitle: masterBurmeseTitle || coverHeadline || 'ဇာတ်လမ်း',
+    coverHeadline: coverHeadline || masterBurmeseTitle || 'မင်းမကျမှန်မယ်နဲ့',
+    ...(directTranslatedTitle ? { directTranslatedTitle } : {}),
+    ...(directTranslatedDescription ? { directTranslatedDescription } : {}),
+  };
+}
+
 function defaultPromoCoverTimestamps(durationSec: number): number[] {
   const d = Math.max(3, durationSec);
   const t1 = clampPromoTimestamp(d * 0.35, d);
@@ -1182,22 +1248,71 @@ export function sanitizePromoKitResult(
   const sourceMode: 'subtitle' | 'recap' =
     sourceRaw === 'recap' || sourceRaw === 'subtitle' ? sourceRaw : fallbackSourceMode;
 
-  if (!facebookSynopsis && !tiktokCaption && hookTitles.every((h) => h.includes('အပိုင်း'))) {
+  const directRaw = (o.directTranslation ?? o.direct_translation) as Record<string, unknown> | undefined;
+  const directTranslation =
+    directRaw && typeof directRaw === 'object'
+      ? {
+          title: String(directRaw.title ?? '').trim().slice(0, 300),
+          description: String(directRaw.description ?? '').trim().slice(0, 2000),
+        }
+      : undefined;
+
+  const viralRaw = (o.viralStyle ?? o.viral_style) as Record<string, unknown> | undefined;
+  let viralStyle: PromoKitResult['viralStyle'] | undefined;
+  if (viralRaw && typeof viralRaw === 'object') {
+    const vHashtags = (Array.isArray(viralRaw.hashtags) ? viralRaw.hashtags : hashtags)
+      .map((t) => {
+        const tag = String(t ?? '').trim();
+        if (!tag) return '';
+        return tag.startsWith('#') ? tag : `#${tag}`;
+      })
+      .filter(Boolean)
+      .slice(0, 8);
+    viralStyle = {
+      masterTitle: String(viralRaw.masterTitle ?? viralRaw.master_title ?? hookTitles[0] ?? '').trim().slice(0, 200),
+      coverHeadline: String(viralRaw.coverHeadline ?? viralRaw.cover_headline ?? coverHeadline).trim().slice(0, 120),
+      partTitle: String(viralRaw.partTitle ?? viralRaw.part_title ?? hookTitles[0] ?? '').trim().slice(0, 240),
+      facebookPost: String(viralRaw.facebookPost ?? viralRaw.facebook_post ?? facebookSynopsis).trim(),
+      tiktokCaption: String(viralRaw.tiktokCaption ?? viralRaw.tiktok_caption ?? tiktokCaption).trim(),
+      hashtags: vHashtags.length > 0 ? vHashtags : hashtags,
+    };
+  }
+
+  if (
+    !facebookSynopsis &&
+    !tiktokCaption &&
+    hookTitles.every((h) => h.includes('အပိုင်း')) &&
+    !directTranslation?.title &&
+    !viralStyle?.masterTitle
+  ) {
     return null;
   }
 
+  const syncedCoverHeadline = viralStyle?.coverHeadline || coverHeadline;
+  const syncedFacebook = viralStyle?.facebookPost || facebookSynopsis;
+  const syncedTiktok = viralStyle?.tiktokCaption || tiktokCaption;
+  const syncedHashtags = viralStyle?.hashtags?.length ? viralStyle.hashtags : hashtags;
+  const syncedHooks = viralStyle?.partTitle
+    ? [viralStyle.partTitle, ...hookTitles.slice(0, 2)]
+    : hookTitles;
+
   return {
-    hookTitles,
-    coverHeadline,
-    facebookSynopsis: facebookSynopsis || 'ဒီဇာတ်လမ်းရဲ့ အစပိုင်းကို မရေးချင်ပေမဲ့ နောက်ဆက်တွဲက တကယ်ကို မဲထိုးစရာပါ…',
-    tiktokCaption: tiktokCaption || 'ဒီဇာတ်က ဒီလောက်တောင် ပြင်းထန်လို့လား? 🔥\nလက်မခါးရင်မှ မကြည့်နဲ့နော်။',
-    hashtags,
+    hookTitles: syncedHooks.slice(0, 3),
+    coverHeadline: syncedCoverHeadline,
+    facebookSynopsis:
+      syncedFacebook || 'ဒီဇာတ်လမ်းရဲ့ အစပိုင်းကို မရေးချင်ပေမဲ့ နောက်ဆက်တွဲက တကယ်ကို မဲထိုးစရာပါ…',
+    tiktokCaption: syncedTiktok || 'ဒီဇာတ်က ဒီလောက်တောင် ပြင်းထန်လို့လား? 🔥\nလက်မခါးရင်မှ မကြည့်နဲ့နော်။',
+    hashtags: syncedHashtags,
     bestCoverTimestampsSec,
     generatedAt:
       typeof o.generatedAt === 'number' && Number.isFinite(o.generatedAt)
         ? o.generatedAt
         : Date.now(),
     sourceMode,
+    ...(directTranslation?.title || directTranslation?.description
+      ? { directTranslation }
+      : {}),
+    ...(viralStyle?.masterTitle || viralStyle?.coverHeadline ? { viralStyle } : {}),
   };
 }
 
@@ -1267,6 +1382,8 @@ export function buildMmprojPayload(
       ? { masterAnalysisCache: cleanMasterAnalysisCache }
       : { masterAnalysisCache: undefined }),
     ...(project.promoKit ? { promoKit: project.promoKit } : { promoKit: undefined }),
+    ...(project.sourceMetadata ? { sourceMetadata: project.sourceMetadata } : {}),
+    ...(project.masterPromoLock ? { masterPromoLock: project.masterPromoLock } : {}),
     segmentCount: cleanSegments.length,
     updatedAt: Date.now(),
   };

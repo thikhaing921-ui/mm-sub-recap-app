@@ -134,6 +134,11 @@ export default function App() {
     isGeneratingPromoKit,
     canGeneratePromoKit,
     handleGeneratePromoKit,
+    sourceMetadata,
+    masterPromoLock,
+    applySourceMetadataFromInspect,
+    updateSourceMetadata,
+    updateMasterPromoLock,
   } = useWorkspacePersistence();
 
   const {
@@ -649,6 +654,7 @@ export default function App() {
           bilibiliSessdata,
           cookiesFromBrowser
         );
+        await applySourceMetadataFromInspect(url, inspect);
         if (inspect.duration > AUTO_PART_MODE_THRESHOLD_SEC) {
           setBaseFileName(
             inspect.title.replace(/\.[^/.]+$/, '').trim() || 'remote_episode'
@@ -1333,6 +1339,9 @@ export default function App() {
                   onAttachPreviewMediaFile={handleAttachOriginalPreviewMediaFile}
                   onImportSrtFile={handleImportSrtFile}
                   onFetchFromUrl={handleFetchOriginalFromUrl}
+                  onUrlInspected={(url, info) =>
+                    void applySourceMetadataFromInspect(url, info)
+                  }
                   onStartFullPipeline={handleStartFullPipeline}
                   onResumePipeline={handleResumePipeline}
                   onPausePipeline={handlePausePipeline}
@@ -1615,14 +1624,40 @@ export default function App() {
         onGeneratePromoKit={() =>
           void handleGeneratePromoKit({
             preferRecap: previewSourceMode === 'recap',
+            partNumber:
+              activePreviewPartNumber && activePreviewPartNumber > 0
+                ? activePreviewPartNumber
+                : episodeSession?.parts.length === 1
+                ? 1
+                : undefined,
+            totalParts: episodeSession?.parts.length,
           })
         }
         onRegeneratePromoKit={() =>
           void handleGeneratePromoKit({
             preferRecap: previewSourceMode === 'recap',
             regenerate: true,
+            partNumber:
+              activePreviewPartNumber && activePreviewPartNumber > 0
+                ? activePreviewPartNumber
+                : episodeSession?.parts.length === 1
+                ? 1
+                : undefined,
+            totalParts: episodeSession?.parts.length,
           })
         }
+        sourceMetadata={sourceMetadata}
+        masterPromoLock={masterPromoLock}
+        partNumber={
+          activePreviewPartNumber && activePreviewPartNumber > 0
+            ? activePreviewPartNumber
+            : episodeSession?.parts.length === 1
+            ? 1
+            : undefined
+        }
+        totalParts={episodeSession?.parts.length}
+        onUpdateMasterPromoLock={(patch) => void updateMasterPromoLock(patch)}
+        onUpdateSourceMetadata={(patch) => void updateSourceMetadata(patch)}
         projectTitle={activeProjectName}
         projectScopeKey={activeProjectId}
         getPreviewCurrentTime={() => editorActionsRef.current?.getCurrentPlaybackTime?.() ?? 0}

@@ -101,6 +101,7 @@ interface PipelinePanelProps {
     bilibiliSessdata: string,
     cookiesFromBrowser?: BrowserCookieSource
   ) => Promise<void>;
+  onUrlInspected?: (url: string, info: UrlInspectResult) => void;
   onStartFullPipeline: () => void;
   onResumePipeline: () => void;
   onPausePipeline: () => void;
@@ -159,6 +160,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
   onAttachPreviewMediaFile,
   onImportSrtFile,
   onFetchFromUrl,
+  onUrlInspected,
   onStartFullPipeline,
   onResumePipeline,
   onPausePipeline,
@@ -347,6 +349,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
         'none'
       );
       setInspectedInfo(info);
+      onUrlInspected?.(cleanUrl, info);
       if (info.requiresHybridDeviceIp) {
         setShowLinkTools(true);
         setLinkToolsTab('hybrid');

@@ -18,6 +18,9 @@ export interface UrlInspectResult {
   availableSubtitles: UrlInspectSubtitleTrack[];
   youtubeVideoId?: string;
   requiresHybridDeviceIp?: boolean;
+  originalTitle?: string;
+  originalDescription?: string;
+  originalThumbnailUrl?: string;
 }
 
 export interface YouTubeBrowserMeta {
@@ -303,12 +306,15 @@ export async function inspectRemoteVideoUrl(
   return {
     title: data.title || 'Remote Video',
     duration: data.duration || 0,
-    thumbnail: data.thumbnail || '',
+    thumbnail: data.thumbnail || data.originalThumbnailUrl || '',
     extractor: data.extractor || 'yt-dlp',
     isDirectMedia: Boolean(data.isDirectMedia),
     availableSubtitles: Array.isArray(data.availableSubtitles) ? data.availableSubtitles : [],
     youtubeVideoId: data.youtubeVideoId,
     requiresHybridDeviceIp: Boolean(data.requiresHybridDeviceIp),
+    originalTitle: data.originalTitle || data.title,
+    originalDescription: data.originalDescription || '',
+    originalThumbnailUrl: data.originalThumbnailUrl || data.thumbnail || '',
   };
 }
 

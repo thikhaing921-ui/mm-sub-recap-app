@@ -14,10 +14,12 @@ import {
 } from 'lucide-react';
 import {
   LogLevel,
+  MasterPromoLock,
   OverlayDisplayMode,
   OverlayStyleConfig,
   PreviewSourceMode,
   PromoKitResult,
+  ProjectSourceMetadata,
   SrtStylingConfig,
   SubtitleSegment,
   TargetLanguageMode,
@@ -76,6 +78,12 @@ interface ExportModalProps {
   projectScopeKey?: string;
   getPreviewCurrentTime?: () => number;
   onSeekPreview?: (sec: number) => void;
+  sourceMetadata?: ProjectSourceMetadata;
+  masterPromoLock?: MasterPromoLock;
+  partNumber?: number;
+  totalParts?: number;
+  onUpdateMasterPromoLock?: (patch: Partial<MasterPromoLock>) => void;
+  onUpdateSourceMetadata?: (patch: Partial<ProjectSourceMetadata>) => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -120,6 +128,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   projectScopeKey = '',
   getPreviewCurrentTime,
   onSeekPreview,
+  sourceMetadata,
+  masterPromoLock,
+  partNumber,
+  totalParts,
+  onUpdateMasterPromoLock,
+  onUpdateSourceMetadata,
 }) => {
   const isMy = uiLanguage === 'my';
   const [activeTab, setActiveTab] = useState<ExportModalTab>(initialTab);
@@ -447,6 +461,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   projectScopeKey={projectScopeKey}
                   getPreviewCurrentTime={getPreviewCurrentTime}
                   onSeekPreview={onSeekPreview}
+                  sourceMetadata={sourceMetadata}
+                  masterPromoLock={masterPromoLock}
+                  partNumber={partNumber}
+                  totalParts={totalParts}
+                  onUpdateMasterPromoLock={onUpdateMasterPromoLock}
+                  onUpdateSourceMetadata={onUpdateSourceMetadata}
                 />
               )}
 

@@ -1,6 +1,11 @@
 import React, { useCallback, useState } from 'react';
 import { Check, Copy, Loader2, Sparkles, Clock } from 'lucide-react';
-import type { PromoKitResult, UILanguage } from '../types/subtitle';
+import type {
+  MasterPromoLock,
+  PromoKitResult,
+  ProjectSourceMetadata,
+  UILanguage,
+} from '../types/subtitle';
 import { CoverPhotoStudio } from './CoverPhotoStudio';
 
 function formatPromoTimestamp(sec: number): string {
@@ -22,6 +27,12 @@ interface PromoKitPanelProps {
   projectScopeKey?: string;
   getPreviewCurrentTime?: () => number;
   onSeekPreview?: (sec: number) => void;
+  sourceMetadata?: ProjectSourceMetadata;
+  masterPromoLock?: MasterPromoLock;
+  partNumber?: number;
+  totalParts?: number;
+  onUpdateMasterPromoLock?: (patch: Partial<MasterPromoLock>) => void;
+  onUpdateSourceMetadata?: (patch: Partial<ProjectSourceMetadata>) => void;
 }
 
 function CopyRow(props: {
@@ -92,6 +103,12 @@ export const PromoKitPanel: React.FC<PromoKitPanelProps> = ({
   projectScopeKey = '',
   getPreviewCurrentTime,
   onSeekPreview,
+  sourceMetadata,
+  masterPromoLock,
+  partNumber,
+  totalParts,
+  onUpdateMasterPromoLock,
+  onUpdateSourceMetadata,
 }) => {
   const isMy = uiLanguage === 'my';
   const fbWithTags =
@@ -131,8 +148,92 @@ export const PromoKitPanel: React.FC<PromoKitPanelProps> = ({
         </p>
       )}
 
+      {(masterPromoLock?.masterBurmeseTitle || masterPromoLock?.coverHeadline) && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-2.5 py-2 space-y-2">
+          <p className="text-[10px] text-emerald-300 font-myanmar font-semibold">
+            Master ခေါင်းစဉ် Lock ထားသည် (အပိုင်းအားလုံး တူညီမည်)
+          </p>
+          <input
+            type="text"
+            value={masterPromoLock?.masterBurmeseTitle || ''}
+            onChange={(e) =>
+              onUpdateMasterPromoLock?.({ masterBurmeseTitle: e.target.value })
+            }
+            placeholder={isMy ? 'Master ခေါင်းစဉ်' : 'Master title'}
+            className="w-full text-xs px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100 font-myanmar"
+          />
+          <input
+            type="text"
+            value={masterPromoLock?.coverHeadline || ''}
+            onChange={(e) => onUpdateMasterPromoLock?.({ coverHeadline: e.target.value })}
+            placeholder={isMy ? 'Cover Headline' : 'Cover headline'}
+            className="w-full text-xs px-2 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-100 font-myanmar"
+          />
+        </div>
+      )}
+
       {promoKit && (
         <div className="space-y-2 pt-1 border-t border-slate-800/80">
+          {promoKit.directTranslation && (
+            <>
+              <p className="text-[10px] font-semibold text-sky-300 font-myanmar uppercase tracking-wide">
+                {isMy ? 'Direct Translation' : 'Direct Translation'}
+              </p>
+              <CopyRow
+                label={isMy ? 'ဘာသာပြန် ခေါင်းစဉ်' : 'Translated title'}
+                text={promoKit.directTranslation.title}
+                isMy={isMy}
+              />
+              <CopyRow
+                label={isMy ? 'ဘာသာပြန် ဖော်ပြချက်' : 'Translated description'}
+                text={promoKit.directTranslation.description}
+                isMy={isMy}
+                multiline
+              />
+            </>
+          )}
+          {promoKit.viralStyle && (
+            <>
+              <p className="text-[10px] font-semibold text-fuchsia-300 font-myanmar uppercase tracking-wide">
+                {isMy ? 'Viral Recap / Social' : 'Viral Recap / Social'}
+              </p>
+              <CopyRow
+                label={isMy ? 'Master Title' : 'Master title'}
+                text={promoKit.viralStyle.masterTitle}
+                isMy={isMy}
+              />
+              <CopyRow
+                label={isMy ? 'Cover Headline' : 'Cover headline'}
+                text={promoKit.viralStyle.coverHeadline}
+                isMy={isMy}
+              />
+              <CopyRow
+                label={
+                  totalParts && totalParts > 1
+                    ? isMy
+                      ? `Part Title (${partNumber}/${totalParts})`
+                      : `Part title (${partNumber}/${totalParts})`
+                    : isMy
+                    ? 'Part Title'
+                    : 'Part title'
+                }
+                text={promoKit.viralStyle.partTitle}
+                isMy={isMy}
+              />
+              <CopyRow
+                label={isMy ? 'Facebook Post' : 'Facebook post'}
+                text={`${promoKit.viralStyle.facebookPost}\n\n${promoKit.viralStyle.hashtags.join(' ')}`}
+                isMy={isMy}
+                multiline
+              />
+              <CopyRow
+                label={isMy ? 'TikTok Caption' : 'TikTok caption'}
+                text={promoKit.viralStyle.tiktokCaption}
+                isMy={isMy}
+                multiline
+              />
+            </>
+          )}
           {promoKit.hookTitles.map((title, idx) => (
             <CopyRow
               key={`hook-${idx}`}
@@ -178,7 +279,7 @@ export const PromoKitPanel: React.FC<PromoKitPanelProps> = ({
         </div>
       )}
 
-      {mediaFile && (
+      {(mediaFile || sourceMetadata?.originalThumbnailUrl || sourceMetadata?.customCoverDataUrl) && (
         <CoverPhotoStudio
           key={projectScopeKey || projectTitle}
           uiLanguage={uiLanguage}
@@ -186,6 +287,10 @@ export const PromoKitPanel: React.FC<PromoKitPanelProps> = ({
           projectScopeKey={projectScopeKey || projectTitle}
           mediaFile={mediaFile}
           promoKit={promoKit}
+          sourceMetadata={sourceMetadata}
+          masterPromoLock={masterPromoLock}
+          partNumber={partNumber}
+          onUpdateSourceMetadata={onUpdateSourceMetadata}
           getPreviewCurrentTime={getPreviewCurrentTime}
           onSeekPreview={onSeekPreview}
         />
