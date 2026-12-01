@@ -995,12 +995,25 @@ export async function streamExtractOnScreenDialogueFromVideo(
     }
   };
 
+  let onProducerAbortCleanup: (() => void) | undefined;
+  const abortableProducerPromise = new Promise<void>((resolve, reject) => {
+    if (combinedSignal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => resolve();
+    combinedSignal.addEventListener('abort', onAbort, { once: true });
+    onProducerAbortCleanup = () => combinedSignal.removeEventListener('abort', onAbort);
+    producerPromise.then(resolve, reject);
+  });
+
   try {
     await Promise.all([
-      producerPromise,
+      abortableProducerPromise,
       ...Array.from({ length: targetConcurrency }, () => runConsumerWorker()),
     ]);
   } finally {
+    onProducerAbortCleanup?.();
     if (externalSignal) {
       externalSignal.removeEventListener('abort', onExternalAbort);
     }

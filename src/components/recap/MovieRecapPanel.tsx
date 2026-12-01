@@ -382,7 +382,7 @@ export const MovieRecapPanel: React.FC<MovieRecapPanelProps> = ({
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
 
   // 1-Pass Channel Branding (Logo Image, Channel Handle, 9:16 TikTok/Reels Title Template)
-  const [showBrandingPanel, setShowBrandingPanel] = useState<boolean>(false);
+  const [showBrandingPanel, setShowBrandingPanel] = useState<boolean>(true);
   const [aspectTemplate, setAspectTemplate] = useState<RecapAspectTemplate>(
     () => initialSaved?.aspectTemplate ?? 'original'
   );
@@ -2013,12 +2013,18 @@ export const MovieRecapPanel: React.FC<MovieRecapPanelProps> = ({
                 </span>
               </span>
               <span className="inline-flex items-center gap-1.5 shrink-0">
-                {(logoFile ||
-                  channelHandle.trim() ||
-                  aspectTemplate === 'tiktok_9_16' ||
-                  topTitleText.trim()) && (
+                {logoFile ||
+                channelHandle.trim() ||
+                aspectTemplate === 'tiktok_9_16' ||
+                topTitleText.trim() ? (
                   <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-[9px] font-mono text-sky-200">
-                    Active
+                    {[logoFile ? 'Logo ✓' : null, channelHandle.trim() ? '@Name ✓' : null]
+                      .filter(Boolean)
+                      .join(' · ') || 'Active'}
+                  </span>
+                ) : (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800/80 border border-slate-700 text-[9px] text-slate-300 font-myanmar">
+                    {isMy ? 'Logo / Channel Name' : 'Logo & Channel'}
                   </span>
                 )}
                 {showBrandingPanel ? (

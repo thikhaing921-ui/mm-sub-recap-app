@@ -2153,18 +2153,13 @@ async function runVisionProviderTier(params: {
         continue;
       }
 
+      // Zero-Stall Vision Cascade: if this key needs RPM spacing, skip to the next healthy key/model/tier
+      // instead of blocking 5-15s before trying Gemini Lite or Groq Vision.
       const rpmWaitMs = getClientKeyRpmWaitMs(provider, apiKey, candidateModel);
       if (rpmWaitMs > 0) {
-        await waitWithRpmCountdown({
-          waitMs: rpmWaitMs,
-          label,
-          providerLabel: `${provName} Vision Key #${keyIdx + 1} (${candidateModel})`,
-          progressPercent,
-          onLog,
-          onProgress,
-          shouldAbort,
-          signal,
-        });
+        releaseKeyModelLease(provider, apiKey, candidateModel);
+        rateLimitedKeyIndices.add(keyIdx);
+        continue;
       }
 
       recordClientKeyCall(provider, apiKey, candidateModel);
@@ -2343,7 +2338,6 @@ async function runVisionProviderTier(params: {
           detail: errMsg,
         });
         markRouterKeyCooldown(provider, apiKey, 20_000, candidateModel);
-        await abortableSleep(SERVER_503_BACKOFF_MS, shouldAbort, signal);
         continue;
       } else if (isTrueRateLimit) {
         sawQuotaExhausted = true;
@@ -2396,46 +2390,12 @@ async function runVisionProviderTier(params: {
       break visionModelLoop;
     }
 
-    if (
-      everyKeyTerminalOnModel(
-        provider,
-        keys,
-        candidateModel,
-        modelSweepDeps.isRouterDeadKey,
-        deadIndices
-      )
-    ) {
-      mIdx++;
-      continue visionModelLoop;
-    }
-
-    const waitPlan = computeEarliestRunnableWaitMs(
-      provider,
-      keys,
-      candidateModel,
-      modelSweepDeps,
-      deadIndices
-    );
-    if (waitPlan.hasCandidate && waitPlan.minWaitMs <= 120_000) {
-      if (waitPlan.minWaitMs > 0) {
-        await waitWithRpmCountdown({
-          waitMs: waitPlan.minWaitMs + 300,
-          label,
-          providerLabel: `${provName} ${candidateModel} (RPM slot)`,
-          progressPercent,
-          onLog,
-          onProgress,
-          shouldAbort,
-          signal,
-        });
-      }
-      continue visionModelLoop;
-    }
-
+    // Zero-Stall Cascade: allow at most 1 key sweep per Vision model.
+    // Immediately advance mIdx++ to the next model / Groq Vision tier instead of looping forever.
     mIdx++;
     if (mIdx < models.length) {
       onLog?.(
-        `[${provName} Vision Pool] Model ${candidateModel} RPD/dead — switching to ${models[mIdx]}...`,
+        `[${provName} Vision Pool] Sweep finished on ${candidateModel} without a usable slot — cascading immediately to ${models[mIdx]}...`,
         'warn'
       );
       await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
@@ -2747,8 +2707,13 @@ export async function executeGeneralTextTask(params: {
   message: string;
   history?: Array<{ role: 'user' | 'model'; text: string }>;
   geminiModel?: GeminiModelOption;
+  geminiModelChain?: string[];
+  groqModelChain?: string[];
   preferGeminiFirst?: boolean;
   temperature?: number;
+  timeoutMs?: number;
+  responseFormat?: 'json_object' | 'text';
+  maxTokens?: number;
   label: string;
   onLog?: (message: string, level?: LogLevel) => void;
   onProgress?: (percent: number, subText: string) => void;
@@ -2765,14 +2730,28 @@ export async function executeGeneralTextTask(params: {
     message,
     history = [],
     geminiModel = GEMINI_GENERAL_TEXT_MODELS[0],
+    geminiModelChain,
+    groqModelChain,
     preferGeminiFirst = false,
     temperature = 0.35,
+    timeoutMs,
+    responseFormat,
+    maxTokens,
     label,
     onLog,
     onProgress,
     shouldAbort,
     signal,
   } = params;
+
+  const effectiveServerTimeoutMs =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
+      ? Math.max(5000, Math.min(95_000, Math.round(timeoutMs)))
+      : SERVER_AI_TIMEOUT_MS;
+  const effectiveClientTimeoutMs = Math.max(
+    CLIENT_AI_TIMEOUT_MS,
+    effectiveServerTimeoutMs + 10_000
+  );
 
   const estInputTokens =
     estimateTextTokens(systemInstruction) +
@@ -2798,7 +2777,13 @@ export async function executeGeneralTextTask(params: {
     providerOrder,
     getModelsForProvider: (provider) => {
       if (provider === 'gemini') {
+        if (Array.isArray(geminiModelChain) && geminiModelChain.length > 0) {
+          return Array.from(new Set(geminiModelChain));
+        }
         return Array.from(new Set([geminiModel, ...GEMINI_GENERAL_TEXT_MODELS])).slice(0, 3);
+      }
+      if (Array.isArray(groqModelChain) && groqModelChain.length > 0) {
+        return Array.from(new Set(groqModelChain));
       }
       return [...GROQ_TEXT_MODELS];
     },
@@ -2816,16 +2801,21 @@ export async function executeGeneralTextTask(params: {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               model: activeGeminiModel,
+              modelChain: [activeGeminiModel],
               systemInstruction,
               history,
               message,
               geminiApiKey: apiKey,
               pinnedApiKey: apiKey,
-              timeoutMs: SERVER_AI_TIMEOUT_MS,
+              timeoutMs: effectiveServerTimeoutMs,
               maxModelAttempts: 1,
+              ...(responseFormat ? { responseFormat } : {}),
+              ...(typeof maxTokens === 'number' && maxTokens > 0
+                ? { maxOutputTokens: maxTokens }
+                : {}),
             }),
           },
-          CLIENT_AI_TIMEOUT_MS,
+          effectiveClientTimeoutMs,
           shouldAbort,
           signal
         );
@@ -2923,14 +2913,16 @@ export async function executeGeneralTextTask(params: {
             mode: 'text',
             models: [activeModel],
             strictModels: true,
+            ...(responseFormat ? { responseFormat } : {}),
             temperature,
-            timeoutMs: SERVER_AI_TIMEOUT_MS,
+            ...(typeof maxTokens === 'number' && maxTokens > 0 ? { maxTokens } : {}),
+            timeoutMs: effectiveServerTimeoutMs,
             maxModelAttempts: 1,
             pinnedApiKey: apiKey,
             groqApiKey: apiKey,
           }),
         },
-        CLIENT_AI_TIMEOUT_MS,
+        effectiveClientTimeoutMs,
         shouldAbort,
         signal
       );

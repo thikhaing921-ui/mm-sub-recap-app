@@ -367,13 +367,21 @@ export async function extractVisionFramesViaNativeFfmpeg(
     startAfterSec?: number;
     maxWidth?: number;
     maxFrames?: number;
+    signal?: AbortSignal;
     onProgress?: (percent: number) => void;
     onLog?: (msg: string, level?: LogLevel) => void;
   }
 ): Promise<NativeVisionExtractedFrame[]> {
+  if (options?.signal?.aborted) {
+    throw new Error('PIPELINE_PAUSED_BY_USER');
+  }
+
   const caps = await checkNativeMediaCapabilities();
   if (!caps.available || !caps.hasNativeFfmpeg) {
     return [];
+  }
+  if (options?.signal?.aborted) {
+    throw new Error('PIPELINE_PAUSED_BY_USER');
   }
 
   options?.onLog?.(
@@ -384,19 +392,31 @@ export async function extractVisionFramesViaNativeFfmpeg(
   const upload = await uploadFileInChunksToMediaServer(file, (pct) => {
     options?.onProgress?.(Math.max(5, Math.min(55, Math.round(pct * 0.55))));
   });
+  if (options?.signal?.aborted) {
+    throw new Error('PIPELINE_PAUSED_BY_USER');
+  }
 
   const visionUrl = resolveMediaApiUrl('', '/api/media/extract-vision-frames');
-  const res = await fetch(visionUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      uploadId: upload.uploadId,
-      intervalSec: options?.intervalSec ?? 1.75,
-      startAfterSec: options?.startAfterSec ?? 0,
-      maxWidth: options?.maxWidth ?? 960,
-      maxFrames: options?.maxFrames ?? 180,
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(visionUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: options?.signal,
+      body: JSON.stringify({
+        uploadId: upload.uploadId,
+        intervalSec: options?.intervalSec ?? 1.75,
+        startAfterSec: options?.startAfterSec ?? 0,
+        maxWidth: options?.maxWidth ?? 960,
+        maxFrames: options?.maxFrames ?? 180,
+      }),
+    });
+  } catch (err) {
+    if (options?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      throw new Error('PIPELINE_PAUSED_BY_USER');
+    }
+    throw err;
+  }
 
   const json = await parseApiJsonResponse<{
     ok?: boolean;

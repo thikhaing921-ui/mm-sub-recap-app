@@ -101,16 +101,14 @@ function heuristicPromoKit(params: {
   const base = sanitizePromoKitResult(
     {
       hookTitles: [
-        `${params.projectName} — ဘာဖြစ်လို့လဲ ဆိုတာ မင်းမသိဘူးဆိုရင်…`,
-        `ဒီဇာတ်လမ်းရဲ့ နောက်ဆုံးမှာ ဖြစ်တာက… မထင်မှတ်ထားစေနဲ့`,
-        `ယနေ့ည ညဖက် ကြည့်ချင်စရာ — ${params.projectName}`,
+        `${params.projectName} — အဓိကဇာတ်ရှိန်အမြင့်ဆုံး အပိုင်း`,
+        `${params.projectName} — မထင်မှတ်ထားတဲ့ အလှည့်အပြောင်း`,
+        `${params.projectName} (ဇာတ်လမ်းအကျဉ်းချုပ်)`,
       ],
-      coverHeadline: 'မင်းမကျမှန်မယ်နဲ့',
-      facebookSynopsis:
-        `${params.projectName} မှာ အရေးအကြီးဆုံး အချက်တစ်ခုဟောင်း ပြောပြရမယ်ဆိုရင်… ဒါပေမဲ့ အကုန်ပြလို့မရဘူး။ နောက်ဆုံးမှာ ဖြစ်သေးတဲ့ အံ့အားသင့်စရာကို ကြည့်ပြီးမှ ပြောပါဦး။`,
-      tiktokCaption:
-        'ဒီဇာတ်က ဒီလောက်တောင် ပြင်းထန်လို့လား? 🔥\nလက်မခါးရင်မှ မကြည့်နဲ့နော်။',
-      hashtags: ['#MovieRecap', '#မြန်မာ', '#Drama', '#MustWatch', '#Cliffhanger'],
+      coverHeadline: `${params.projectName} — အထူးဇာတ်လမ်း`,
+      facebookSynopsis: `${params.projectName} ၏ အဓိကဇာတ်ကွက်များကို အတိုချုံး ကြည့်ရှုခံစားနိုင်ပါသည်။`,
+      tiktokCaption: `${params.projectName} — အပိုင်းသစ် ကြည့်ရှုလိုက်ပါ။`,
+      hashtags: ['#MovieRecap', '#DonghuaRecap', '#MyanmarRecap', '#မြန်မာစာတန်းထိုး'],
       bestCoverTimestampsSec:
         params.sceneHints.length >= 3
           ? params.sceneHints.slice(0, 3)
@@ -187,25 +185,28 @@ export async function generatePromoKit(params: {
   const originalDescription = sourceMetadata?.originalDescription?.trim() || '';
 
   const systemInstruction = [
-    'You are an expert Myanmar YouTube/Facebook promo copywriter for movie & drama recap channels.',
-    'Write natural spoken Burmese (Phase 5D transcreation tone) — NOT stiff translationese.',
+    'You are an elite Myanmar YouTube, Facebook & TikTok movie/donghua recap copywriter.',
+    'STYLE MANDATE — NATURAL SPOKEN BURMESE ONLY: Write vivid, idiomatic spoken Burmese (စကားပြော) that real Myanmar movie-recap narrators and viewers use. NEVER use stiff textbook/literary grammar (`သည်`, `၏`, `၌`, `၎င်း`, `မည်`, `ပြုလုပ်`, `ဖြစ်ပေါ်`, `စတင်`) or awkward word-for-word Chinese/English translationese. 100% pure Myanmar Unicode (keep glossary/character names exact).',
+    'FEW-SHOT BURMESE STYLE BENCHMARKS (Reject ❌ literal stiffness, follow ✅ punchy storytelling):',
+    '- ❌ "သူသည် ဂိုဏ်းမှ ထုတ်ပယ်ခံရပြီးနောက် ပြန်လည်လက်စားချေမှုကို ပြုလုပ်ခဲ့သည်။" -> ✅ "တစ်ဂိုဏ်းလုံးက ဝိုင်းပယ်ထားတဲ့ အမှိုက်ကောင်လေး ကျင့်ကြံဆင့်ထိပ်ဆုံးရောက်ပြီး ပြန်လည်ချေမှုန်းတဲ့နေ့..."',
+    '- ❌ "ဤဇာတ်လမ်းတွင် မိသားစု၏ လျှို့ဝှက်ချက်ကို ရှာဖွေတွေ့ရှိခြင်းဖြစ်သည်။" -> ✅ "မိသားစုတစ်ခုလုံး ဖုံးကွယ်ထားတဲ့ အမှန်တရားကြီး ပေါ်သွားတဲ့အခါ ဘာတွေဆက်ဖြစ်မလဲ..."',
     lockedMaster
       ? `LOCKED series master title (reuse exactly): "${lockedMaster}"`
-      : 'Pick ONE consistent Burmese masterTitle for the whole series.',
+      : 'Pick ONE memorable, catchy Burmese masterTitle for the whole series (natural spoken phrasing).',
     lockedHeadline
       ? `LOCKED cover headline (reuse exactly): "${lockedHeadline}"`
-      : 'Cover headline: bold 4-7 word Burmese punchline for thumbnail overlay.',
+      : 'Cover headline: bold 4-7 word spoken Burmese punchline.',
     totalParts > 1
-      ? `Multi-part episode ${partNumber}/${totalParts}: viralStyle.partTitle must be "{masterTitle} (အပိုင်း ${partNumber}) - {shortPartHook}" with a fresh 3-8 word hook for THIS part only.`
-      : 'Single video: partTitle can mirror masterTitle with a short hook.',
-    'directTranslation: faithful natural Burmese translation of original platform title/description (no hype).',
-    'viralStyle.facebookPost: engaging Facebook post; stable series intro + 2-line highlight for this part, no major spoilers.',
-    'viralStyle.tiktokCaption: punchy 2-3 short lines.',
-    'Hook titles: exactly 3 curiosity-driven variants (legacy field).',
-    'Hashtags: 5-8 tags mixing relevant Burmese and English.',
+      ? `Multi-part episode ${partNumber}/${totalParts}: viralStyle.partTitle must be "{masterTitle} (အပိုင်း ${partNumber}) - {shortPartHook}" with a gripping 3-8 word spoken hook for THIS part.`
+      : 'Single video: partTitle mirrors masterTitle with a punchy spoken hook.',
+    'directTranslation: faithful yet natural spoken Burmese translation of original platform title & description (clear, no clickbait distortion).',
+    'viralStyle.facebookPost: engaging Facebook recap post in natural conversational Burmese (story hook + 2-line highlight without spoiling the ending).',
+    'viralStyle.tiktokCaption: punchy 2-3 short spoken lines that hook viewers in 2 seconds.',
+    'Hook titles: exactly 3 distinct, curiosity-driven spoken Burmese hook variants.',
+    'Hashtags: 5-8 tags mixing Myanmar & English (e.g. #DonghuaRecap #မြန်မာRecap).',
     `Video duration: ${d.toFixed(1)} seconds. bestCoverTimestampsSec must be 3 numbers within [1, ${Math.max(2, d - 1)}], preferring climax/action moments.`,
     genreLabel ? `Genre: ${genreLabel}` : '',
-    'Return ONLY valid JSON (no markdown) with keys:',
+    'Return ONLY a valid JSON object (no markdown) with keys:',
     'directTranslation{title,description}, viralStyle{masterTitle,coverHeadline,partTitle,facebookPost,tiktokCaption,hashtags}, hookTitles, coverHeadline, facebookSynopsis, tiktokCaption, hashtags, bestCoverTimestampsSec, sourceMode',
   ]
     .filter(Boolean)
@@ -224,13 +225,23 @@ export async function generatePromoKit(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  onLog?.('[Promo Kit] Generating titles & social copy (Groq → Gemini general_text)…', 'info');
+  onLog?.(
+    '[Promo Kit] Generating Burmese titles & social copy (Gemini 4-Hydrogen -> 3.8-Flash -> 3.6-Flash -> Groq)...',
+    'info'
+  );
 
   try {
     const res = await executeGeneralTextTask({
       systemInstruction,
       message: userMessage,
+      preferGeminiFirst: true,
+      geminiModel: 'gemini-4-hydrogen',
+      geminiModelChain: ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash'],
+      groqModelChain: ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b'],
       temperature: 0.45,
+      timeoutMs: 90_000,
+      responseFormat: 'json_object',
+      maxTokens: 2048,
       label: 'Promo Kit (6A)',
       onLog,
       onProgress,
@@ -238,13 +249,14 @@ export async function generatePromoKit(params: {
     });
 
     const parsed = parseJsonObjectFromLlmText<Record<string, unknown>>(res.text);
-    const sanitized =
-    sanitizePromoKitResult(
+    const sanitized = sanitizePromoKitResult(
       { ...parsed, sourceMode, generatedAt: Date.now() },
       d,
       sourceMode
-    ) ??
-    heuristicPromoKit({ projectName, durationSec: d, sourceMode, sceneHints });
+    );
+    if (!sanitized) {
+      throw new Error('Promo Kit JSON output did not match expected schema.');
+    }
 
     onLog?.(
       `[${res.providerUsed.toUpperCase()} · ${res.modelUsed}] Promo kit ready (${sanitized.hookTitles.length} titles).`,
@@ -253,7 +265,11 @@ export async function generatePromoKit(params: {
     return sanitized;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    onLog?.(`[Promo Kit] LLM failed (${msg}) — using safe heuristic promo kit.`, 'warn');
-    return heuristicPromoKit({ projectName, durationSec: d, sourceMode, sceneHints });
+    onLog?.(
+      `[Promo Kit] Title & Description ထုတ်ယူမှု မအောင်မြင်ပါ (${msg}) — ပြန်လည်နှိပ်၍ စမ်းသပ်ပါ။`,
+      'error'
+    );
+    if (err instanceof Error) throw err;
+    throw new Error(msg);
   }
 }

@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { ThinkingLevel, Type } from '@google/genai';
+import { ALL_GEMINI_MODELS } from '../../src/config/aiModels.ts';
 import {
   DEFAULT_SERVER_AI_TIMEOUT_MS,
   DEFAULT_SERVER_STT_TIMEOUT_MS,
@@ -397,6 +398,7 @@ export function createGeminiRouter(): Router {
     try {
       const {
         model,
+        modelChain,
         systemInstruction,
         history,
         message,
@@ -405,8 +407,11 @@ export function createGeminiRouter(): Router {
         pinnedApiKey,
         timeoutMs,
         maxModelAttempts,
+        responseFormat,
+        maxOutputTokens,
       } = req.body as {
         model?: string;
+        modelChain?: string[];
         systemInstruction?: string;
         history?: Array<{ role: 'user' | 'model'; text: string }>;
         message?: string;
@@ -415,6 +420,8 @@ export function createGeminiRouter(): Router {
         pinnedApiKey?: string;
         timeoutMs?: number;
         maxModelAttempts?: number;
+        responseFormat?: 'json_object' | 'text';
+        maxOutputTokens?: number;
       };
 
       if (!message || typeof message !== 'string' || !message.trim()) {
@@ -425,13 +432,31 @@ export function createGeminiRouter(): Router {
       const clients = buildGeminiCandidateClients(geminiApiKey, geminiApiKeyPool, pinnedApiKey);
       const safeTimeoutMs =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
-          ? Math.max(5000, Math.min(35_000, Math.round(timeoutMs)))
+          ? Math.max(5000, Math.min(95_000, Math.round(timeoutMs)))
           : DEFAULT_SERVER_AI_TIMEOUT_MS;
+      const whitelistedChain = Array.isArray(modelChain)
+        ? Array.from(
+            new Set(
+              modelChain
+                .map((m) => (typeof m === 'string' ? m.trim() : ''))
+                .filter((m) => m && (ALL_GEMINI_MODELS as readonly string[]).includes(m))
+            )
+          )
+        : [];
       const safeMaxModels =
         typeof maxModelAttempts === 'number' && Number.isFinite(maxModelAttempts)
-          ? Math.max(1, Math.min(2, Math.round(maxModelAttempts)))
+          ? Math.max(1, Math.min(3, Math.round(maxModelAttempts)))
+          : whitelistedChain.length > 0
+          ? whitelistedChain.length
           : 2;
-      const fallbackModels = buildOrderedGeminiFastModels(model, safeMaxModels);
+      const fallbackModels =
+        whitelistedChain.length > 0
+          ? whitelistedChain.slice(0, safeMaxModels)
+          : buildOrderedGeminiFastModels(model, safeMaxModels);
+      const safeMaxOutputTokens =
+        typeof maxOutputTokens === 'number' && Number.isFinite(maxOutputTokens)
+          ? Math.max(128, Math.min(8192, Math.round(maxOutputTokens)))
+          : undefined;
 
       const formattedHistory = Array.isArray(history)
         ? history
@@ -464,10 +489,22 @@ export function createGeminiRouter(): Router {
             continue;
           }
 
-          const thinkingVariants: Array<'budget_zero' | 'minimal'> = ['budget_zero', 'minimal'];
+          const isGemini4 = modelName.startsWith('gemini-4-');
+          const thinkingVariants: Array<'budget_zero' | 'minimal' | 'level_low' | 'omitted'> =
+            isGemini4
+              ? ['level_low', 'omitted']
+              : ['budget_zero', 'minimal', 'omitted'];
           for (let vIdx = 0; vIdx < thinkingVariants.length; vIdx++) {
             const variant = thinkingVariants[vIdx];
             try {
+              const thinkingPatch =
+                variant === 'budget_zero'
+                  ? { thinkingConfig: { thinkingBudget: 0 } }
+                  : variant === 'minimal'
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                  : variant === 'level_low'
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {};
               const chat = client.chats.create({
                 model: modelName,
                 history: formattedHistory,
@@ -475,10 +512,11 @@ export function createGeminiRouter(): Router {
                   systemInstruction:
                     systemInstruction ||
                     'You are an expert Myanmar (Burmese) and English subtitle localization director, Donghua/Wuxia terminology specialist, and Myanmar Slang consultant.',
-                  thinkingConfig:
-                    variant === 'budget_zero'
-                      ? { thinkingBudget: 0 }
-                      : { thinkingLevel: ThinkingLevel.MINIMAL },
+                  ...(responseFormat === 'json_object'
+                    ? { responseMimeType: 'application/json' }
+                    : {}),
+                  ...(safeMaxOutputTokens ? { maxOutputTokens: safeMaxOutputTokens } : {}),
+                  ...thinkingPatch,
                 },
               });
 

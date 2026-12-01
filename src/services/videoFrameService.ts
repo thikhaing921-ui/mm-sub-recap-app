@@ -858,6 +858,7 @@ export async function streamExtractVisionContactSheets(
           intervalSec,
         startAfterSec: frameOptions.startAfterSec,
         maxWidth: 960,
+        signal,
         onProgress: frameOptions.onProgress,
       });
       checkAborted(signal);
