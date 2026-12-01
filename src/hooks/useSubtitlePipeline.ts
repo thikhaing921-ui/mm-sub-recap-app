@@ -1487,7 +1487,7 @@ export function useSubtitlePipeline({
       });
       appendLog(
         'Stage 3',
-        `${resumeMode ? 'Resuming' : 'Starting'} ${settings.geminiBatchSize ?? 35}-line chunk translation (${settings.genre}${
+        `${resumeMode ? 'Resuming' : 'Starting'} ${settings.geminiBatchSize ?? 70}-line chunk translation (${settings.genre}${
           settings.slangMode ? ' + Myanmar Slang Mode' : ''
         } · Cooldown: ${settings.chunkCooldownSeconds ?? 2}s · Glossary: ${effectiveGlossaryEntries.length} terms)...`,
         'info'
@@ -1519,7 +1519,7 @@ export function useSubtitlePipeline({
           onlyUntranslated: resumeMode,
           shouldAbort: () => abortRef.current,
           glossaryEntries: effectiveGlossaryEntries,
-          batchSize: settings.geminiBatchSize ?? 35,
+          batchSize: settings.geminiBatchSize ?? 70,
           interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
           visualSceneLog: activeVisualSceneLog || undefined,
         }
@@ -1694,7 +1694,7 @@ export function useSubtitlePipeline({
           onlyUntranslated,
           shouldAbort: () => abortRef.current,
           glossaryEntries: effectiveGlossaryEntries,
-          batchSize: settings.geminiBatchSize ?? 35,
+          batchSize: settings.geminiBatchSize ?? 70,
           interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
           visualSceneLog:
             selectedFile &&
@@ -2033,7 +2033,7 @@ export function useSubtitlePipeline({
               onlyUntranslated: false,
               shouldAbort: () => abortRef.current,
               glossaryEntries: activeGlossaryEntries,
-              batchSize: settings.geminiBatchSize ?? 35,
+              batchSize: settings.geminiBatchSize ?? 70,
               interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
             }
           );
@@ -2155,7 +2155,7 @@ export function useSubtitlePipeline({
           onlyMissingEnglish: true,
           shouldAbort: () => abortRef.current,
           glossaryEntries: activeGlossaryEntries,
-          batchSize: settings.geminiBatchSize ?? 35,
+          batchSize: settings.geminiBatchSize ?? 70,
           interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
         }
       );
@@ -2283,7 +2283,7 @@ export function useSubtitlePipeline({
             onlyMissingSlang: true,
             shouldAbort: () => abortRef.current,
             glossaryEntries: activeGlossaryEntries,
-            batchSize: settings.geminiBatchSize ?? 35,
+            batchSize: settings.geminiBatchSize ?? 70,
             interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
           }
         );
@@ -3052,7 +3052,7 @@ export function useSubtitlePipeline({
             onlyUntranslated: true,
             shouldAbort: () => abortRef.current,
             glossaryEntries: activeGlossaryEntries,
-            batchSize: settings.geminiBatchSize ?? 35,
+            batchSize: settings.geminiBatchSize ?? 70,
             interChunkDelaySeconds: settings.chunkCooldownSeconds ?? 2,
             visualSceneLog: ocrResult.visualSceneLog || undefined,
           }

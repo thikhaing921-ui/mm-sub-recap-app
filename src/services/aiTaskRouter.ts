@@ -32,11 +32,14 @@ import {
   GEMINI_FAST_FREE_MODELS as GEMINI_FAST_MODELS,
   GEMINI_GENERAL_TEXT_MODELS,
   GEMINI_QUALITY_TRANSLATE_MODELS,
+  STAGE3_GEMINI_TRANSLATE_MODELS,
+  STAGE3_GROQ_TRANSLATE_MODELS,
   GEMINI_VISION_OCR_MODELS,
   GROQ_TEXT_MODELS,
   GROQ_VISION_MODELS,
   GROQ_VISION_OCR_MODELS,
   buildGeminiQualityModelChain,
+  buildStage3GeminiModelChain,
   buildGeminiVisionModelChain,
 } from '../config/aiModels';
 
@@ -49,6 +52,8 @@ export type AiProviderId = 'gemini' | 'groq';
 
 export {
   GEMINI_QUALITY_TRANSLATE_MODELS,
+  STAGE3_GEMINI_TRANSLATE_MODELS,
+  STAGE3_GROQ_TRANSLATE_MODELS,
   GEMINI_VISION_OCR_MODELS,
   GEMINI_GENERAL_TEXT_MODELS,
   GEMINI_FAST_MODELS,
@@ -62,6 +67,8 @@ export const CLIENT_VISION_TIMEOUT_MS = 33_000;
 export const CLIENT_STT_TIMEOUT_MS = 60_000;
 export const SERVER_AI_TIMEOUT_MS = 45_000;
 export const SERVER_VISION_TIMEOUT_MS = 30_000;
+export const STAGE3_CLIENT_AI_TIMEOUT_MS = 125_000;
+export const STAGE3_SERVER_AI_TIMEOUT_MS = 115_000;
 
 const KEY_COOLDOWN_MS = 60_000;
 const KEY_ROTATION_DELAY_MS = 250;
@@ -615,6 +622,7 @@ export function resetAllRouterCooldowns(syncServer = true, provider?: AiProvider
     keyCooldownUntil.clear();
     deadKeySet.clear();
     clientKeyModelRpdUntil.clear();
+    stage3TupleCooldownUntil.clear();
     clearKeyHealth();
   }
   if (syncServer && typeof fetch === 'function') {
@@ -1300,11 +1308,63 @@ async function executeAcrossProviders<T>(params: {
 
 // ============================================================================
 // Task Profile 1: Burmese Subtitle Translation (`burmese_translate`)
-// Stage 3 — Burmese Writer (Gemini Dedicated, 100% Gemini Quota)
-// Locked Chain: ['gemini-4-hydrogen', 'gemini-3.8-flash']
-// Strictly Key-First, Model-Second with per-model rateLimitedKeyIndices scope
-// and ZERO silent fallback to flash-lite, Groq, or OpenRouter.
+// Stage 3 Zero-Touch Auto-Engine — Strict 4-Tier Zero-Stall Cascade:
+//   Tier 1: gemini-4-hydrogen (Gemini key pool)
+//   Tier 2: gemini-3.8-flash (Gemini key pool)
+//   Tier 3: gemini-3.6-flash (Gemini key pool)
+//   Tier 4a: openai/gpt-oss-120b (Groq key pool)
+//   Tier 4b: qwen/qwen3.8-27b (Groq key pool)
+// Tracks cooldown/exhaustion per (provider, keyIndex, model) tuple with zero sleep
+// whenever any healthy key/tier is ready.
 // ============================================================================
+
+const stage3TupleCooldownUntil = new Map<string, number>();
+
+function makeStage3TupleKey(
+  provider: AiProviderId,
+  keyIndex: number,
+  model: string
+): string {
+  return `${provider}|${keyIndex}|${model}`;
+}
+
+function getStage3TupleCooldownMs(
+  provider: AiProviderId,
+  keyIndex: number,
+  model: string,
+  now: number = Date.now()
+): number {
+  const key = makeStage3TupleKey(provider, keyIndex, model);
+  const exp = stage3TupleCooldownUntil.get(key) ?? 0;
+  if (exp <= now) {
+    if (exp > 0) stage3TupleCooldownUntil.delete(key);
+    return 0;
+  }
+  return exp - now;
+}
+
+function setStage3TupleCooldown(
+  provider: AiProviderId,
+  keyIndex: number,
+  model: string,
+  durationMs: number
+): void {
+  stage3TupleCooldownUntil.set(
+    makeStage3TupleKey(provider, keyIndex, model),
+    Date.now() + Math.max(1000, durationMs)
+  );
+}
+
+function getStage3TierLabel(provider: AiProviderId, model: string): string {
+  if (provider === 'gemini') {
+    if (model === 'gemini-4-hydrogen') return 'Tier 1';
+    if (model === 'gemini-3.8-flash') return 'Tier 2';
+    if (model === 'gemini-3.6-flash') return 'Tier 3';
+    return 'Tier 1';
+  }
+  if (model === 'openai/gpt-oss-120b') return 'Tier 4a';
+  return 'Tier 4b';
+}
 
 export async function executeBurmeseTranslateTask(params: {
   geminiModel: GeminiModelOption;
@@ -1339,544 +1399,462 @@ export async function executeBurmeseTranslateTask(params: {
   } = params;
 
   const geminiKeys = loadGeminiKeysOrdered();
-  const lockedGeminiChain: readonly GeminiModelOption[] =
-    buildGeminiQualityModelChain(geminiModel);
+  const groqKeys = loadGroqKeysOrdered();
 
-  if (geminiKeys.length === 0) {
+  if (geminiKeys.length === 0 && groqKeys.length === 0) {
     throw new Error(
-      `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${lockedGeminiChain.join(' -> ')})]: မြန်မာစာ ဘာသာပြန်ရန် Gemini API Key ထည့်သွင်းထားခြင်း မရှိပါ။ Gemini API Key (AIza...) ထည့်သွင်းပြီး Resume နှိပ်ပါ။ (No Gemini API key configured for Stage 3 Burmese Writer. Add a Gemini API key and click Resume.)`
+      `STAGE_POOL_EXHAUSTED [Stage 3 Burmese Writer]: မြန်မာစာ ဘာသာပြန်ရန် Gemini သို့မဟုတ် Groq API Key ထည့်သွင်းထားခြင်း မရှိပါ။ API Key ထည့်သွင်းပြီး Resume နှိပ်ပါ။`
     );
   }
+
+  const geminiTierChain =
+    geminiKeys.length > 0 ? buildStage3GeminiModelChain(geminiModel) : [];
+  const groqTierChain =
+    groqKeys.length > 0 ? [...STAGE3_GROQ_TRANSLATE_MODELS] : [];
+
+  interface CascadeTier {
+    provider: AiProviderId;
+    model: string;
+    tierLabel: string;
+    keys: string[];
+  }
+
+  const cascadeTiers: CascadeTier[] = [
+    ...geminiTierChain.map((model) => ({
+      provider: 'gemini' as const,
+      model,
+      tierLabel: getStage3TierLabel('gemini', model),
+      keys: geminiKeys,
+    })),
+    ...groqTierChain.map((model) => ({
+      provider: 'groq' as const,
+      model,
+      tierLabel: getStage3TierLabel('groq', model),
+      keys: groqKeys,
+    })),
+  ];
 
   const estInputTokens =
     estimateTextTokens(systemInstruction) + estimateTextTokens(promptContent);
 
-  const startKeyIdx = providerRrCursor.gemini % geminiKeys.length;
-
   const deadGeminiKeyIndices = new Set<number>();
+  const deadGroqKeyIndices = new Set<number>();
   let sawQuotaExhausted = false;
   let sawServerOverload = false;
   let sawTimeout = false;
   let sawNonQuotaError = false;
   let sawExplicitDailyRpdOnly = false;
   let minTransientRetrySec: number | undefined;
-  let lastError = 'All Gemini keys and models exhausted.';
-  let consecutiveHydrogenTransient = 0;
-  const transientSweepsPerModel = new Map<number, number>();
+  let lastError = 'All Stage 3 tiers and API keys exhausted.';
+
+  const groqSystemInstruction = [
+    systemInstruction,
+    'IMPORTANT OUTPUT FORMAT: Return a single valid JSON object with an "items" array: {"items": [...]}. Do NOT add markdown fences or commentary.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   for (let pass = 1; pass <= 2; pass++) {
-    if (pass === 2) {
-      if (!sawQuotaExhausted && !sawServerOverload && !sawTimeout && sawNonQuotaError) {
-        break;
-      }
-      const { hasNonExhaustedCandidate, minWaitMs } = findSoonestTransientWaitMs(
-        'gemini',
-        geminiKeys,
-        lockedGeminiChain,
-        deadGeminiKeyIndices
-      );
-      if (!hasNonExhaustedCandidate || minWaitMs > 90_000) {
-        break;
-      }
-      if (minWaitMs > 0) {
-        await waitWithRpmCountdown({
-          waitMs: minWaitMs + 400,
-          label,
-          providerLabel: 'Gemini API (Transient Cooldown Auto-Retry)',
-          progressPercent: params.progressPercent,
-          onLog,
-          onProgress: params.onProgress,
-          shouldAbort,
-          signal,
-        });
-      }
-    }
+    let soonestCrossTierWaitMs = Number.POSITIVE_INFINITY;
+    let hasNonTerminalTuple = false;
 
-  let mIdx = 0;
-  modelSweepLoop: while (mIdx < lockedGeminiChain.length) {
-    const candidateModel = lockedGeminiChain[mIdx];
-    const rateLimitedKeyIndices = new Set<number>();
-    let leaveHydrogenThisBatch = false;
-    let sweepAttemptedCount = 0;
-    let sweepTransientNonRpmCount = 0;
-    let sweepRpmCooldownCount = 0;
+    for (const tier of cascadeTiers) {
+      const { provider, model: candidateModel, tierLabel, keys } = tier;
+      if (keys.length === 0) continue;
 
-    const orderedGeminiIndices = sortKeyIndicesForModelSweep(
-      'gemini',
-      geminiKeys,
-      candidateModel,
-      startKeyIdx,
-      modelSweepDeps
-    );
+      const deadIndices = provider === 'gemini' ? deadGeminiKeyIndices : deadGroqKeyIndices;
+      const startKeyIdx = providerRrCursor[provider] % keys.length;
 
-    for (let orderPos = 0; orderPos < orderedGeminiIndices.length; orderPos++) {
-      if (shouldAbort?.() || signal?.aborted) {
-        throw new Error('PIPELINE_PAUSED_BY_USER');
-      }
-
-      const keyIdx = orderedGeminiIndices[orderPos];
-      if (deadGeminiKeyIndices.has(keyIdx) || rateLimitedKeyIndices.has(keyIdx)) {
-        continue;
-      }
-
-      const apiKey = geminiKeys[keyIdx];
-      const keyId = makeKeyId('gemini', apiKey);
-      if (deadKeySet.has(keyId)) {
-        deadGeminiKeyIndices.add(keyIdx);
-        continue;
-      }
-
-      const persisted = getKeyStatus('gemini', apiKey, candidateModel);
-      if (persisted?.status === 'dead_key') {
-        deadKeySet.add(keyId);
-        deadGeminiKeyIndices.add(keyIdx);
-        continue;
-      }
-      if (
-        persisted?.status === 'rpd_exhausted' ||
-        isClientKeyModelDailyExhausted('gemini', apiKey, candidateModel)
-      ) {
-        sawQuotaExhausted = true;
-        rateLimitedKeyIndices.add(keyIdx);
-        continue;
-      }
-      if (persisted?.status === 'busy_503') {
-        sawServerOverload = true;
-        rateLimitedKeyIndices.add(keyIdx);
-        continue;
-      }
-      if (persisted?.status === 'rpm_cooldown') {
-        sawQuotaExhausted = true;
-        rateLimitedKeyIndices.add(keyIdx);
-        continue;
-      }
-
-      if (!tryAcquireKeyModelLease('gemini', apiKey, candidateModel)) {
-        continue;
-      }
-
-      // Zero-RPM-Hit Pre-Flight Guard (Hydrogen: 4 RPM / 15.5s same-key, Flash: 8 RPM / 7.5s same-key)
-      const rpmWaitMs = getClientKeyRpmWaitMs('gemini', apiKey, candidateModel);
-      if (rpmWaitMs > 0) {
-        await waitWithRpmCountdown({
-          waitMs: rpmWaitMs,
-          label,
-          providerLabel: `Gemini Key #${keyIdx + 1} (${candidateModel})`,
-          progressPercent: params.progressPercent,
-          onLog,
-          onProgress: params.onProgress,
-          shouldAbort,
-          signal,
-        });
-      }
-
-      recordClientKeyCall('gemini', apiKey, candidateModel);
-      onLog?.(
-        `[Stage 3] Key #${keyIdx + 1}/${geminiKeys.length} (…${apiKey.slice(-4)}) -> ${candidateModel}`,
-        'info'
-      );
-
-      let fetchOutcome: FetchTimeoutResult;
-      try {
-        fetchOutcome = await fetchWithAbortTimeout(
-          '/api/gemini/translate',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              model: candidateModel,
-              systemInstruction,
-              promptContent,
-              sourceLang,
-              singleLanguageOnly: singleLanguageOnly || undefined,
-              geminiApiKey: apiKey,
-              pinnedApiKey: apiKey,
-              timeoutMs: SERVER_AI_TIMEOUT_MS,
-              maxModelAttempts: 1,
-            }),
-          },
-          CLIENT_AI_TIMEOUT_MS,
-          shouldAbort,
-          signal
-        );
-      } finally {
-        releaseKeyModelLease('gemini', apiKey, candidateModel);
-      }
-      const { response, timedOut, networkError } = fetchOutcome;
-
-      markRouterKeyUsed('gemini', apiKey);
-      sweepAttemptedCount += 1;
-
-      if (timedOut || !response) {
-        sawTimeout = true;
-        sweepTransientNonRpmCount += 1;
-        lastError = networkError || `Gemini (${candidateModel}) translate timed out.`;
-        rateLimitedKeyIndices.add(keyIdx);
-        if (candidateModel === 'gemini-4-hydrogen') {
-          consecutiveHydrogenTransient += 1;
-          if (consecutiveHydrogenTransient >= 3) {
-            onLog?.(
-              '[Stage 3] gemini-4-hydrogen hit 3 consecutive transient errors (timeout/network/5xx) — temporarily falling back to gemini-3.8-flash for this batch',
-              'warn'
-            );
-            leaveHydrogenThisBatch = true;
-            break;
-          }
+      for (let offset = 0; offset < keys.length; offset++) {
+        if (shouldAbort?.() || signal?.aborted) {
+          throw new Error('PIPELINE_PAUSED_BY_USER');
         }
-        if (orderPos < orderedGeminiIndices.length - 1) {
+
+        const keyIdx = (startKeyIdx + offset) % keys.length;
+        if (deadIndices.has(keyIdx)) {
+          continue;
+        }
+
+        const apiKey = keys[keyIdx];
+        const keyId = makeKeyId(provider, apiKey);
+        if (deadKeySet.has(keyId)) {
+          deadIndices.add(keyIdx);
+          continue;
+        }
+
+        const now = Date.now();
+        const persisted = getKeyStatus(provider, apiKey, candidateModel, now);
+        if (persisted?.status === 'dead_key') {
+          deadKeySet.add(keyId);
+          deadIndices.add(keyIdx);
+          continue;
+        }
+        if (
+          persisted?.status === 'rpd_exhausted' ||
+          isClientKeyModelDailyExhausted(provider, apiKey, candidateModel)
+        ) {
+          sawQuotaExhausted = true;
+          continue;
+        }
+
+        hasNonTerminalTuple = true;
+
+        // Zero-Stall Gate: Check per-(provider, keyIndex, model) tuple cooldown, persisted RPM cooldown, & RPM spacing.
+        // Never sleep when another key or tier is ready; only wait on Pass 2 if ALL tiers are cooling down.
+        const tupleWaitMs = getStage3TupleCooldownMs(provider, keyIdx, candidateModel, now);
+        const persistedWaitMs =
+          persisted &&
+          (persisted.status === 'rpm_cooldown' || persisted.status === 'busy_503')
+            ? Math.max(0, persisted.expiresAtMs - now)
+            : 0;
+        const rpmSpacingWaitMs = getClientKeyRpmWaitMs(provider, apiKey, candidateModel, now);
+        const effectiveWaitMs = Math.max(tupleWaitMs, persistedWaitMs, rpmSpacingWaitMs);
+
+        if (effectiveWaitMs > 0) {
+          if (effectiveWaitMs < soonestCrossTierWaitMs) {
+            soonestCrossTierWaitMs = effectiveWaitMs;
+          }
+          continue;
+        }
+
+        if (!tryAcquireKeyModelLease(provider, apiKey, candidateModel)) {
+          if (500 < soonestCrossTierWaitMs) {
+            soonestCrossTierWaitMs = 500;
+          }
+          continue;
+        }
+
+        const callStartedAt = Date.now();
+        recordClientKeyCall(provider, apiKey, candidateModel);
+
+        let fetchOutcome: FetchTimeoutResult;
+        try {
+          if (provider === 'gemini') {
+            fetchOutcome = await fetchWithAbortTimeout(
+              '/api/gemini/translate',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  model: candidateModel,
+                  systemInstruction,
+                  promptContent,
+                  sourceLang,
+                  singleLanguageOnly: singleLanguageOnly || undefined,
+                  geminiApiKey: apiKey,
+                  pinnedApiKey: apiKey,
+                  timeoutMs: STAGE3_SERVER_AI_TIMEOUT_MS,
+                  maxModelAttempts: 1,
+                }),
+              },
+              STAGE3_CLIENT_AI_TIMEOUT_MS,
+              shouldAbort,
+              signal
+            );
+          } else {
+            const openAiMessages: OpenAiChatMessage[] = [
+              { role: 'system', content: groqSystemInstruction },
+              { role: 'user', content: promptContent },
+            ];
+            fetchOutcome = await fetchWithAbortTimeout(
+              '/api/groq/chat',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  messages: openAiMessages,
+                  mode: 'text',
+                  models: [candidateModel],
+                  strictModels: true,
+                  responseFormat: 'json_object',
+                  temperature: 0.25,
+                  maxTokens: 8192,
+                  timeoutMs: STAGE3_SERVER_AI_TIMEOUT_MS,
+                  maxModelAttempts: 1,
+                  pinnedApiKey: apiKey,
+                  groqApiKey: apiKey,
+                }),
+              },
+              STAGE3_CLIENT_AI_TIMEOUT_MS,
+              shouldAbort,
+              signal
+            );
+          }
+        } finally {
+          releaseKeyModelLease(provider, apiKey, candidateModel);
+        }
+
+        const elapsedSec = ((Date.now() - callStartedAt) / 1000).toFixed(1);
+        const { response, timedOut, networkError } = fetchOutcome;
+        markRouterKeyUsed(provider, apiKey);
+
+        if (timedOut || !response) {
+          sawTimeout = true;
+          lastError = networkError || `${tierLabel} ${candidateModel} timed out after ${elapsedSec}s.`;
+          setStage3TupleCooldown(provider, keyIdx, candidateModel, 25_000);
           onLog?.(
-            `[Gemini Pool] Key #${keyIdx + 1}/${geminiKeys.length} timed out on ${candidateModel} (${label}). Rotating to next Gemini key...`,
+            `[Stage3] ${label} -> ${tierLabel} ${candidateModel} (Key #${keyIdx + 1}) | ${elapsedSec}s | Timeout/Network — rotating`,
             'warn'
           );
-          await abortableSleep(SERVER_503_BACKOFF_MS, shouldAbort, signal);
+          continue;
         }
-        continue;
-      }
 
-      const rawText = await response.text();
-      const payload = parseJsonBodySafe<{
-        items?: TranslatedItemOutput[];
-        modelUsed?: string;
-        usageMetadata?: {
-          promptTokenCount?: number;
-          candidatesTokenCount?: number;
-          totalTokenCount?: number;
-        };
-      }>(rawText);
+        const rawText = await response.text();
+        const payload = parseJsonBodySafe<{
+          items?: TranslatedItemOutput[];
+          content?: string;
+          modelUsed?: string;
+          rateLimits?: LiveProviderRateLimits;
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            totalTokenCount?: number;
+          };
+        }>(rawText);
 
-      if (response.ok && Array.isArray(payload.items)) {
-        const usedModel = payload.modelUsed || candidateModel;
-        persistHealthyKey('gemini', apiKey);
-        providerRrCursor.gemini = (keyIdx + 1) % geminiKeys.length;
-        lastSuccessKeyByProfile.set('burmese_translate', {
-          provider: 'gemini',
-          apiKey,
-        });
-        recordApiQuotaUsage({
-          provider: 'gemini',
-          apiKey,
-          category: 'translate',
-          modelUsed: usedModel,
-          usageMetadata: payload.usageMetadata,
-          estimatedTokens: estInputTokens + estimateTextTokens(JSON.stringify(payload.items)),
-        });
-        return {
-          items: payload.items,
-          providerUsed: 'gemini',
-          modelUsed: usedModel,
-          keyUsed: apiKey,
-        };
-      }
+        if (response.ok) {
+          if (provider === 'gemini' && Array.isArray(payload.items)) {
+            const usedModel = payload.modelUsed || candidateModel;
+            persistHealthyKey('gemini', apiKey);
+            providerRrCursor.gemini = (keyIdx + 1) % keys.length;
+            lastSuccessKeyByProfile.set('burmese_translate', {
+              provider: 'gemini',
+              apiKey,
+            });
+            recordApiQuotaUsage({
+              provider: 'gemini',
+              apiKey,
+              category: 'translate',
+              modelUsed: usedModel,
+              usageMetadata: payload.usageMetadata,
+              estimatedTokens: estInputTokens + estimateTextTokens(JSON.stringify(payload.items)),
+            });
+            onLog?.(
+              `[Stage3] ${label} -> ${tierLabel} ${usedModel} (Key #${keyIdx + 1}) | ${elapsedSec}s | OK`,
+              'info'
+            );
+            return {
+              items: payload.items,
+              providerUsed: 'gemini',
+              modelUsed: usedModel,
+              keyUsed: apiKey,
+            };
+          }
 
-      const effectiveStatus =
-        typeof payload.upstreamStatus === 'number' ? payload.upstreamStatus : response.status;
-      const errMsg = payload.error || `Gemini Translate HTTP ${effectiveStatus}`;
-      lastError = errMsg;
-      const flags = classifyHttpFailure(effectiveStatus, errMsg, false);
-      const retrySec = extractRetryHintSeconds(errMsg);
-      const isServer503 =
-        effectiveStatus === 503 ||
-        errMsg.includes('503') ||
-        errMsg.includes('UNAVAILABLE') ||
-        errMsg.toLowerCase().includes('high demand') ||
-        errMsg.toLowerCase().includes('overloaded');
-      const isTransientUpstream5xx =
-        !flags.isRateLimit &&
-        !flags.isAuthOrCredit &&
-        (isServer503 ||
-          flags.isTimeout ||
+          if (provider === 'groq' && typeof payload.content === 'string' && payload.content.trim()) {
+            const usedModel = payload.modelUsed || candidateModel;
+            let parsedGroqItems: TranslatedItemOutput[];
+            try {
+              parsedGroqItems = parseJsonArrayFromLlmText<TranslatedItemOutput>(payload.content);
+            } catch {
+              onLog?.(
+                `[Stage3] ${label} -> ${tierLabel} ${usedModel} (Key #${keyIdx + 1}) | ${elapsedSec}s | Malformed JSON (triggering split/recovery)`,
+                'warn'
+              );
+              throw new Error(`AI_ROUTER_TIMEOUT_OR_JSON: ${usedModel} returned malformed JSON output.`);
+            }
+            persistHealthyKey('groq', apiKey);
+            providerRrCursor.groq = (keyIdx + 1) % keys.length;
+            lastSuccessKeyByProfile.set('burmese_translate', {
+              provider: 'groq',
+              apiKey,
+            });
+            recordApiQuotaUsage({
+              provider: 'groq',
+              apiKey,
+              category: 'translate',
+              modelUsed: usedModel,
+              usageMetadata: payload.usageMetadata,
+              estimatedTokens: estInputTokens + estimateTextTokens(payload.content),
+              liveRateLimits: payload.rateLimits,
+            });
+            onLog?.(
+              `[Stage3] ${label} -> ${tierLabel} ${usedModel} (Key #${keyIdx + 1}) | ${elapsedSec}s | OK`,
+              'info'
+            );
+            return {
+              items: parsedGroqItems,
+              providerUsed: 'groq',
+              modelUsed: usedModel,
+              keyUsed: apiKey,
+            };
+          }
+        }
+
+        const effectiveStatus =
+          typeof payload.upstreamStatus === 'number' ? payload.upstreamStatus : response.status;
+        const errMsg = payload.error || `${providerDisplayName(provider)} HTTP ${effectiveStatus}`;
+        lastError = errMsg;
+        const flags = classifyHttpFailure(effectiveStatus, errMsg, false);
+        const retrySec = extractRetryHintSeconds(errMsg, payload.rateLimits);
+
+        if (effectiveStatus === 402) {
+          sawQuotaExhausted = true;
+          markKeyStatus({
+            provider,
+            apiKey,
+            model: candidateModel,
+            status: 'rpd_exhausted',
+            ttlMs: 6 * 60 * 60 * 1000,
+            detail: errMsg,
+          });
+          setStage3TupleCooldown(provider, keyIdx, candidateModel, 6 * 60 * 60 * 1000);
+          onLog?.(
+            `[Stage3] ${label} -> ${tierLabel} ${candidateModel} (Key #${keyIdx + 1}) | ${elapsedSec}s | HTTP 402 — rotating`,
+            'warn'
+          );
+        } else if (flags.isAuthOrCredit || errMsg.toLowerCase().includes('free tier is not available')) {
+          deadIndices.add(keyIdx);
+          markRouterKeyDead(provider, apiKey);
+          markKeyStatus({
+            provider,
+            apiKey,
+            model: '*',
+            status: 'dead_key',
+            detail: errMsg,
+          });
+          recordApiQuotaUsage({
+            provider,
+            apiKey,
+            category: 'translate',
+            modelUsed: candidateModel,
+            isInvalidKey: true,
+            errorSummary: `${providerDisplayName(provider)} Auth Error (HTTP ${effectiveStatus})`,
+          });
+          onLog?.(
+            `[Stage3] ${label} -> ${tierLabel} ${candidateModel} (Key #${keyIdx + 1}) | ${elapsedSec}s | HTTP ${effectiveStatus} dead key — rotating`,
+            'warn'
+          );
+        } else if (flags.isRateLimit) {
+          sawQuotaExhausted = true;
+          const forceRpmOnly =
+            provider === 'gemini' ? isGeminiRpmRateLimitMessage(errMsg) : false;
+          const isExplicitDailyRpd =
+            !forceRpmOnly && isExplicitDailyRpdText(errMsg, retrySec);
+          if (isExplicitDailyRpd) {
+            sawExplicitDailyRpdOnly = true;
+            markClientKeyModelDailyExhausted(provider, apiKey, candidateModel);
+            setStage3TupleCooldown(provider, keyIdx, candidateModel, 12 * 60 * 60 * 1000);
+          } else {
+            const entry = markKeyStatus({
+              provider,
+              apiKey,
+              model: candidateModel,
+              status: 'rpm_cooldown',
+              retryAfterSec: retrySec,
+              detail: errMsg,
+            });
+            const coolMs = entry ? Math.max(15_000, entry.expiresAtMs - Date.now()) : 65_000;
+            setStage3TupleCooldown(provider, keyIdx, candidateModel, coolMs);
+            const coolSec = Math.ceil(coolMs / 1000);
+            minTransientRetrySec =
+              minTransientRetrySec === undefined ? coolSec : Math.min(minTransientRetrySec, coolSec);
+          }
+          recordApiQuotaUsage({
+            provider,
+            apiKey,
+            category: 'translate',
+            modelUsed: candidateModel,
+            estimatedTokens: estInputTokens,
+            isRateLimitHit: true,
+            retryAfterSeconds: retrySec,
+            liveRateLimits: payload.rateLimits,
+            errorSummary: isExplicitDailyRpd
+              ? `${providerDisplayName(provider)} RPD Exhausted (${candidateModel})`
+              : `${providerDisplayName(provider)} HTTP 429 RPM (${candidateModel})`,
+          });
+          onLog?.(
+            `[Stage3] ${label} -> ${tierLabel} ${candidateModel} (Key #${keyIdx + 1}) | ${elapsedSec}s | ${
+              isExplicitDailyRpd ? 'RPD' : '429 RPM'
+            } — cascading`,
+            'warn'
+          );
+        } else if (
+          effectiveStatus === 503 ||
           effectiveStatus === 500 ||
           effectiveStatus === 502 ||
           effectiveStatus === 504 ||
+          flags.isTimeout ||
           Boolean(payload.isGatewayHtml) ||
-          errMsg.includes('GATEWAY_HTML_ERROR'));
-
-      // Guardrail #3: Do NOT reset consecutiveHydrogenTransient on 429 RPM/RPD so mixed 429+5xx sweeps
-      // still trigger fast batch-only fallback to gemini-3.8-flash without persisting 5xx in keyHealthStore.
-      if (candidateModel === 'gemini-4-hydrogen') {
-        if (
-          isTransientUpstream5xx ||
-          (!flags.isRateLimit && !flags.isAuthOrCredit && effectiveStatus >= 400)
+          errMsg.includes('503') ||
+          errMsg.includes('UNAVAILABLE')
         ) {
-          consecutiveHydrogenTransient += 1;
-        }
-      }
-
-      if (effectiveStatus === 402) {
-        sawQuotaExhausted = true;
-        rateLimitedKeyIndices.add(keyIdx);
-        markKeyStatus({
-          provider: 'gemini',
-          apiKey,
-          model: candidateModel,
-          status: 'rpd_exhausted',
-          ttlMs: 6 * 60 * 60 * 1000,
-          detail: errMsg,
-        });
-        markRouterKeyCooldown('gemini', apiKey, 6 * 60 * 60 * 1000, candidateModel);
-        recordApiQuotaUsage({
-          provider: 'gemini',
-          apiKey,
-          category: 'translate',
-          modelUsed: candidateModel,
-          estimatedTokens: estInputTokens,
-          isRateLimitHit: true,
-          retryAfterSeconds: 3600,
-          errorSummary: `Gemini Credit/Quota Limit (HTTP 402 · ${candidateModel})`,
-        });
-      } else if (flags.isAuthOrCredit || errMsg.toLowerCase().includes('free tier is not available')) {
-        deadGeminiKeyIndices.add(keyIdx);
-        markRouterKeyDead('gemini', apiKey);
-        markKeyStatus({
-          provider: 'gemini',
-          apiKey,
-          model: '*',
-          status: 'dead_key',
-          detail: errMsg,
-        });
-        recordApiQuotaUsage({
-          provider: 'gemini',
-          apiKey,
-          category: 'translate',
-          modelUsed: candidateModel,
-          isInvalidKey: true,
-          errorSummary: errMsg.toLowerCase().includes('free tier is not available')
-            ? 'Free Tier သုံးခွင့်မရှိသော Project (HTTP 403)'
-            : `Gemini Key မမှန်ပါ (HTTP ${effectiveStatus})`,
-        });
-      } else if (isServer503 && !flags.isRateLimit) {
-        sawServerOverload = true;
-        sweepTransientNonRpmCount += 1;
-        rateLimitedKeyIndices.add(keyIdx);
-        if (candidateModel === 'gemini-4-hydrogen' && consecutiveHydrogenTransient >= 3) {
+          if (flags.isTimeout || effectiveStatus === 504) {
+            sawTimeout = true;
+          } else {
+            sawServerOverload = true;
+          }
+          // Option A / Zero-Stall: keep 5xx/timeout tuple cooldown strictly in-memory (do NOT persist to keyHealthStore)
+          setStage3TupleCooldown(provider, keyIdx, candidateModel, 25_000);
+          if (errMsg.includes('malformed JSON') && keys.length === 1) {
+            throw new Error(`AI_ROUTER_TIMEOUT_OR_JSON: ${errMsg}`);
+          }
           onLog?.(
-            '[Stage 3] gemini-4-hydrogen hit 3 consecutive transient errors (timeout/network/5xx) — temporarily falling back to gemini-3.8-flash for this batch',
+            `[Stage3] ${label} -> ${tierLabel} ${candidateModel} (Key #${keyIdx + 1}) | ${elapsedSec}s | HTTP ${effectiveStatus} — cascading`,
             'warn'
           );
-          leaveHydrogenThisBatch = true;
-          break;
-        }
-        onLog?.(
-          `[Gemini Server Busy 503] Key #${keyIdx + 1}/${geminiKeys.length} တွင် Google Server ခေတ္တကျပ်နေသည် (${candidateModel} — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ 0.8s စောင့်ပြီး နောက် Key ဖြင့် စမ်းပါမည်...`,
-          'warn'
-        );
-        await abortableSleep(SERVER_503_BACKOFF_MS, shouldAbort, signal);
-        continue;
-      } else if (flags.isRateLimit) {
-        sawQuotaExhausted = true;
-        rateLimitedKeyIndices.add(keyIdx);
-        const forceRpmOnly = isGeminiRpmRateLimitMessage(errMsg);
-        const isExplicitDailyRpd =
-          !forceRpmOnly && isExplicitDailyRpdText(errMsg, retrySec);
-        if (isExplicitDailyRpd) {
-          sawExplicitDailyRpdOnly = true;
-          markClientKeyModelDailyExhausted('gemini', apiKey, candidateModel);
         } else {
-          sweepRpmCooldownCount += 1;
-          const entry = markKeyStatus({
-            provider: 'gemini',
-            apiKey,
-            model: candidateModel,
-            status: 'rpm_cooldown',
-            retryAfterSec: retrySec,
-            detail: errMsg,
-          });
-          const coolMs = entry ? Math.max(15_000, entry.expiresAtMs - Date.now()) : 65_000;
-          markRouterKeyCooldown('gemini', apiKey, coolMs, candidateModel);
-          const coolSec = Math.ceil(coolMs / 1000);
-          minTransientRetrySec =
-            minTransientRetrySec === undefined ? coolSec : Math.min(minTransientRetrySec, coolSec);
-        }
-        recordApiQuotaUsage({
-          provider: 'gemini',
-          apiKey,
-          category: 'translate',
-          modelUsed: candidateModel,
-          estimatedTokens: estInputTokens,
-          isRateLimitHit: true,
-          retryAfterSeconds: retrySec,
-          errorSummary: isExplicitDailyRpd
-            ? `Gemini RPD နေ့စဉ် Quota ပြည့် (${candidateModel})`
-            : `Gemini HTTP 429 Rate Limit (${candidateModel})`,
-        });
-      } else if (isTransientUpstream5xx) {
-        if (flags.isTimeout) {
-          sawTimeout = true;
-        } else {
-          sawServerOverload = true;
-        }
-        sweepTransientNonRpmCount += 1;
-        rateLimitedKeyIndices.add(keyIdx);
-        if (candidateModel === 'gemini-4-hydrogen' && consecutiveHydrogenTransient >= 3) {
+          sawNonQuotaError = true;
+          setStage3TupleCooldown(provider, keyIdx, candidateModel, 30_000);
           onLog?.(
-            '[Stage 3] gemini-4-hydrogen hit 3 consecutive transient errors (timeout/network/5xx) — temporarily falling back to gemini-3.8-flash for this batch',
+            `[Stage3] ${label} -> ${tierLabel} ${candidateModel} (Key #${keyIdx + 1}) | ${elapsedSec}s | HTTP ${effectiveStatus} — cascading`,
             'warn'
           );
-          leaveHydrogenThisBatch = true;
-          break;
         }
-        if (orderPos < orderedGeminiIndices.length - 1) {
-          onLog?.(
-            `[Gemini Pool] Key #${keyIdx + 1}/${geminiKeys.length} hit HTTP ${effectiveStatus} on ${candidateModel} (${label}). Rotating to next Gemini key...`,
-            'warn'
-          );
-          await abortableSleep(SERVER_503_BACKOFF_MS, shouldAbort, signal);
-        }
-        continue;
-      } else {
-        sawNonQuotaError = true;
-        sweepTransientNonRpmCount += 1;
-        rateLimitedKeyIndices.add(keyIdx);
-        if (candidateModel === 'gemini-4-hydrogen' && consecutiveHydrogenTransient >= 3) {
-          onLog?.(
-            '[Stage 3] gemini-4-hydrogen hit 3 consecutive HTTP/transient errors — temporarily falling back to gemini-3.8-flash for this batch',
-            'warn'
-          );
-          leaveHydrogenThisBatch = true;
-          break;
-        }
-      }
-
-      if (orderPos < orderedGeminiIndices.length - 1) {
-        onLog?.(
-          `[Gemini Pool] Key #${keyIdx + 1}/${geminiKeys.length} hit HTTP ${effectiveStatus} on ${candidateModel} (${label}). Rotating to next Gemini key...`,
-          'warn'
-        );
-        await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
       }
     }
 
-    if (leaveHydrogenThisBatch) {
-      mIdx++;
-      continue;
-    }
-
-    if (deadGeminiKeyIndices.size >= geminiKeys.length) {
-      break modelSweepLoop;
-    }
-
+    // Only wait on Pass 1 end if ALL tiers had zero immediately runnable keys and one cools down within <= 90s
     if (
-      everyKeyTerminalOnModel(
-        'gemini',
-        geminiKeys,
-        candidateModel,
-        modelSweepDeps.isRouterDeadKey,
-        deadGeminiKeyIndices
-      )
+      pass === 1 &&
+      hasNonTerminalTuple &&
+      Number.isFinite(soonestCrossTierWaitMs) &&
+      soonestCrossTierWaitMs > 0 &&
+      soonestCrossTierWaitMs <= 90_000
     ) {
-      mIdx++;
-      await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
-      continue;
-    }
-
-    const modelSweepAttempts = (transientSweepsPerModel.get(mIdx) ?? 0) + 1;
-    transientSweepsPerModel.set(mIdx, modelSweepAttempts);
-
-    // Hard Anti-Infinite-Loop Guard: if full sweep completed with 0 successes due to transient 5xx/400/timeout
-    // (either no RPM cooldowns, or >=3 transient errors / majority non-429 failures), advance mIdx++ for this batch only.
-    if (
-      sweepAttemptedCount > 0 &&
-      sweepTransientNonRpmCount > 0 &&
-      (sweepRpmCooldownCount === 0 ||
-        sweepTransientNonRpmCount >= 3 ||
-        sweepTransientNonRpmCount >= Math.ceil(sweepAttemptedCount / 2))
-    ) {
-      mIdx++;
-      if (mIdx < lockedGeminiChain.length) {
-        const nextModel = lockedGeminiChain[mIdx];
-        onLog?.(
-          `[Gemini Pool · Guard] Full sweep on ${candidateModel} finished with ${sweepTransientNonRpmCount} transient/HTTP error(s) — advancing to ${nextModel} for this batch.`,
-          'warn'
-        );
-        await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
-      }
-      continue;
-    }
-
-    const waitPlan = computeEarliestRunnableWaitMs(
-      'gemini',
-      geminiKeys,
-      candidateModel,
-      modelSweepDeps,
-      deadGeminiKeyIndices
-    );
-    if (
-      waitPlan.hasCandidate &&
-      waitPlan.minWaitMs > 0 &&
-      waitPlan.minWaitMs <= 120_000 &&
-      modelSweepAttempts < 3
-    ) {
-      onLog?.(
-        `[Gemini Pool · Option A] ${candidateModel} · တိုတောင်းဆုံး RPM slot ${Math.ceil(
-          waitPlan.minWaitMs / 1000
-        )}s စောင့်နေသည် (Model #2 သို့ မကျော်ပါ) — ${label}`,
-        'warn'
-      );
       await waitWithRpmCountdown({
-        waitMs: waitPlan.minWaitMs + 300,
+        waitMs: soonestCrossTierWaitMs + 350,
         label,
-        providerLabel: `Gemini ${candidateModel} (RPM slot)`,
+        providerLabel: 'Stage 3 Cascade (Next Ready Tier/Key)',
         progressPercent: params.progressPercent,
         onLog,
         onProgress: params.onProgress,
         shouldAbort,
         signal,
       });
-      continue modelSweepLoop;
-    }
-
-    mIdx++;
-    if (mIdx < lockedGeminiChain.length) {
-      const nextModel = lockedGeminiChain[mIdx];
-      onLog?.(
-        `[Gemini Pool] Model ${candidateModel} — key အားလုံး RPD/dead ဖြစ်သွားပါပြီ။ ${nextModel} သို့ ကူးပြောင်းမည်...`,
-        'warn'
-      );
-      await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
+    } else {
+      break;
     }
   }
-  }
 
-  if (deadGeminiKeyIndices.size >= geminiKeys.length) {
+  const allGeminiDead =
+    geminiKeys.length === 0 || deadGeminiKeyIndices.size >= geminiKeys.length;
+  const allGroqDead =
+    groqKeys.length === 0 || deadGroqKeyIndices.size >= groqKeys.length;
+
+  if (allGeminiDead && allGroqDead && (geminiKeys.length > 0 || groqKeys.length > 0)) {
     throw new Error(
-      `ထည့်သွင်းထားသော Gemini API Key အားလုံးသည် Free Tier သုံးခွင့်မရှိသော Project (HTTP 403) သို့မဟုတ် Key မှားယွင်းနေပါသည်။ API Key Monitor တွင် "Key အားလုံး Free Tier စစ်မည်" နှိပ်၍ စစ်ဆေးပါ။ [${lastError.slice(0, 180)}]`
+      `ထည့်သွင်းထားသော Gemini / Groq API Key အားလုံး မှားယွင်းနေပါသည် (HTTP 401/403)။ API Key Monitor တွင် စစ်ဆေးပါ။ [${lastError.slice(0, 180)}]`
     );
   }
+
   if ((sawServerOverload || sawTimeout) && !sawQuotaExhausted) {
     throw new Error(
-      `Google Gemini Server ခေတ္တဝန်အားများနေပါသည် (HTTP 503 High Demand / Timeout — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ စက္ကန့်အနည်းငယ်စောင့်ပြီး Resume ပြန်နှိပ်ပါ။`
+      `AI_ROUTER_TIMEOUT_OR_JSON: Stage 3 Cascade (4 Tiers) တွင် Server Overload / Timeout ဖြစ်ပွားနေပါသည်။ [${lastError.slice(0, 180)}]`
     );
   }
+
   if (!sawQuotaExhausted && sawNonQuotaError) {
     throw new Error(
-      `Google Gemini (${lockedGeminiChain.join(' -> ')}) ${label} တွင် Request/Response အမှားဖြစ်ပွားပါသည် (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ [${lastError.slice(0, 180)}]`
-    );
-  }
-  const everyKeyTerminalOnChain = lockedGeminiChain.every((modelName) =>
-    everyKeyTerminalOnModel(
-      'gemini',
-      geminiKeys,
-      modelName,
-      modelSweepDeps.isRouterDeadKey,
-      deadGeminiKeyIndices
-    )
-  );
-
-  if (sawQuotaExhausted && !everyKeyTerminalOnChain) {
-    const retryHintSec = minTransientRetrySec ?? 60;
-    throw new Error(
-      `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${lockedGeminiChain.join(' -> ')}) · 1-Min RPM]: ${label} အတွက် Gemini API Key များတွင် ၁ မိနစ် RPM နှုန်းထား ခေတ္တပြည့်သွားပါသည် (နေ့စဉ် RPD ကုန်ခြင်းမဟုတ်ပါ)။ ~${retryHintSec}s စောင့်ပြီး Resume ပြန်နှိပ်ပါ (သို့) Gemini Key ထပ်ထည့်ပါ။ [${lastError.slice(0, 180)}]`
+      `Stage 3 Cascade ${label} တွင် Request/Response အမှားဖြစ်ပွားပါသည် (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ [${lastError.slice(0, 180)}]`
     );
   }
 
-  if (everyKeyTerminalOnChain && (sawExplicitDailyRpdOnly || sawQuotaExhausted)) {
-    throw new Error(
-      `STAGE_POOL_EXHAUSTED [Gemini Burmese Writer (${lockedGeminiChain.join(' -> ')})]: ${label} အတွက် Gemini API Key အားလုံး (${lockedGeminiChain.join(' နှင့် ')}) တွင် နေ့စဉ် RPD/Quota ပြည့်သွားပါပြီ။ Gemini API Key အသစ်ထပ်ထည့်ပါ သို့မဟုတ် ခေတ္တစောင့်ပြီး Resume နှိပ်ပါ။ (All Gemini API keys exhausted across ${lockedGeminiChain.join(' -> ')}. Add a new Gemini API key or wait briefly and click Resume.) [${lastError.slice(0, 180)}]`
-    );
-  }
-
+  const retryHintSec = minTransientRetrySec ?? 60;
   throw new Error(
-    `Google Gemini (${lockedGeminiChain.join(' -> ')}) ${label} တွင် Request/Response အမှားဖြစ်ပွားပါသည် (Quota ပြည့်ခြင်းမဟုတ်ပါ)။ [${lastError.slice(0, 180)}]`
+    `STAGE_POOL_EXHAUSTED [Stage 3 Cascade (4 Tiers)]: ${label} အတွက် Gemini (3 Tiers) နှင့် Groq (Tier 4) Key များ ${
+      sawExplicitDailyRpdOnly ? 'RPD' : 'RPM/Cooldown'
+    } ပြည့်သွားပါပြီ (~${retryHintSec}s စောင့်ပြီး Resume နှိပ်ပါ)။ [${lastError.slice(0, 180)}]`
   );
 }
 

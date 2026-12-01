@@ -244,16 +244,29 @@ function loadInitialSettings(): AppSettings {
     localStorage.getItem(QUALITY_DEFAULTS_MIGRATION_KEY) === 'true';
   const QUALITY_ENGINE_V3_MIGRATION_KEY = 'subtitle_quality_engine_v3_migrated';
   const alreadyMigratedV3 = localStorage.getItem(QUALITY_ENGINE_V3_MIGRATION_KEY) === 'true';
+  const STAGE3_BATCH70_MIGRATION_KEY = 'subtitle_stage3_batch70_v1_migrated';
+  const alreadyMigratedBatch70 =
+    localStorage.getItem(STAGE3_BATCH70_MIGRATION_KEY) === 'true';
 
   const rawGeminiBatch = Number(localStorage.getItem(STORAGE_KEYS.GEMINI_BATCH_SIZE));
-  let geminiBatchSize =
-    Number.isFinite(rawGeminiBatch) && rawGeminiBatch >= 10
-      ? Math.max(10, Math.min(60, Math.round(rawGeminiBatch)))
-      : 35;
-  if (!alreadyMigratedQualityDefaults && rawGeminiBatch === 30) {
-    geminiBatchSize = 35;
+  const hasSavedGeminiBatch =
+    localStorage.getItem(STORAGE_KEYS.GEMINI_BATCH_SIZE) !== null &&
+    Number.isFinite(rawGeminiBatch) &&
+    rawGeminiBatch >= 10;
+  let geminiBatchSize = hasSavedGeminiBatch
+    ? Math.max(10, Math.min(80, Math.round(rawGeminiBatch)))
+    : 70;
+  if (!alreadyMigratedBatch70) {
+    if (!hasSavedGeminiBatch || rawGeminiBatch === 20 || rawGeminiBatch === 30 || rawGeminiBatch === 35) {
+      geminiBatchSize = 70;
+      try {
+        localStorage.setItem(STORAGE_KEYS.GEMINI_BATCH_SIZE, '70');
+      } catch {
+        // ignore storage quota errors
+      }
+    }
     try {
-      localStorage.setItem(STORAGE_KEYS.GEMINI_BATCH_SIZE, '35');
+      localStorage.setItem(STAGE3_BATCH70_MIGRATION_KEY, 'true');
     } catch {
       // ignore storage quota errors
     }
@@ -395,7 +408,7 @@ function persistAppSettingsToLocalStorage(s: AppSettings): void {
     );
     localStorage.setItem(
       STORAGE_KEYS.GEMINI_BATCH_SIZE,
-      String(s.geminiBatchSize ?? 35)
+      String(s.geminiBatchSize ?? 70)
     );
     localStorage.setItem(
       STORAGE_KEYS.GROQ_CHUNK_MINUTES,
@@ -1374,7 +1387,7 @@ export function useWorkspacePersistence() {
       ),
       geminiBatchSize: Math.max(
         10,
-        Math.min(60, Math.round(newSettings.geminiBatchSize ?? 35))
+        Math.min(80, Math.round(newSettings.geminiBatchSize ?? 70))
       ),
       groqChunkMinutes: Math.max(
         1,

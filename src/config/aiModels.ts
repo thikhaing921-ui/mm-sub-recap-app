@@ -17,6 +17,17 @@ export const GEMINI_QUALITY_TRANSLATE_MODELS: readonly GeminiModelOption[] = [
   'gemini-3.8-flash',
 ] as const;
 
+export const STAGE3_GEMINI_TRANSLATE_MODELS: readonly GeminiModelOption[] = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+] as const;
+
+export const STAGE3_GROQ_TRANSLATE_MODELS: readonly string[] = [
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.8-27b',
+] as const;
+
 export const GEMINI_VISION_OCR_MODELS: readonly GeminiModelOption[] = [
   'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
@@ -65,6 +76,21 @@ export function resolveSupportedGeminiTranslationModel(requestedModel?: string):
     return clean as GeminiModelOption;
   }
   return GEMINI_TRANSLATE_PRIMARY_MODEL;
+}
+
+export function resolveSupportedStage3GeminiTranslationModel(
+  requestedModel?: string
+): GeminiModelOption {
+  const clean = (requestedModel || '').trim();
+  if ((STAGE3_GEMINI_TRANSLATE_MODELS as readonly string[]).includes(clean)) {
+    return clean as GeminiModelOption;
+  }
+  return GEMINI_TRANSLATE_PRIMARY_MODEL;
+}
+
+export function buildStage3GeminiModelChain(preferredModel?: string): GeminiModelOption[] {
+  const primary = resolveSupportedStage3GeminiTranslationModel(preferredModel);
+  return Array.from(new Set<GeminiModelOption>([primary, ...STAGE3_GEMINI_TRANSLATE_MODELS]));
 }
 
 export function buildGeminiQualityModelChain(preferredModel?: string): GeminiModelOption[] {

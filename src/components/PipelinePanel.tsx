@@ -1995,7 +1995,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                     {isMy ? 'အဆင့်မြင့် Engine ချိန်ညှိမှု (Advanced)' : 'Advanced Engine'}
                   </p>
                   <p className="text-[10px] text-slate-400 font-mono-tabular truncate">
-                    Auto · {settings.geminiModel} · {settings.geminiBatchSize ?? 20}L · {leadInMs}/
+                    Auto · {settings.geminiModel} · {settings.geminiBatchSize ?? 70}L · {leadInMs}/
                     {lingerMs}ms
                   </p>
                 </div>
@@ -2022,7 +2022,7 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                         geminiModel: 'gemini-4-hydrogen',
                         whisperModel: 'whisper-large-v3',
                         chunkCooldownSeconds: 12,
-                        geminiBatchSize: 20,
+                        geminiBatchSize: 70,
                         groqChunkMinutes: 5,
                         subtitleLeadInMs: 50,
                         subtitleLingerMs: 450,
@@ -2106,14 +2106,14 @@ export const PipelinePanel: React.FC<PipelinePanelProps> = ({
                     <label className="space-y-1">
                       <span className="block text-[10px] text-slate-400">Batch</span>
                       <select
-                        value={settings.geminiBatchSize ?? 20}
+                        value={settings.geminiBatchSize ?? 70}
                         disabled={isProcessing}
                         onChange={(e) =>
                           updatePartial({ geminiBatchSize: Number(e.target.value) })
                         }
                         className="w-full bg-slate-900 border border-slate-800 rounded px-1.5 py-1 text-[11px] text-slate-200 font-mono-tabular"
                       >
-                        {[15, 20, 30, 35, 45].map((n) => (
+                        {[20, 35, 45, 70].map((n) => (
                           <option key={n} value={n}>
                             {n}L
                           </option>

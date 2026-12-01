@@ -194,8 +194,8 @@ export const PreFlightQuotaBar: React.FC<PreFlightQuotaBarProps> = ({
       typeof settings.geminiBatchSize === 'number' &&
       Number.isFinite(settings.geminiBatchSize) &&
       settings.geminiBatchSize >= 10
-        ? Math.max(10, Math.min(50, Math.round(settings.geminiBatchSize)))
-        : 20;
+        ? Math.max(10, Math.min(80, Math.round(settings.geminiBatchSize)))
+        : 70;
 
     const estGroqChunks =
       !hasAudioCache && estDurationMin > 0

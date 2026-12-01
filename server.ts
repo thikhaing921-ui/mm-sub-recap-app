@@ -129,9 +129,11 @@ async function startServer() {
 
   startTempMediaGarbageCollector();
 
-  app.listen(PORT, HOST, () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(`Server running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   });
+  httpServer.requestTimeout = 180_000;
+  httpServer.setTimeout(180_000);
 }
 
 startServer();

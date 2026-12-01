@@ -5,6 +5,7 @@ import {
   DEFAULT_SERVER_STT_TIMEOUT_MS,
   DEFAULT_SERVER_VISION_TIMEOUT_MS,
   GEMINI_QUALITY_TRANSLATE_MODELS,
+  STAGE3_GEMINI_TRANSLATE_MODELS,
   GEMINI_VISION_OCR_MODELS,
   GROQ_TEXT_FREE_MODELS,
   GROQ_VISION_FREE_MODELS,
@@ -33,6 +34,7 @@ import {
   markModelUnsupportedForKey,
   markServerKeyDead,
   resolveSupportedModel,
+  resolveSupportedStage3GeminiTranslationModel,
   resolveSupportedTranslationModel,
   withHardTimeout,
 } from '../shared.ts';
@@ -195,16 +197,16 @@ export function createGeminiRouter(): Router {
         return;
       }
 
-      const selectedModel = resolveSupportedTranslationModel(model);
+      const selectedModel = resolveSupportedStage3GeminiTranslationModel(model);
       const isEnglishSource = sourceLang === 'en';
       const safeTimeoutMs =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)
-          ? Math.max(5000, Math.min(55_000, Math.round(timeoutMs)))
-          : DEFAULT_SERVER_AI_TIMEOUT_MS;
+          ? Math.max(5000, Math.min(120_000, Math.round(timeoutMs)))
+          : 115_000;
       const safeMaxModels =
         typeof maxModelAttempts === 'number' && Number.isFinite(maxModelAttempts)
-          ? Math.max(1, Math.min(GEMINI_QUALITY_TRANSLATE_MODELS.length, Math.round(maxModelAttempts)))
-          : GEMINI_QUALITY_TRANSLATE_MODELS.length;
+          ? Math.max(1, Math.min(STAGE3_GEMINI_TRANSLATE_MODELS.length, Math.round(maxModelAttempts)))
+          : STAGE3_GEMINI_TRANSLATE_MODELS.length;
 
       const responseSchema = singleLanguageOnly
         ? {
@@ -243,10 +245,11 @@ export function createGeminiRouter(): Router {
         geminiApiKeyPool,
         {
           pinnedApiKey,
-          modelChain: GEMINI_QUALITY_TRANSLATE_MODELS,
+          modelChain: STAGE3_GEMINI_TRANSLATE_MODELS,
           timeoutMs: safeTimeoutMs,
           maxModelAttempts: safeMaxModels,
-          thinkingMode: 'light',
+          thinkingMode: 'minimal_translate',
+          maxOutputTokens: 8192,
         }
       );
 
@@ -787,7 +790,7 @@ export function createGeminiRouter(): Router {
         typeof maxTokens === 'number' && Number.isFinite(maxTokens)
           ? Math.max(64, Math.min(16384, Math.round(maxTokens)))
           : undefined;
-      const maxAllowedTimeoutMs = mode === 'vision' ? DEFAULT_SERVER_VISION_TIMEOUT_MS : 35_000;
+      const maxAllowedTimeoutMs = mode === 'vision' ? DEFAULT_SERVER_VISION_TIMEOUT_MS : 120_000;
       const defaultModeTimeoutMs =
         mode === 'vision' ? DEFAULT_SERVER_VISION_TIMEOUT_MS : DEFAULT_SERVER_AI_TIMEOUT_MS;
       const safeTimeoutMs =

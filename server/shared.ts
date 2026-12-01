@@ -14,11 +14,13 @@ import {
   GEMINI_FAST_FREE_MODELS,
   GEMINI_GENERAL_TEXT_MODELS,
   GEMINI_QUALITY_TRANSLATE_MODELS,
+  STAGE3_GEMINI_TRANSLATE_MODELS,
   GEMINI_VISION_OCR_MODELS,
   GROQ_TEXT_MODELS as GROQ_TEXT_FREE_MODELS,
   GROQ_VISION_OCR_MODELS as GROQ_VISION_FREE_MODELS,
   resolveSupportedGeminiModel,
   resolveSupportedGeminiTranslationModel,
+  resolveSupportedStage3GeminiTranslationModel,
 } from '../src/config/aiModels.ts';
 import { computeNextPacificMidnightOr12hExpiryMs } from '../src/utils/keyHealthStore.ts';
 
@@ -583,6 +585,7 @@ export function clearAllServerKeyHealth(): void {
   serverKeyModelRpdUntil.clear();
   serverKeyModelCallTimestamps.clear();
   unsupportedModelCache.clear();
+  stage3ModelsRejectingThinkingConfig.clear();
 }
 
 export async function sleepServerAbortable(
@@ -599,12 +602,16 @@ export async function sleepServerAbortable(
 
 export {
   GEMINI_QUALITY_TRANSLATE_MODELS,
+  STAGE3_GEMINI_TRANSLATE_MODELS,
   GEMINI_VISION_OCR_MODELS,
   GEMINI_GENERAL_TEXT_MODELS,
   GEMINI_FAST_FREE_MODELS,
   GROQ_VISION_FREE_MODELS,
   GROQ_TEXT_FREE_MODELS,
+  resolveSupportedStage3GeminiTranslationModel,
 };
+
+const stage3ModelsRejectingThinkingConfig = new Set<string>();
 
 export const DEFAULT_SERVER_AI_TIMEOUT_MS = 45_000;
 export const DEFAULT_SERVER_VISION_TIMEOUT_MS = 30_000;
@@ -757,8 +764,9 @@ export interface GeminiJsonFallbackOptions {
   pinnedApiKey?: string;
   modelChain?: readonly string[];
   disableThinking?: boolean;
-  /** 'light' = fast 512-token/LOW budget for Burmese translation nuance; 'none' = 0-budget for fast JSON/OCR */
-  thinkingMode?: 'light' | 'none' | 'default';
+  /** 'minimal_translate' = Stage 3 zero/lowest thinking + 400 fallback cache; 'light' = Recap 512/LOW budget; 'none' = OCR 0-budget */
+  thinkingMode?: 'light' | 'none' | 'minimal_translate' | 'default';
+  maxOutputTokens?: number;
 }
 
 export async function generateJsonWithModelFallback(
@@ -777,11 +785,13 @@ export async function generateJsonWithModelFallback(
   );
   const safeTimeoutMs =
     typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
-      ? Math.max(5000, Math.min(55_000, Math.round(options.timeoutMs)))
+      ? Math.max(5000, Math.min(125_000, Math.round(options.timeoutMs)))
       : DEFAULT_SERVER_AI_TIMEOUT_MS;
   const activeBucketChain =
     options.modelChain && options.modelChain.length > 0
       ? options.modelChain
+      : options.thinkingMode === 'minimal_translate'
+      ? STAGE3_GEMINI_TRANSLATE_MODELS
       : options.thinkingMode === 'light'
       ? GEMINI_QUALITY_TRANSLATE_MODELS
       : GEMINI_FAST_FREE_MODELS;
@@ -799,8 +809,14 @@ export async function generateJsonWithModelFallback(
     Math.min(orderedChain.length, Math.round(options.maxModelAttempts ?? orderedChain.length))
   );
   const fullChain = maxAttemptsCap === 1 ? orderedChain.slice(0, 1) : orderedChain;
-  const resolvedThinkingMode: 'light' | 'none' | 'default' =
+  const resolvedThinkingMode: 'light' | 'none' | 'minimal_translate' | 'default' =
     options.thinkingMode ?? (options.disableThinking !== false ? 'none' : 'default');
+  const resolvedMaxOutputTokens =
+    typeof options.maxOutputTokens === 'number' &&
+    Number.isFinite(options.maxOutputTokens) &&
+    options.maxOutputTokens > 0
+      ? Math.max(256, Math.min(65536, Math.round(options.maxOutputTokens)))
+      : undefined;
 
   let lastError: unknown = null;
   let lastRateLimitError: unknown = null;
@@ -868,12 +884,31 @@ export async function generateJsonWithModelFallback(
       }
 
       const isGemini4Model = candidateModel.startsWith('gemini-4-');
-      // Gemini 4 models use ThinkingLevel (LOW/MEDIUM/HIGH), NOT thinkingBudget.
-      const configVariants: Array<{
+      // Gemini 4 models use ThinkingLevel (MINIMAL/LOW), 3.x uses thinkingBudget: 0.
+      const rawConfigVariants: Array<{
         thinking: 'budget_light' | 'level_low' | 'budget_zero' | 'minimal' | 'omitted';
         useSchema: boolean;
       }> =
-        resolvedThinkingMode === 'light'
+        resolvedThinkingMode === 'minimal_translate'
+          ? stage3ModelsRejectingThinkingConfig.has(candidateModel)
+            ? [
+                { thinking: 'omitted', useSchema: true },
+                { thinking: 'omitted', useSchema: false },
+              ]
+            : isGemini4Model
+            ? [
+                { thinking: 'minimal', useSchema: true },
+                { thinking: 'level_low', useSchema: true },
+                { thinking: 'omitted', useSchema: true },
+                { thinking: 'omitted', useSchema: false },
+              ]
+            : [
+                { thinking: 'budget_zero', useSchema: true },
+                { thinking: 'minimal', useSchema: true },
+                { thinking: 'omitted', useSchema: true },
+                { thinking: 'omitted', useSchema: false },
+              ]
+          : resolvedThinkingMode === 'light'
           ? isGemini4Model
             ? [
                 { thinking: 'level_low', useSchema: true },
@@ -906,6 +941,15 @@ export async function generateJsonWithModelFallback(
               { thinking: 'omitted', useSchema: false },
             ];
 
+      const configVariants =
+        resolvedThinkingMode === 'minimal_translate'
+          ? rawConfigVariants.filter(
+              (v) =>
+                v.thinking === 'omitted' ||
+                !stage3ModelsRejectingThinkingConfig.has(`${candidateModel}:${v.thinking}`)
+            )
+          : rawConfigVariants;
+
       const requestDeadlineAt = Date.now() + safeTimeoutMs;
       for (let vIdx = 0; vIdx < configVariants.length; vIdx++) {
         if (Date.now() >= requestDeadlineAt) break;
@@ -929,6 +973,7 @@ export async function generateJsonWithModelFallback(
               contents,
               config: {
                 systemInstruction: systemInstruction || undefined,
+                ...(resolvedMaxOutputTokens ? { maxOutputTokens: resolvedMaxOutputTokens } : {}),
                 ...(variant.useSchema
                   ? { responseMimeType: 'application/json', responseSchema }
                   : { responseMimeType: 'application/json' }),
@@ -971,11 +1016,25 @@ export async function generateJsonWithModelFallback(
             break; // try next key/model immediately
           }
 
+          const lowerMsg = msg.toLowerCase();
+          const isThinkingConfigRejected =
+            variant.thinking !== 'omitted' &&
+            (msg.includes('400') || msg.includes('INVALID_ARGUMENT')) &&
+            (lowerMsg.includes('thinking') || lowerMsg.includes('budget'));
+
+          if (isThinkingConfigRejected) {
+            stage3ModelsRejectingThinkingConfig.add(`${candidateModel}:${variant.thinking}`);
+            if (resolvedThinkingMode === 'minimal_translate') {
+              stage3ModelsRejectingThinkingConfig.add(candidateModel);
+            }
+          }
+
           const isConfigRejected =
-            msg.toLowerCase().includes('thinking') ||
+            isThinkingConfigRejected ||
+            lowerMsg.includes('thinking') ||
             msg.includes('INVALID_ARGUMENT') ||
-            msg.toLowerCase().includes('response_schema') ||
-            msg.toLowerCase().includes('responsemimetype');
+            lowerMsg.includes('response_schema') ||
+            lowerMsg.includes('responsemimetype');
 
           if (isConfigRejected && vIdx < configVariants.length - 1) {
             continue; // try next thinking/schema variant on this same model

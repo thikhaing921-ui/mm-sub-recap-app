@@ -41,8 +41,8 @@ import {
   getGeminiTranslateWorkerCount,
 } from './aiTaskRouter';
 
-const DEFAULT_BATCH_SIZE = 35;
-const SUB_BATCH_FALLBACK_SIZE = 10;
+const DEFAULT_BATCH_SIZE = 70;
+const MIN_SELF_HEAL_SPLIT_FLOOR = 20;
 const CONTEXT_WINDOW_SIZE = 8;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -327,14 +327,14 @@ export async function translateSubtitlesInBatches(
   const singleLanguageOnly =
     targetLanguage === 'myanmar' && !options.onlyMissingEnglish;
 
-  const smartDefaultBatchSize = singleLanguageOnly ? DEFAULT_BATCH_SIZE : 28;
+  const smartDefaultBatchSize = DEFAULT_BATCH_SIZE;
   const requestedBatchSize =
     typeof options.batchSize === 'number' && Number.isFinite(options.batchSize)
       ? Math.round(options.batchSize)
       : undefined;
   const resolvedBatchSize =
     requestedBatchSize !== undefined ? requestedBatchSize : smartDefaultBatchSize;
-  const effectiveBatchSize = Math.max(10, Math.min(50, resolvedBatchSize));
+  const effectiveBatchSize = Math.max(10, Math.min(80, resolvedBatchSize));
   const interChunkDelaySec = Math.max(
     0,
     Math.min(30, Math.round(options.interChunkDelaySeconds ?? 12))
@@ -676,92 +676,133 @@ export async function translateSubtitlesInBatches(
       return newlyMatched;
     };
 
-    let matchedCount = 0;
-    try {
-      const translatedItems = await callServerGeminiWithRetry(
-        model,
-        systemInstruction,
-        buildBatchPrompt(batchPayload),
-        episodeSourceLang,
-        onLog,
-        batchLabel,
-        options.shouldAbort,
-        singleLanguageOnly,
-        onProgress,
-        pct
+    const shouldSplitSliceOnError = (errMsg: string): boolean => {
+      if (errMsg === 'PIPELINE_PAUSED_BY_USER') return false;
+      const lower = errMsg.toLowerCase();
+      return (
+        lower.includes('ai_router_timeout_or_json') ||
+        lower.includes('gateway_html_error') ||
+        lower.includes('malformed json') ||
+        lower.includes('json') ||
+        lower.includes('schema') ||
+        lower.includes('truncat') ||
+        lower.includes('empty') ||
+        lower.includes('mismatch') ||
+        lower.includes('timed out') ||
+        lower.includes('timeout') ||
+        errMsg.includes('502') ||
+        errMsg.includes('504')
       );
-      matchedCount = applyTranslatedItemsToWorkingSegments(translatedItems, true);
-    } catch (batchErr) {
-      const errMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
-      if (errMsg === 'PIPELINE_PAUSED_BY_USER') {
-        throw batchErr;
+    };
+
+    const translateSliceWithSelfHealing = async (
+      slicePayload: typeof batchPayload,
+      sliceLabel: string
+    ): Promise<number> => {
+      if (options.shouldAbort?.()) {
+        throw new Error('PIPELINE_PAUSED_BY_USER');
       }
-      const canSplitBatch =
-        batchPayload.length > SUB_BATCH_FALLBACK_SIZE &&
-        (errMsg.includes('AI_ROUTER_TIMEOUT_OR_JSON') ||
-          errMsg.includes('GATEWAY_HTML_ERROR') ||
-          errMsg.includes('malformed JSON') ||
-          errMsg.includes('502') ||
-          errMsg.includes('503') ||
-          errMsg.includes('504') ||
-          errMsg.toLowerCase().includes('timed out') ||
-          errMsg.toLowerCase().includes('timeout'));
-
-      if (!canSplitBatch) {
-        throw batchErr;
-      }
-
-      onProgress(
-        pct,
-        `⚡ ${batchLabel} · Splitting into ${SUB_BATCH_FALLBACK_SIZE}-line sub-batches for faster recovery...`
+      const firstSliceGlobalIdx = workingSegments.findIndex(
+        (s) => s.id === slicePayload[0].id
       );
-      onLog(
-        `[Auto-Split Recovery] ${batchLabel} hit timeout/JSON limit. Splitting into smaller ${SUB_BATCH_FALLBACK_SIZE}-line sub-batches with instant checkpoint saving...`,
-        'warn'
-      );
+      const sliceContext =
+        firstSliceGlobalIdx >= 0
+          ? buildPreviousContextLines(firstSliceGlobalIdx)
+          : previousContextLines;
+      const expectedIds = new Set(slicePayload.map((item) => item.id));
 
-      const totalSubSlices = Math.ceil(batchPayload.length / SUB_BATCH_FALLBACK_SIZE);
-      for (let sIdx = 0; sIdx < batchPayload.length; sIdx += SUB_BATCH_FALLBACK_SIZE) {
-        if (options.shouldAbort?.()) {
-          throw new Error('PIPELINE_PAUSED_BY_USER');
-        }
-        const subNum = Math.floor(sIdx / SUB_BATCH_FALLBACK_SIZE) + 1;
-        const subSlice = batchPayload.slice(sIdx, sIdx + SUB_BATCH_FALLBACK_SIZE);
-        const subFirstGlobalIdx = workingSegments.findIndex((s) => s.id === subSlice[0].id);
-        const freshSubContext =
-          subFirstGlobalIdx >= 0
-            ? buildPreviousContextLines(subFirstGlobalIdx)
-            : previousContextLines;
-        const subLabel = `${batchLabel} [Sub ${subNum}/${totalSubSlices}]`;
-        onProgress(pct, `Translating ${subLabel} (${subSlice.length} lines)...`);
-        const subItems = await callServerGeminiWithRetry(
+      let splitNeeded = false;
+      let splitReason = '';
+
+      try {
+        const translatedItems = await callServerGeminiWithRetry(
           model,
           systemInstruction,
-          buildBatchPrompt(subSlice, freshSubContext),
+          buildBatchPrompt(slicePayload, sliceContext),
           episodeSourceLang,
           onLog,
-          subLabel,
+          sliceLabel,
           options.shouldAbort,
           singleLanguageOnly,
           onProgress,
           pct
         );
-        matchedCount += applyTranslatedItemsToWorkingSegments(subItems, true);
 
-        const hasMoreSubSlices = sIdx + SUB_BATCH_FALLBACK_SIZE < batchPayload.length;
-        if (hasMoreSubSlices && interChunkDelaySec > 0) {
-          await applySmartInterBatchPacing({
-            profile: 'burmese_translate',
-            sameKeyCooldownSeconds: Math.min(6, Math.max(2, Math.floor(interChunkDelaySec / 2))),
-            nextLabel: `${batchLabel} [Sub ${subNum + 1}/${totalSubSlices}]`,
-            progressPercent: pct,
-            onLog,
-            onProgress,
-            shouldAbort: options.shouldAbort,
-          });
+        const validById = new Map<number, GeminiTranslatedItem>();
+        if (Array.isArray(translatedItems)) {
+          for (const item of translatedItems) {
+            const numId = Number(item?.id);
+            if (!expectedIds.has(numId)) continue;
+            const hasPrimary =
+              (typeof item?.burmese === 'string' && item.burmese.trim().length > 0) ||
+              (typeof item?.slang === 'string' && item.slang.trim().length > 0);
+            const hasSecondary =
+              (typeof item?.secondary === 'string' && item.secondary.trim().length > 0) ||
+              (typeof item?.english === 'string' && item.english.trim().length > 0) ||
+              (typeof item?.chinese === 'string' && item.chinese.trim().length > 0);
+            if (options.onlyMissingEnglish ? hasSecondary : hasPrimary) {
+              validById.set(numId, { ...item, id: numId });
+            }
+          }
+        }
+
+        if (
+          validById.size < slicePayload.length &&
+          slicePayload.length > MIN_SELF_HEAL_SPLIT_FLOOR
+        ) {
+          splitNeeded = true;
+          splitReason = `missing/mismatched line count (${validById.size}/${slicePayload.length})`;
+        } else {
+          // Merge validated results strictly in original index order via workingSegments[startIdx..endIdx]
+          const orderedItems = slicePayload
+            .map((p) => validById.get(p.id))
+            .filter((it): it is GeminiTranslatedItem => Boolean(it));
+          return applyTranslatedItemsToWorkingSegments(orderedItems, true);
+        }
+      } catch (sliceErr) {
+        const errMsg = sliceErr instanceof Error ? sliceErr.message : String(sliceErr);
+        if (errMsg === 'PIPELINE_PAUSED_BY_USER') {
+          throw sliceErr;
+        }
+        if (
+          slicePayload.length > MIN_SELF_HEAL_SPLIT_FLOOR &&
+          shouldSplitSliceOnError(errMsg)
+        ) {
+          splitNeeded = true;
+          splitReason = errMsg.slice(0, 120);
+        } else {
+          throw sliceErr;
         }
       }
-    }
+
+      if (splitNeeded && slicePayload.length > MIN_SELF_HEAL_SPLIT_FLOOR) {
+        const mid = Math.ceil(slicePayload.length / 2);
+        const leftHalf = slicePayload.slice(0, mid);
+        const rightHalf = slicePayload.slice(mid);
+        onProgress(
+          pct,
+          `⚡ ${sliceLabel} · Self-Heal Split (${leftHalf.length} + ${rightHalf.length} lines)...`
+        );
+        onLog(
+          `[Stage3 Self-Heal Split] ${sliceLabel} (${slicePayload.length}L) splitting sequentially into ${leftHalf.length}+${rightHalf.length} (${splitReason})...`,
+          'warn'
+        );
+        // Sequential execution (no Promise.all) to protect Free Tier RPM/TPM
+        const leftMatched = await translateSliceWithSelfHealing(
+          leftHalf,
+          `${sliceLabel} [1/2 · ${leftHalf.length}L]`
+        );
+        const rightMatched = await translateSliceWithSelfHealing(
+          rightHalf,
+          `${sliceLabel} [2/2 · ${rightHalf.length}L]`
+        );
+        return leftMatched + rightMatched;
+      }
+
+      return 0;
+    };
+
+    let matchedCount = await translateSliceWithSelfHealing(batchPayload, batchLabel);
 
     // Automatic missing-line repair if any line IDs were omitted from this batch
     const stillMissingPayload = batchPayload.filter((p) => {
