@@ -807,6 +807,10 @@ export async function generateJsonWithModelFallback(
   let sawExplicitDailyRpd = false;
   let sawServerOverload = false;
   const deadKeyIndices = new Set<number>();
+  let skippedDeadKeyCount = 0;
+  let skippedDailyRpdCount = 0;
+  let skippedUnsupportedCount = 0;
+  let skippedRpmCount = 0;
   let attemptedLiveModelsCount = 0;
   const rrStartIdx = nextServerRrStartIndex('gemini', clients.length);
   const clientPinnedKey = Boolean(options.pinnedApiKey?.trim());
@@ -837,12 +841,15 @@ export async function generateJsonWithModelFallback(
       const { client, keyFingerprint } = clients[clientIdx];
       if (isServerKeyDead('gemini', keyFingerprint)) {
         deadKeyIndices.add(clientIdx);
+        skippedDeadKeyCount++;
         continue;
       }
-      if (
-        isModelUnsupportedForKey(keyFingerprint, candidateModel) ||
-        isServerKeyModelDailyExhausted('gemini', keyFingerprint, candidateModel)
-      ) {
+      if (isModelUnsupportedForKey(keyFingerprint, candidateModel)) {
+        skippedUnsupportedCount++;
+        continue;
+      }
+      if (isServerKeyModelDailyExhausted('gemini', keyFingerprint, candidateModel)) {
+        skippedDailyRpdCount++;
         continue;
       }
 
@@ -853,6 +860,7 @@ export async function generateJsonWithModelFallback(
           if (rpmWaitMs <= 18_000) {
             await sleepServerAbortable(rpmWaitMs);
           } else {
+            skippedRpmCount++;
             rateLimitedKeyIndices.add(clientIdx);
             continue;
           }
@@ -898,7 +906,10 @@ export async function generateJsonWithModelFallback(
               { thinking: 'omitted', useSchema: false },
             ];
 
+      const requestDeadlineAt = Date.now() + safeTimeoutMs;
       for (let vIdx = 0; vIdx < configVariants.length; vIdx++) {
+        if (Date.now() >= requestDeadlineAt) break;
+        const remainingTimeoutMs = Math.max(3_000, requestDeadlineAt - Date.now());
         const variant = configVariants[vIdx];
         try {
           const thinkingPatch =
@@ -924,7 +935,7 @@ export async function generateJsonWithModelFallback(
                 ...thinkingPatch,
               },
             }),
-            safeTimeoutMs,
+            remainingTimeoutMs,
             `Gemini JSON (${candidateModel})`
           );
 
@@ -1031,6 +1042,29 @@ export async function generateJsonWithModelFallback(
     throw new Error(
       `Google Gemini Server ခေတ္တဝန်အားများနေပါသည် (HTTP 503 High Demand — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ စက္ကန့်အနည်းငယ်စောင့်ပြီး Resume ပြန်နှိပ်ပါ။`
     );
+  }
+  if (!lastError) {
+    if (skippedDeadKeyCount > 0 && deadKeyIndices.size >= clients.length) {
+      throw new Error(
+        `403 API_KEY_INVALID: Provided Gemini API key(s) were previously marked invalid or lacked Free Tier access.`
+      );
+    }
+    if (skippedDailyRpdCount > 0 || skippedRpmCount > 0) {
+      const skipKind: 'rpm' | 'rpd' =
+        sawExplicitDailyRpd || skippedDailyRpdCount > 0 ? 'rpd' : 'rpm';
+      throw new Error(
+        formatGeminiPoolExhaustedError({
+          chain: fullChain,
+          kind: skipKind,
+          detail: 'All candidate keys are currently in server-side RPM/RPD cooldown.',
+        })
+      );
+    }
+    if (skippedUnsupportedCount > 0) {
+      throw new Error(
+        `404 NOT_FOUND: Model(s) [${fullChain.join(', ')}] not available for the provided API key(s).`
+      );
+    }
   }
   throw (
     lastError ||

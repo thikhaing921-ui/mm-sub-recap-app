@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express, { Router, Request, Response } from 'express';
 import fs from 'fs';
 import os from 'os';
@@ -742,6 +743,284 @@ async function downloadBilibiliStreamWithFallback(
     lastError ||
     new Error('Failed to download Bilibili stream from all available CDN mirrors.')
   );
+}
+
+const FFMPEG_HTTP_RECONNECT_ARGS = [
+  '-reconnect',
+  '1',
+  '-reconnect_streamed',
+  '1',
+  '-reconnect_at_eof',
+  '1',
+  '-reconnect_delay_max',
+  '5',
+  '-rw_timeout',
+  '15000000',
+] as const;
+
+type BilibiliPlayurlData = {
+  dash?: {
+    video?: Array<{
+      height?: number;
+      codecs?: string;
+      bandwidth?: number;
+      baseUrl?: string;
+      base_url?: string;
+      backupUrl?: string[];
+      backup_url?: string[];
+    }>;
+    audio?: Array<{
+      bandwidth?: number;
+      baseUrl?: string;
+      base_url?: string;
+      backupUrl?: string[];
+      backup_url?: string[];
+    }>;
+  };
+  durl?: Array<{ url?: string; backup_url?: string[]; length?: number; size?: number }>;
+};
+
+async function probeMediaDurationSec(filePath: string): Promise<number> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'default=noprint_wrappers=1:nokey=1',
+        filePath,
+      ],
+      { timeout: 15_000, maxBuffer: 2 * 1024 * 1024 }
+    );
+    const val = parseFloat(String(stdout || '').trim());
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function fetchBilibiliPlayurlData(
+  bvid: string,
+  cid: number,
+  desiredQn: number,
+  cookieHeader: string
+): Promise<BilibiliPlayurlData> {
+  const playHeaders: Record<string, string> = {
+    'User-Agent': BILIBILI_UA,
+    Referer: 'https://www.bilibili.com/',
+    ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+  };
+  const playResp = await fetch(
+    `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(
+      bvid
+    )}&cid=${cid}&qn=${desiredQn}&fnval=16&fourk=1`,
+    { headers: playHeaders }
+  );
+  const playJson = await readPlatformJson<{
+    code?: number;
+    message?: string;
+    data?: BilibiliPlayurlData;
+  }>(playResp, 'bilibili-playurl-section');
+
+  if (playJson.code !== 0 || !playJson.data) {
+    throw new Error(
+      `Bilibili PlayURL error: ${playJson.message || 'Unable to resolve video streams'}`
+    );
+  }
+  return playJson.data;
+}
+
+const bilibiliCacheDownloadsInFlight = new Map<
+  string,
+  Promise<
+    | { kind: 'dash'; videoPath: string; audioPath: string }
+    | { kind: 'durl'; durlPath: string }
+    | { kind: 'truncated_durl'; totalDurlSec: number }
+    | { kind: 'none' }
+  >
+>();
+
+async function downloadBilibiliStreamAtomic(
+  urls: string[],
+  destPath: string,
+  cookieHeader: string
+): Promise<void> {
+  const tmpPath = `${destPath}.${process.pid}.${Date.now()}.part`;
+  try {
+    await downloadBilibiliStreamWithFallback(urls, tmpPath, cookieHeader);
+    fs.renameSync(tmpPath, destPath);
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function ensureCachedBilibiliSectionSource(params: {
+  bvid: string;
+  cid: number;
+  preferredResolution: '480p' | '720p' | '1080p';
+  cookieHeader: string;
+  endSec: number;
+}): Promise<{
+  playData: BilibiliPlayurlData;
+  source:
+    | { kind: 'dash'; videoPath: string; audioPath: string }
+    | { kind: 'durl'; durlPath: string }
+    | { kind: 'truncated_durl'; totalDurlSec: number }
+    | { kind: 'none' };
+}> {
+  const { bvid, cid, preferredResolution, cookieHeader, endSec } = params;
+  const desiredQn =
+    preferredResolution === '1080p' ? 80 : preferredResolution === '480p' ? 32 : 64;
+  const maxH =
+    preferredResolution === '1080p' ? 1080 : preferredResolution === '480p' ? 480 : 720;
+
+  let playData = await fetchBilibiliPlayurlData(bvid, cid, desiredQn, cookieHeader);
+
+  const pickDashUrls = (data: BilibiliPlayurlData) => {
+    const dash = data.dash;
+    if (!dash?.video?.length || !dash?.audio?.length) return null;
+    const avcVideos = dash.video.filter(
+      (v) => (v.height || 0) <= maxH && /avc1/i.test(v.codecs || '')
+    );
+    const cappedVideos = dash.video.filter((v) => (v.height || 0) <= maxH);
+    const pool =
+      avcVideos.length > 0
+        ? avcVideos
+        : cappedVideos.length > 0
+        ? cappedVideos
+        : dash.video;
+    const chosenVideo = [...pool].sort(
+      (a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0)
+    )[0];
+    const chosenAudio = [...dash.audio].sort(
+      (a, b) => (a.bandwidth || 0) - (b.bandwidth || 0)
+    )[Math.min(1, dash.audio.length - 1)];
+    return {
+      vUrls: getOrderedBilibiliStreamUrls(chosenVideo),
+      aUrls: getOrderedBilibiliStreamUrls(chosenAudio),
+    };
+  };
+
+  // Guardrail #1: If playurl returned truncated durl (e.g., anonymous 575s cap on a 41m video),
+  // skip downloading it immediately and hand off straight to yt-dlp --download-sections.
+  if (!playData.dash?.video?.length && playData.durl?.length) {
+    const firstDurlSec = (Number(playData.durl[0]?.length) || 0) / 1000;
+    if (firstDurlSec > 0 && firstDurlSec < endSec - 5) {
+      return {
+        playData,
+        source: { kind: 'truncated_durl', totalDurlSec: firstDurlSec },
+      };
+    }
+  }
+
+  const cacheHash = crypto
+    .createHash('sha1')
+    .update(`${bvid}|${cid}|${preferredResolution}|${cookieHeader ? 'auth' : 'anon'}`)
+    .digest('hex')
+    .slice(0, 16);
+  const cacheDir = path.join(TEMP_MEDIA_ROOT, `bili_cache_${cacheHash}`);
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  const existingTask = bilibiliCacheDownloadsInFlight.get(cacheHash);
+  if (existingTask) {
+    return { playData, source: await existingTask };
+  }
+
+  const task = (async (): Promise<
+    | { kind: 'dash'; videoPath: string; audioPath: string }
+    | { kind: 'durl'; durlPath: string }
+    | { kind: 'truncated_durl'; totalDurlSec: number }
+    | { kind: 'none' }
+  > => {
+    const videoPath = path.join(cacheDir, 'video.m4s');
+    const audioPath = path.join(cacheDir, 'audio.m4s');
+    const durlPath = path.join(cacheDir, 'durl.mp4');
+
+    const touch = (p: string) => {
+      try {
+        const now = new Date();
+        fs.utimesSync(p, now, now);
+      } catch {
+        // ignore
+      }
+    };
+
+    const dashPicked = pickDashUrls(playData);
+    if (dashPicked) {
+      if (
+        fs.existsSync(videoPath) &&
+        fs.statSync(videoPath).size > 1024 &&
+        fs.existsSync(audioPath) &&
+        fs.statSync(audioPath).size > 1024
+      ) {
+        touch(videoPath);
+        touch(audioPath);
+        touch(cacheDir);
+        return { kind: 'dash', videoPath, audioPath };
+      }
+
+      try {
+        await Promise.all([
+          downloadBilibiliStreamAtomic(dashPicked.vUrls, videoPath, cookieHeader),
+          downloadBilibiliStreamAtomic(dashPicked.aUrls, audioPath, cookieHeader),
+        ]);
+      } catch {
+        // Auto-refresh expired CDN URLs once and retry curl download
+        playData = await fetchBilibiliPlayurlData(bvid, cid, desiredQn, cookieHeader);
+        const refreshed = pickDashUrls(playData);
+        if (!refreshed) return { kind: 'none' };
+        await Promise.all([
+          downloadBilibiliStreamAtomic(refreshed.vUrls, videoPath, cookieHeader),
+          downloadBilibiliStreamAtomic(refreshed.aUrls, audioPath, cookieHeader),
+        ]);
+      }
+      touch(cacheDir);
+      return { kind: 'dash', videoPath, audioPath };
+    }
+
+    const firstDurl = playData.durl?.[0];
+    if (firstDurl?.url) {
+      if (fs.existsSync(durlPath) && fs.statSync(durlPath).size > 1024) {
+        touch(durlPath);
+        touch(cacheDir);
+        return { kind: 'durl', durlPath };
+      }
+      const durlMirrors = [firstDurl.url, ...(firstDurl.backup_url || [])].filter(Boolean);
+      try {
+        await downloadBilibiliStreamAtomic(durlMirrors, durlPath, cookieHeader);
+      } catch {
+        playData = await fetchBilibiliPlayurlData(bvid, cid, desiredQn, cookieHeader);
+        const refDurl = playData.durl?.[0];
+        if (!refDurl?.url) return { kind: 'none' };
+        await downloadBilibiliStreamAtomic(
+          [refDurl.url, ...(refDurl.backup_url || [])].filter(Boolean),
+          durlPath,
+          cookieHeader
+        );
+      }
+      touch(cacheDir);
+      return { kind: 'durl', durlPath };
+    }
+
+    return { kind: 'none' };
+  })();
+
+  bilibiliCacheDownloadsInFlight.set(cacheHash, task);
+  try {
+    const source = await task;
+    return { playData, source };
+  } finally {
+    bilibiliCacheDownloadsInFlight.delete(cacheHash);
+  }
 }
 
 export function createMediaRouter(port: number): Router {
@@ -1980,6 +2259,9 @@ export function createMediaRouter(port: number): Router {
       }
 
       const isDirectMedia = /\.(mp4|mkv|webm|mov|m4v)(\?.*)?$/i.test(safeUrl);
+      const isBilibili = isBilibiliUrl(safeUrl);
+      let useYtDlpFallback = !isDirectMedia && !isBilibili;
+      let bilibiliHasUserCookies = false;
 
       if (isDirectMedia) {
         try {
@@ -1990,6 +2272,7 @@ export function createMediaRouter(port: number): Router {
               '-y',
               '-threads',
               '2',
+              ...FFMPEG_HTTP_RECONNECT_ARGS,
               '-ss',
               String(startSec),
               '-t',
@@ -2013,6 +2296,7 @@ export function createMediaRouter(port: number): Router {
               '-y',
               '-threads',
               '2',
+              ...FFMPEG_HTTP_RECONNECT_ARGS,
               '-ss',
               String(startSec),
               '-t',
@@ -2036,162 +2320,162 @@ export function createMediaRouter(port: number): Router {
             { timeout: 300_000, maxBuffer: 20 * 1024 * 1024 }
           );
         }
-      } else if (isBilibiliUrl(safeUrl)) {
-        // Native Bilibili DASH section seek (HTTP Range stream-copy, bypasses HTTP 567 & full download)
+      } else if (isBilibili) {
+        // Local temp cache + FFmpeg reconnect hardening for Bilibili DASH/durl,
+        // with immediate yt-dlp fallback when durl is trial-truncated (< endSec - 5).
+        bilibiliHasUserCookies = Boolean(
+          (body.cookiesText || '').trim() || (body.bilibiliSessdata || '').trim()
+        );
         const cookieHeader = buildBilibiliCookieHeader(
           body.cookiesText,
           body.bilibiliSessdata
         );
         const biliMeta = await resolveBilibiliMetadata(safeUrl, cookieHeader);
-        const desiredQn =
-          preferredResolution === '1080p' ? 80 : preferredResolution === '480p' ? 32 : 64;
-        const maxH =
-          preferredResolution === '1080p' ? 1080 : preferredResolution === '480p' ? 480 : 720;
-
-        const playHeaders: Record<string, string> = {
-          'User-Agent': BILIBILI_UA,
-          Referer: 'https://www.bilibili.com/',
-          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-        };
-        const playResp = await fetch(
-          `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(
-            biliMeta.bvid
-          )}&cid=${biliMeta.cid}&qn=${desiredQn}&fnval=16&fourk=1`,
-          { headers: playHeaders }
-        );
-        const playJson = await readPlatformJson<{
-          code?: number;
-          message?: string;
-          data?: {
-            dash?: {
-              video?: Array<{
-                height?: number;
-                codecs?: string;
-                bandwidth?: number;
-                baseUrl?: string;
-                base_url?: string;
-                backupUrl?: string[];
-                backup_url?: string[];
-              }>;
-              audio?: Array<{
-                bandwidth?: number;
-                baseUrl?: string;
-                base_url?: string;
-                backupUrl?: string[];
-                backup_url?: string[];
-              }>;
-            };
-            durl?: Array<{ url?: string; backup_url?: string[] }>;
-          };
-        }>(playResp, 'bilibili-playurl-section');
-
-        if (playJson.code !== 0 || !playJson.data) {
-          throw new Error(
-            `Bilibili PlayURL error: ${playJson.message || 'Unable to resolve video streams'}`
-          );
-        }
-
-        const ffmpegHeaderStr = `Referer: https://www.bilibili.com/\r\nUser-Agent: ${BILIBILI_UA}\r\n${
+        const ffmpegHeaderStr = `Referer: https://www.bilibili.com/\r\nOrigin: https://www.bilibili.com\r\nUser-Agent: ${BILIBILI_UA}\r\n${
           cookieHeader ? `Cookie: ${cookieHeader}\r\n` : ''
         }`;
 
-        const dash = playJson.data.dash;
-        if (dash?.video?.length && dash?.audio?.length) {
-          const avcVideos = dash.video.filter(
-            (v) => (v.height || 0) <= maxH && /avc1/i.test(v.codecs || '')
-          );
-          const cappedVideos = dash.video.filter((v) => (v.height || 0) <= maxH);
-          const pool =
-            avcVideos.length > 0
-              ? avcVideos
-              : cappedVideos.length > 0
-              ? cappedVideos
-              : dash.video;
-          const chosenVideo = [...pool].sort(
-            (a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0)
-          )[0];
-          const chosenAudio = [...dash.audio].sort(
-            (a, b) => (a.bandwidth || 0) - (b.bandwidth || 0)
-          )[Math.min(1, dash.audio.length - 1)];
+        try {
+          const { playData, source } = await ensureCachedBilibiliSectionSource({
+            bvid: biliMeta.bvid,
+            cid: biliMeta.cid,
+            preferredResolution,
+            cookieHeader,
+            endSec,
+          });
 
-          const vUrls = getOrderedBilibiliStreamUrls(chosenVideo);
-          const aUrls = getOrderedBilibiliStreamUrls(chosenAudio);
-          let biliOk = false;
-          let lastBiliErr: unknown = null;
+          if (source.kind === 'dash') {
+            await execFileAsync(
+              'ffmpeg',
+              [
+                '-hide_banner',
+                '-y',
+                '-threads',
+                '2',
+                '-ss',
+                String(startSec),
+                '-t',
+                String(durationSec),
+                '-i',
+                source.videoPath,
+                '-ss',
+                String(startSec),
+                '-t',
+                String(durationSec),
+                '-i',
+                source.audioPath,
+                '-c',
+                'copy',
+                '-movflags',
+                '+faststart',
+                outFilePath,
+              ],
+              { timeout: 240_000, maxBuffer: 20 * 1024 * 1024 }
+            );
+          } else if (source.kind === 'durl') {
+            await execFileAsync(
+              'ffmpeg',
+              [
+                '-hide_banner',
+                '-y',
+                '-threads',
+                '2',
+                '-ss',
+                String(startSec),
+                '-t',
+                String(durationSec),
+                '-i',
+                source.durlPath,
+                '-c',
+                'copy',
+                '-movflags',
+                '+faststart',
+                outFilePath,
+              ],
+              { timeout: 240_000, maxBuffer: 20 * 1024 * 1024 }
+            );
+          } else if (source.kind === 'truncated_durl' || source.kind === 'none') {
+            useYtDlpFallback = true;
+          }
 
-          for (const vUrl of vUrls) {
-            if (biliOk) break;
-            for (const aUrl of aUrls) {
+          if (!useYtDlpFallback && fs.existsSync(outFilePath)) {
+            const localDur = await probeMediaDurationSec(outFilePath);
+            if (durationSec >= 30 && localDur > 0 && localDur < Math.min(durationSec * 0.25, 10)) {
               try {
-                await execFileAsync(
-                  'ffmpeg',
-                  [
-                    '-hide_banner',
-                    '-y',
-                    '-threads',
-                    '2',
-                    '-headers',
-                    ffmpegHeaderStr,
-                    '-ss',
-                    String(startSec),
-                    '-t',
-                    String(durationSec),
-                    '-i',
-                    vUrl,
-                    '-headers',
-                    ffmpegHeaderStr,
-                    '-ss',
-                    String(startSec),
-                    '-t',
-                    String(durationSec),
-                    '-i',
-                    aUrl,
-                    '-c',
-                    'copy',
-                    '-movflags',
-                    '+faststart',
-                    outFilePath,
-                  ],
-                  { timeout: 240_000, maxBuffer: 20 * 1024 * 1024 }
-                );
-                biliOk = true;
-                break;
-              } catch (err) {
-                lastBiliErr = err;
+                fs.rmSync(outFilePath, { force: true });
+              } catch {
+                // ignore
               }
+              useYtDlpFallback = true;
             }
           }
-          if (!biliOk) {
-            throw lastBiliErr || new Error('Failed to fetch Bilibili DASH section.');
+
+          // Extra direct remote fallback with reconnect flags if local file still missing and playData has DASH/full durl
+          if (!useYtDlpFallback && !fs.existsSync(outFilePath) && playData.dash?.video?.length && playData.dash?.audio?.length) {
+            const vUrls = getOrderedBilibiliStreamUrls(playData.dash.video[0]);
+            const aUrls = getOrderedBilibiliStreamUrls(playData.dash.audio[0]);
+            let biliOk = false;
+            for (const vUrl of vUrls) {
+              if (biliOk) break;
+              for (const aUrl of aUrls) {
+                try {
+                  await execFileAsync(
+                    'ffmpeg',
+                    [
+                      '-hide_banner',
+                      '-y',
+                      '-threads',
+                      '2',
+                      ...FFMPEG_HTTP_RECONNECT_ARGS,
+                      '-headers',
+                      ffmpegHeaderStr,
+                      '-ss',
+                      String(startSec),
+                      '-t',
+                      String(durationSec),
+                      '-i',
+                      vUrl,
+                      ...FFMPEG_HTTP_RECONNECT_ARGS,
+                      '-headers',
+                      ffmpegHeaderStr,
+                      '-ss',
+                      String(startSec),
+                      '-t',
+                      String(durationSec),
+                      '-i',
+                      aUrl,
+                      '-c',
+                      'copy',
+                      '-movflags',
+                      '+faststart',
+                      outFilePath,
+                    ],
+                    { timeout: 240_000, maxBuffer: 20 * 1024 * 1024 }
+                  );
+                  biliOk = true;
+                  break;
+                } catch {
+                  // try next CDN mirror
+                }
+              }
+            }
+            if (!biliOk) {
+              useYtDlpFallback = true;
+            }
           }
-        } else if (playJson.data.durl?.[0]?.url) {
-          await execFileAsync(
-            'ffmpeg',
-            [
-              '-hide_banner',
-              '-y',
-              '-threads',
-              '2',
-              '-headers',
-              ffmpegHeaderStr,
-              '-ss',
-              String(startSec),
-              '-t',
-              String(durationSec),
-              '-i',
-              playJson.data.durl[0].url,
-              '-c',
-              'copy',
-              '-movflags',
-              '+faststart',
-              outFilePath,
-            ],
-            { timeout: 240_000, maxBuffer: 20 * 1024 * 1024 }
-          );
-        } else {
-          throw new Error('No playable Bilibili stream URLs returned.');
+        } catch (biliErr) {
+          useYtDlpFallback = true;
+          if (!fs.existsSync(outFilePath)) {
+            console.warn(
+              `[Bilibili Section] Cached/FFmpeg extraction fell back to yt-dlp (${
+                biliErr instanceof Error ? biliErr.message : String(biliErr)
+              })`
+            );
+          }
         }
-      } else {
+      }
+
+      if (useYtDlpFallback) {
         const ytDlp = await ensureYtDlpBinary();
         const jsArgs = getYtDlpJsArgs();
         const isYt = isYouTubeUrl(safeUrl);
@@ -2218,6 +2502,9 @@ export function createMediaRouter(port: number): Router {
         )}`;
         const videoOutTemplate = path.join(resolvedJobDir, 'section_video.%(ext)s');
         const strictFormatSelector = `bestvideo[height<=${maxH}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=${maxH}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${maxH}]+bestaudio/best[height<=${maxH}]/best`;
+        const biliHeaderArgs = isBilibili
+          ? bilibiliYtDlpHeaderArgs(!cookieFile && browserCookieArgs.length === 0)
+          : [];
 
         const sectionStrategies: Array<{ extraArgs: string[]; useCookies: boolean }> = [
           ...(browserCookieArgs.length > 0
@@ -2273,6 +2560,7 @@ export function createMediaRouter(port: number): Router {
                 '--no-playlist',
                 '--no-warnings',
                 ...jsArgs,
+                ...biliHeaderArgs,
                 '--download-sections',
                 sectionSpec,
                 ...strat.extraArgs,
@@ -2291,6 +2579,11 @@ export function createMediaRouter(port: number): Router {
         }
 
         if (lastErr) {
+          if (isBilibili && !bilibiliHasUserCookies) {
+            throw new Error(
+              'Bilibili သည် Guest/Anonymous အနေဖြင့် ~9:35 မိနစ်အထက် အပိုင်းများကို ကန့်သတ်ထားပါသည်။ Link Tools တွင် Bilibili cookies.txt သို့မဟုတ် SESSDATA ထည့်သွင်းပြီး ပြန်စမ်းပါ။'
+            );
+          }
           throw lastErr;
         }
 
@@ -2334,6 +2627,16 @@ export function createMediaRouter(port: number): Router {
       if (!fs.existsSync(outFilePath)) {
         throw new Error('Section video file was not generated.');
       }
+      const actualDurationSec = await probeMediaDurationSec(outFilePath);
+      if (durationSec >= 30 && actualDurationSec > 0 && actualDurationSec < Math.min(durationSec * 0.2, 8)) {
+        throw new Error(
+          isBilibili && !bilibiliHasUserCookies
+            ? `Bilibili Stream သည် ${Math.round(
+                actualDurationSec
+              )}s သာ ရရှိခဲ့ပါသည် (Guest playback limit ကြောင့် ဖြစ်နိုင်ပါသည်)။ Link Tools တွင် Bilibili cookies.txt သို့မဟုတ် SESSDATA ထည့်သွင်းပြီး ပြန်စမ်းပါ။`
+            : `Extracted section was truncated (${actualDurationSec.toFixed(1)}s out of ${durationSec}s requested).`
+        );
+      }
       const stat = fs.statSync(outFilePath);
       const clientFileName = `${safeTitle}_Part${String(partNumber).padStart(2, '0')}.mp4`;
 
@@ -2344,6 +2647,7 @@ export function createMediaRouter(port: number): Router {
         partNumber,
         startSec,
         durationSec,
+        actualDurationSec: actualDurationSec > 0 ? actualDurationSec : undefined,
         sizeBytes: stat.size,
         mediaDownloadUrl: `/api/media/download-temp/${encodeURIComponent(
           jobId

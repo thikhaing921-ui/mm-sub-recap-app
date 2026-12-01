@@ -693,6 +693,8 @@ ${chunkSrtLines}`
   let sawServerOverload = false;
   let sawTimeout = false;
 
+  let consecutiveHydrogenTransient = 0;
+
   outerGeminiLoop: for (const modelName of geminiModelChain) {
     // Strictly per-model scope: a 429 on gemini-4-hydrogen MUST NOT skip gemini-3.8-flash across the key pool
     const rateLimitedGeminiKeyIndices = new Set<number>();
@@ -748,7 +750,10 @@ ${chunkSrtLines}`
           )
         : LIGHT_THINKING_VARIANTS;
 
+      const attemptDeadlineAt = Date.now() + perAttemptTimeoutMs;
       for (let vIdx = 0; vIdx < activeVariants.length; vIdx++) {
+        if (Date.now() >= attemptDeadlineAt) break;
+        const remainingTimeoutMs = Math.max(3_000, attemptDeadlineAt - Date.now());
         const variant = activeVariants[vIdx];
         const thinkingPatch =
           variant.thinking === 'budget_light'
@@ -795,7 +800,7 @@ ${chunkSrtLines}`
                 ...thinkingPatch,
               },
             }),
-            perAttemptTimeoutMs,
+            perAttemptTimeoutMs ? remainingTimeoutMs : perAttemptTimeoutMs,
             `Recap chunk ${chunkIndex + 1} (${modelName})`
           );
 
@@ -847,10 +852,26 @@ ${chunkSrtLines}`
             continue;
           }
 
+          const isTransient5xx =
+            isGeminiServerOverloadError(msg) ||
+            isTimeoutErrorMessage(msg) ||
+            msg.includes('500') ||
+            msg.includes('502') ||
+            msg.includes('504') ||
+            lowerMsg.includes('fetch failed') ||
+            lowerMsg.includes('econnreset');
+
+          if (modelName === 'gemini-4-hydrogen' && isTransient5xx) {
+            consecutiveHydrogenTransient += 1;
+          }
+
           if (isGeminiServerOverloadError(msg)) {
             sawServerOverload = true;
             rateLimitedGeminiKeyIndices.add(clientIdx);
-            await sleepServerAbortable(2_500, isAborted);
+            if (modelName === 'gemini-4-hydrogen' && consecutiveHydrogenTransient >= 3) {
+              break;
+            }
+            await sleepServerAbortable(800, isAborted);
             break;
           }
 
@@ -864,16 +885,29 @@ ${chunkSrtLines}`
             break;
           }
 
-          if (isTimeoutErrorMessage(msg)) {
-            sawTimeout = true;
+          if (isTimeoutErrorMessage(msg) || isTransient5xx) {
+            if (isTimeoutErrorMessage(msg)) {
+              sawTimeout = true;
+            } else {
+              sawServerOverload = true;
+            }
             rateLimitedGeminiKeyIndices.add(clientIdx);
-            await sleepServerAbortable(1_500, isAborted);
+            if (modelName === 'gemini-4-hydrogen' && consecutiveHydrogenTransient >= 3) {
+              break;
+            }
+            await sleepServerAbortable(800, isAborted);
             break;
           }
 
           rateLimitedGeminiKeyIndices.add(clientIdx);
           break;
         }
+      }
+      if (modelName === 'gemini-4-hydrogen' && consecutiveHydrogenTransient >= 3) {
+        appendRecapDebugLog(
+          `Chunk ${chunkIndex + 1}/${totalChunks} Gemini [${modelName}] hit 3 consecutive transient errors — falling back to next model.`
+        );
+        break;
       }
     }
   }
@@ -1110,7 +1144,11 @@ export function createRecapRouter(): express.Router {
         appendRecapDebugLog(
           `POST /api/recap/generate-chunk FAIL: ${errMsg}`
         );
-        const statusCode = errMsg.includes('STAGE_POOL_EXHAUSTED') ? 429 : 500;
+        const statusCode = errMsg.includes('STAGE_POOL_EXHAUSTED')
+          ? 429
+          : errMsg.includes('HTTP 503') || errMsg.includes('High Demand')
+          ? 503
+          : 500;
         res.status(statusCode).json({
           error: errMsg,
         });

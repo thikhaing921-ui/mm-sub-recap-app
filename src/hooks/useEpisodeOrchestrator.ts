@@ -792,22 +792,41 @@ export function useEpisodeOrchestrator({
 
         // --------------------------------------------------------------------
         // STEP 1: ZERO-RAM SLICE (LOCAL) OR SECTION FETCH (REMOTE URL) [0-15%]
+        // Skip downloading/slicing on Stage 3 resume when STT (and needed Vision/Recap) are already cached.
         // --------------------------------------------------------------------
-        setStage(
-          'slicing',
-          4,
-          isMy
-            ? `Part ${partNumber}/${totalParts}: ${formatEpisodeTimecode(part.sliceStartSec)}–${formatEpisodeTimecode(part.sliceEndSec)} အပိုင်းကို ဖြတ်ထုတ်နေသည်...`
-            : `Part ${partNumber}/${totalParts}: Extracting ${formatEpisodeTimecode(part.sliceStartSec)}–${formatEpisodeTimecode(part.sliceEndSec)}...`
-        );
+        const wantsVisionForMode = curSettings.enableVisionOcr === true;
+        const needsPartMediaFile =
+          !checkpoint.audioCompleted ||
+          (wantsVisionForMode && !checkpoint.visualCompleted) ||
+          needsRecap;
 
-        let partFile: File;
+        let partFile: File | null = savedRecord?.sourcePartFile ?? null;
         let actualSliceStartSec =
           checkpoint.audioCompleted && Number.isFinite(checkpoint.actualSliceStartSec)
             ? checkpoint.actualSliceStartSec
             : part.sliceStartSec;
 
-        if (currentSession.sourceType !== 'remote_url') {
+        if (!partFile && !needsPartMediaFile) {
+          setStage(
+            'slicing',
+            15,
+            isMy
+              ? `Part ${partNumber}/${totalParts}: ♻️ STT ပြီးစီးပြီးသားဖြစ်၍ Video ထပ်မဆွဲဘဲ Stage 3 မှ ဆက်လက်လုပ်ဆောင်နေသည်...`
+              : `Part ${partNumber}/${totalParts}: Skipping video fetch — resuming Stage 3 from saved STT checkpoint...`
+          );
+          appendLog(
+            `Part ${partNumber}`,
+            'Skipped remote/local video section fetch (STT already completed; Stage 3 resume needs text only).',
+            'info'
+          );
+        } else if (!partFile && currentSession.sourceType !== 'remote_url') {
+          setStage(
+            'slicing',
+            4,
+            isMy
+              ? `Part ${partNumber}/${totalParts}: ${formatEpisodeTimecode(part.sliceStartSec)}–${formatEpisodeTimecode(part.sliceEndSec)} အပိုင်းကို ဖြတ်ထုတ်နေသည်...`
+              : `Part ${partNumber}/${totalParts}: Extracting ${formatEpisodeTimecode(part.sliceStartSec)}–${formatEpisodeTimecode(part.sliceEndSec)}...`
+          );
           const sourceFile = localSourceFileRef.current;
           if (!sourceFile) {
             throw new Error(
@@ -882,7 +901,14 @@ export function useEpisodeOrchestrator({
             });
             partFile = splitRes.mediaFile;
           }
-        } else {
+        } else if (!partFile) {
+          setStage(
+            'slicing',
+            4,
+            isMy
+              ? `Part ${partNumber}/${totalParts}: ${formatEpisodeTimecode(part.sliceStartSec)}–${formatEpisodeTimecode(part.sliceEndSec)} အပိုင်းကို ဆွဲထုတ်နေသည်...`
+              : `Part ${partNumber}/${totalParts}: Extracting ${formatEpisodeTimecode(part.sliceStartSec)}–${formatEpisodeTimecode(part.sliceEndSec)}...`
+          );
           if (!currentSession.remoteConfig?.url) {
             throw new Error('Missing remote video URL for Smart Episode session.');
           }
@@ -931,6 +957,9 @@ export function useEpisodeOrchestrator({
               : `Part ${partNumber}/${totalParts}: Extracting audio & running Groq Whisper STT...`
           );
 
+          if (!partFile) {
+            throw new Error(`Missing media file for Part ${partNumber} audio extraction.`);
+          }
           const audioChunks = await extractAndChunkAudio(
             partFile,
             (msg, level) => appendLog(`Part ${partNumber} · Audio`, msg, level),
@@ -960,7 +989,10 @@ export function useEpisodeOrchestrator({
               rawAudioSegments,
               audioCompleted: true,
             },
-            `✓ STT (${rawAudioSegments.length})`
+            `✓ STT (${rawAudioSegments.length})`,
+            !needsRecap && partFile && partFile.size <= 160 * 1024 * 1024
+              ? { sourcePartFile: partFile }
+              : undefined
           );
         }
 
@@ -971,7 +1003,6 @@ export function useEpisodeOrchestrator({
         // --------------------------------------------------------------------
         let visualOcrSegments: SubtitleSegment[] = checkpoint.visualOcrSegments || [];
         let visualSceneLog = checkpoint.visualSceneLog || '';
-        const wantsVisionForMode = curSettings.enableVisionOcr === true;
 
         if (wantsVisionForMode) {
           if (checkpoint.visualCompleted) {
@@ -1008,6 +1039,9 @@ export function useEpisodeOrchestrator({
             );
 
             try {
+              if (!partFile) {
+                throw new Error(`Missing media file for Part ${partNumber} Vision scan.`);
+              }
               const visionRes = await streamExtractOnScreenDialogueFromVideo(
                 partFile,
                 {
@@ -1302,6 +1336,9 @@ export function useEpisodeOrchestrator({
                 : `Part ${partNumber}/${totalParts}: Writing Burmese Movie Recap script with continuity...`
             );
 
+            if (!partFile) {
+              throw new Error(`Missing media file for Part ${partNumber} Recap generation.`);
+            }
             const partMasterCache: MasterAnalysisCache = {
               videoFingerprint: getVideoFingerprint(partFile),
               videoName: partFile.name,
@@ -1398,6 +1435,9 @@ export function useEpisodeOrchestrator({
                 : `Part ${partNumber}/${totalParts}: Rendering Recap MP4 with Edge-TTS...`
             );
 
+            if (!partFile) {
+              throw new Error(`Missing media file for Part ${partNumber} Recap render.`);
+            }
             const renderRes = await renderRecapVideoStream({
               videoFile: partFile,
               segments: cleanRecapSegments,
@@ -1444,7 +1484,7 @@ export function useEpisodeOrchestrator({
         // STEP 5: SAVE FINAL OUTPUT TO INDEXEDDB + UPDATE ROLLING CONTINUITY [98-100%]
         // --------------------------------------------------------------------
         const savedSourcePartFile =
-          !needsRecap && partFile.size <= 160 * 1024 * 1024 ? partFile : null;
+          !needsRecap && partFile && partFile.size <= 160 * 1024 * 1024 ? partFile : null;
 
         const priorSubtitleSegments = savedSubtitleSegments(savedRecord);
         const priorRecapSegments = savedRecapSegments(savedRecord);
@@ -1766,7 +1806,7 @@ export function useEpisodeOrchestrator({
     async (partNumber: number) => {
       const current = sessionRef.current;
       if (!current) return;
-      const record = await loadEpisodePartOutputFromIDB(
+      let record = await loadEpisodePartOutputFromIDB(
         makePartOutputKey(current.sessionId, partNumber)
       );
       if (!record) {
@@ -1778,6 +1818,68 @@ export function useEpisodeOrchestrator({
           'warn'
         );
         return;
+      }
+
+      // Guardrail #2: If source video was skipped during Stage 3 resume, resolve/fetch it on demand for Hardsub Render.
+      if (!record.renderedMp4File && !record.sourcePartFile) {
+        const partPlan = current.parts.find((p) => p.partNumber === partNumber);
+        if (partPlan) {
+          let resolvedSource: File | null = null;
+          try {
+            if (current.sourceType === 'remote_url' && current.remoteConfig?.url) {
+              appendLog(
+                `Part ${partNumber}`,
+                settingsRef.current.uiLanguage === 'my'
+                  ? `Hardsub Render / Preview အတွက် Part ${partNumber} ဗီဒီယိုအပိုင်းကို ဆွဲယူနေသည်...`
+                  : `Fetching Part ${partNumber} source video on demand for Preview / Hardsub Render...`,
+                'info'
+              );
+              const fetched = await fetchRemoteVideoSection({
+                url: current.remoteConfig.url,
+                startSec: partPlan.sliceStartSec,
+                durationSec: Math.max(15, partPlan.sliceEndSec - partPlan.sliceStartSec),
+                partNumber,
+                preferredResolution: current.remoteConfig.preferredResolution,
+                cookiesText: current.remoteConfig.cookiesText || undefined,
+                bilibiliSessdata: current.remoteConfig.bilibiliSessdata || undefined,
+                cookiesFromBrowser: current.remoteConfig.cookiesFromBrowser,
+              });
+              resolvedSource = fetched.mediaFile;
+            } else if (
+              localSourceFileRef.current &&
+              isBrowserZeroRamSliceableFile(localSourceFileRef.current)
+            ) {
+              const sliced = await sliceMp4PartZeroRam(localSourceFileRef.current, {
+                startSec: partPlan.sliceStartSec,
+                endSec: partPlan.sliceEndSec,
+                partNumber,
+              });
+              resolvedSource = sliced.file;
+            }
+          } catch (err) {
+            appendLog(
+              `Part ${partNumber}`,
+              `Could not fetch Part ${partNumber} source video on demand: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+              'warn'
+            );
+          }
+
+          if (resolvedSource) {
+            record = {
+              ...record,
+              sourcePartFile: resolvedSource,
+            };
+            if (resolvedSource.size <= 160 * 1024 * 1024) {
+              try {
+                await saveEpisodePartOutputToIDB(record);
+              } catch {
+                // ignore IDB cache error
+              }
+            }
+          }
+        }
       }
 
       setActivePreviewPartNumber(partNumber);

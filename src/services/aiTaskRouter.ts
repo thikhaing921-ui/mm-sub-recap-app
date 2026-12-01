@@ -1591,11 +1591,14 @@ export async function executeBurmeseTranslateTask(params: {
           Boolean(payload.isGatewayHtml) ||
           errMsg.includes('GATEWAY_HTML_ERROR'));
 
+      // Guardrail #3: Do NOT reset consecutiveHydrogenTransient on 429 RPM/RPD so mixed 429+5xx sweeps
+      // still trigger fast batch-only fallback to gemini-3.8-flash without persisting 5xx in keyHealthStore.
       if (candidateModel === 'gemini-4-hydrogen') {
-        if (isTransientUpstream5xx) {
+        if (
+          isTransientUpstream5xx ||
+          (!flags.isRateLimit && !flags.isAuthOrCredit && effectiveStatus >= 400)
+        ) {
           consecutiveHydrogenTransient += 1;
-        } else {
-          consecutiveHydrogenTransient = 0;
         }
       }
 
@@ -1724,6 +1727,14 @@ export async function executeBurmeseTranslateTask(params: {
         sawNonQuotaError = true;
         sweepTransientNonRpmCount += 1;
         rateLimitedKeyIndices.add(keyIdx);
+        if (candidateModel === 'gemini-4-hydrogen' && consecutiveHydrogenTransient >= 3) {
+          onLog?.(
+            '[Stage 3] gemini-4-hydrogen hit 3 consecutive HTTP/transient errors — temporarily falling back to gemini-3.8-flash for this batch',
+            'warn'
+          );
+          leaveHydrogenThisBatch = true;
+          break;
+        }
       }
 
       if (orderPos < orderedGeminiIndices.length - 1) {
@@ -1761,9 +1772,15 @@ export async function executeBurmeseTranslateTask(params: {
     const modelSweepAttempts = (transientSweepsPerModel.get(mIdx) ?? 0) + 1;
     transientSweepsPerModel.set(mIdx, modelSweepAttempts);
 
-    // Hard Anti-Infinite-Loop Guard: if full sweep completed with 0 successes due to transient 5xx/400 (no RPM cooldowns),
-    // advance mIdx++ immediately instead of looping endlessly on the same model.
-    if (sweepAttemptedCount > 0 && sweepRpmCooldownCount === 0 && sweepTransientNonRpmCount > 0) {
+    // Hard Anti-Infinite-Loop Guard: if full sweep completed with 0 successes due to transient 5xx/400/timeout
+    // (either no RPM cooldowns, or >=3 transient errors / majority non-429 failures), advance mIdx++ for this batch only.
+    if (
+      sweepAttemptedCount > 0 &&
+      sweepTransientNonRpmCount > 0 &&
+      (sweepRpmCooldownCount === 0 ||
+        sweepTransientNonRpmCount >= 3 ||
+        sweepTransientNonRpmCount >= Math.ceil(sweepAttemptedCount / 2))
+    ) {
       mIdx++;
       if (mIdx < lockedGeminiChain.length) {
         const nextModel = lockedGeminiChain[mIdx];
