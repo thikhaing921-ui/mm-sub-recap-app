@@ -21,7 +21,7 @@ export interface RenderCoverPhotoOptions {
   sourceImage: HTMLImageElement | HTMLCanvasElement;
   aspectRatio: CoverAspectRatio;
   verticalMode?: VerticalFramingMode;
-  headline: string;
+  headline?: string;
   badgeText?: string;
   accentHex?: string;
   fontFamily?: string;
@@ -29,8 +29,7 @@ export interface RenderCoverPhotoOptions {
 
 const METADATA_TIMEOUT_MS = 15_000;
 const SEEK_TIMEOUT_MS = 6_000;
-const THUMB_MAX_EDGE = 720;
-const DEFAULT_FONT = "'Noto Sans Myanmar', sans-serif";
+const THUMB_MAX_EDGE = 1280;
 
 function clampTimestamp(sec: number, duration: number): number {
   const maxSec = Math.max(2, duration - 1);
@@ -251,8 +250,20 @@ export async function extractVideoFramesAtTimestamps(
   }
 }
 
-export function resolveCoverOutputSize(aspect: CoverAspectRatio): { width: number; height: number } {
-  return aspect === '16:9' ? { width: 1280, height: 720 } : { width: 1080, height: 1920 };
+export function resolveCoverOutputSize(
+  aspect: CoverAspectRatio,
+  sourceWidth?: number,
+  sourceHeight?: number
+): { width: number; height: number } {
+  if (aspect === '16:9') {
+    if (sourceWidth && sourceHeight && sourceWidth >= 1280 && sourceHeight >= 720) {
+      const evenW = Math.min(1920, Math.round(sourceWidth / 2) * 2);
+      const evenH = Math.max(720, Math.min(1080, Math.round((evenW * 9) / 16 / 2) * 2));
+      return { width: evenW, height: evenH };
+    }
+    return { width: 1280, height: 720 };
+  }
+  return { width: 1080, height: 1920 };
 }
 
 function drawImageCover(
@@ -277,20 +288,6 @@ function drawImageCover(
     sy = (sh - sHeight) / 2;
   }
   ctx.drawImage(img, sx, sy, sWidth, sHeight, 0, 0, dw, dh);
-}
-
-function drawGradientVignette(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-  const top = ctx.createLinearGradient(0, 0, 0, h * 0.45);
-  top.addColorStop(0, 'rgba(0,0,0,0.72)');
-  top.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = top;
-  ctx.fillRect(0, 0, w, h * 0.45);
-
-  const bottom = ctx.createLinearGradient(0, h * 0.55, 0, h);
-  bottom.addColorStop(0, 'rgba(0,0,0,0)');
-  bottom.addColorStop(1, 'rgba(0,0,0,0.78)');
-  ctx.fillStyle = bottom;
-  ctx.fillRect(0, h * 0.55, w, h * 0.45);
 }
 
 export function wrapMyanmarHeadline(
@@ -333,80 +330,6 @@ export function wrapMyanmarHeadline(
   return lines.slice(0, maxLines);
 }
 
-function drawHeadline(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  headline: string,
-  accentHex: string,
-  fontFamily: string,
-  aspect: CoverAspectRatio
-): void {
-  let fontSize = aspect === '16:9' ? 52 : 64;
-  const maxWidth = w * 0.85;
-  const maxLines = 3;
-  const minFont = aspect === '16:9' ? 32 : 40;
-
-  let lines: string[] = [];
-  while (fontSize >= minFont) {
-    ctx.font = `bold ${fontSize}px ${fontFamily}`;
-    lines = wrapMyanmarHeadline(ctx, headline, maxWidth, maxLines);
-    const lineHeight = fontSize * 1.35;
-    const blockHeight = lines.length * lineHeight;
-    if (blockHeight <= h * 0.28 || fontSize === minFont) break;
-    fontSize -= 4;
-  }
-
-  const lineHeight = fontSize * 1.35;
-  const startY = h - h * 0.12 - (lines.length - 1) * lineHeight;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.lineJoin = 'round';
-  ctx.miterLimit = 2;
-  ctx.lineWidth = Math.max(6, Math.round(fontSize * 0.16));
-  ctx.strokeStyle = '#000000';
-  ctx.fillStyle = accentHex;
-  ctx.shadowColor = 'rgba(0,0,0,0.85)';
-  ctx.shadowBlur = 14;
-  ctx.shadowOffsetY = 4;
-
-  lines.forEach((line, i) => {
-    const y = startY + i * lineHeight;
-    const x = w / 2;
-    ctx.strokeText(line, x, y);
-    ctx.fillText(line, x, y);
-  });
-  ctx.shadowBlur = 0;
-  ctx.shadowOffsetY = 0;
-}
-
-function drawBadge(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  canvasH: number,
-  badgeText: string,
-  fontFamily: string
-): void {
-  const text = badgeText.trim();
-  if (!text) return;
-  const padX = 18;
-  const padY = 10;
-  ctx.font = `bold 28px ${fontFamily}`;
-  const tw = ctx.measureText(text).width;
-  const bw = tw + padX * 2;
-  const bh = 28 + padY * 2;
-  const x = w * 0.05;
-  const y = canvasH * 0.06;
-
-  ctx.fillStyle = 'rgba(15,23,42,0.72)';
-  roundRect(ctx, x, y, bw, bh, 12);
-  ctx.fill();
-  ctx.fillStyle = '#FFFFFF';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text, x + padX, y + bh / 2);
-}
-
 function roundRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -434,20 +357,7 @@ export function renderCoverPhotoCanvas(options: RenderCoverPhotoOptions): HTMLCa
     sourceImage,
     aspectRatio,
     verticalMode = 'blur-backdrop',
-    headline,
-    badgeText,
-    accentHex = COVER_ACCENT_HEX.gold,
-    fontFamily = DEFAULT_FONT,
   } = options;
-
-  const { width, height } = resolveCoverOutputSize(aspectRatio);
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d', { alpha: false });
-  if (!ctx) {
-    throw new Error('Could not initialize cover canvas.');
-  }
 
   const sw =
     sourceImage instanceof HTMLImageElement
@@ -458,6 +368,16 @@ export function renderCoverPhotoCanvas(options: RenderCoverPhotoOptions): HTMLCa
       ? sourceImage.naturalHeight || sourceImage.height
       : sourceImage.height;
 
+  const { width, height } = resolveCoverOutputSize(aspectRatio, sw, sh);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) {
+    throw new Error('Could not initialize cover canvas.');
+  }
+
+  // Clean cover export only: zero baked-in headline text, episode badge, or dark vignette.
   if (aspectRatio === '16:9') {
     drawImageCover(ctx, sourceImage, sw, sh, width, height);
   } else if (verticalMode === 'full-crop') {
@@ -482,10 +402,6 @@ export function renderCoverPhotoCanvas(options: RenderCoverPhotoOptions): HTMLCa
     roundRect(ctx, ix, iy, insetW, insetH, 8);
     ctx.stroke();
   }
-
-  drawGradientVignette(ctx, width, height);
-  drawBadge(ctx, width, height, badgeText || '', fontFamily);
-  drawHeadline(ctx, width, height, headline, accentHex, fontFamily, aspectRatio);
 
   return canvas;
 }

@@ -7,8 +7,6 @@ import type {
   UILanguage,
 } from '../types/subtitle';
 import {
-  COVER_ACCENT_HEX,
-  type CoverAccentPreset,
   type CoverAspectRatio,
   type ExtractedCoverFrame,
   type VerticalFramingMode,
@@ -47,8 +45,6 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
   mediaFile,
   promoKit,
   sourceMetadata,
-  masterPromoLock,
-  partNumber,
   onUpdateSourceMetadata,
   getPreviewCurrentTime,
   onSeekPreview,
@@ -56,12 +52,6 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
   const isMy = uiLanguage === 'my';
   const isVideo = Boolean(mediaFile && mediaFile.type.startsWith('video/'));
   const hasLinkThumb = Boolean(sourceMetadata?.originalThumbnailUrl?.trim());
-
-  const defaultHeadline =
-    masterPromoLock?.coverHeadline ||
-    promoKit?.viralStyle?.coverHeadline ||
-    promoKit?.coverHeadline ||
-    '';
 
   const [frames, setFrames] = useState<FrameSlot[]>([]);
   const [customFrame, setCustomFrame] = useState<ExtractedCoverFrame | null>(null);
@@ -78,11 +68,6 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
   const [linkImage, setLinkImage] = useState<HTMLImageElement | null>(null);
   const [linkLoadError, setLinkLoadError] = useState<string | null>(null);
   const [customLinkImage, setCustomLinkImage] = useState<HTMLImageElement | null>(null);
-  const [headline, setHeadline] = useState(defaultHeadline);
-  const [badgeText, setBadgeText] = useState(
-    partNumber && partNumber >= 1 ? `အပိုင်း ${partNumber}` : ''
-  );
-  const [accent, setAccent] = useState<CoverAccentPreset>('gold');
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewDebounceRef = useRef<number | null>(null);
@@ -101,28 +86,16 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
     setCustomFrame(null);
     setSelectedKey('a');
     setExtractError(null);
-    setHeadline(
-      masterPromoLock?.coverHeadline ||
-        promoKit?.viralStyle?.coverHeadline ||
-        promoKit?.coverHeadline ||
-        ''
-    );
-    setBadgeText(partNumber && partNumber >= 1 ? `အပိုင်း ${partNumber}` : '');
     setCoverSourceMode(hasLinkThumb ? 'link' : 'frame');
     setLinkImage(null);
     setCustomLinkImage(null);
     setLinkLoadError(null);
     setAspectRatio('16:9');
     setVerticalMode('blur-backdrop');
-    setAccent('gold');
   }, [
     projectScopeKey,
     mediaScopeKey,
     promoKit?.generatedAt,
-    promoKit?.coverHeadline,
-    promoKit?.viralStyle?.coverHeadline,
-    masterPromoLock?.coverHeadline,
-    partNumber,
     hasLinkThumb,
   ]);
 
@@ -249,14 +222,6 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
         sourceImage: img,
         aspectRatio,
         verticalMode: aspectRatio === '9:16' ? verticalMode : undefined,
-        headline:
-          headline.trim() ||
-          masterPromoLock?.coverHeadline ||
-          promoKit?.viralStyle?.coverHeadline ||
-          promoKit?.coverHeadline ||
-          projectTitle,
-        badgeText,
-        accentHex: COVER_ACCENT_HEX[accent],
       });
       const preview = previewCanvasRef.current;
       const ctx = preview.getContext('2d');
@@ -268,14 +233,7 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
       // preview best-effort
     }
   }, [
-    accent,
     aspectRatio,
-    badgeText,
-    headline,
-    projectTitle,
-    promoKit?.coverHeadline,
-    promoKit?.viralStyle?.coverHeadline,
-    masterPromoLock?.coverHeadline,
     resolveCoverSourceImage,
     verticalMode,
   ]);
@@ -334,28 +292,14 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
         sourceImage: img,
         aspectRatio,
         verticalMode: aspectRatio === '9:16' ? verticalMode : undefined,
-        headline:
-          headline.trim() ||
-          masterPromoLock?.coverHeadline ||
-          promoKit?.viralStyle?.coverHeadline ||
-          promoKit?.coverHeadline ||
-          projectTitle,
-        badgeText,
-        accentHex: COVER_ACCENT_HEX[accent],
       });
       downloadCoverPng(rendered, buildCoverDownloadFilename(projectTitle, aspectRatio));
     } finally {
       setIsDownloading(false);
     }
   }, [
-    accent,
     aspectRatio,
-    badgeText,
-    headline,
     projectTitle,
-    promoKit?.coverHeadline,
-    promoKit?.viralStyle?.coverHeadline,
-    masterPromoLock?.coverHeadline,
     resolveCoverSourceImage,
     verticalMode,
   ]);
@@ -587,48 +531,11 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
         )}
       </div>
 
-      <div className="space-y-2">
-        <div>
-          <label className="text-[10px] text-slate-400 font-myanmar block mb-1">
-            {isMy ? 'Cover ခေါင်းစဉ်စာသား' : 'Cover headline'}
-          </label>
-          <input
-            type="text"
-            value={headline}
-            onChange={(e) => setHeadline(e.target.value)}
-            className="w-full text-xs px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-myanmar"
-          />
-        </div>
-        <div>
-          <label className="text-[10px] text-slate-400 font-myanmar block mb-1">
-            {isMy ? 'Episode Badge' : 'Episode badge'}
-          </label>
-          <input
-            type="text"
-            value={badgeText}
-            onChange={(e) => setBadgeText(e.target.value)}
-            placeholder={isMy ? 'အပိုင်း ၁' : 'Episode 1'}
-            className="w-full text-xs px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-myanmar"
-          />
-        </div>
-        <div>
-          <span className="text-[10px] text-slate-400 font-myanmar block mb-1">Text color</span>
-          <div className="flex gap-2">
-            {(['gold', 'white', 'crimson'] as CoverAccentPreset[]).map((preset) => (
-              <button
-                key={preset}
-                type="button"
-                onClick={() => setAccent(preset)}
-                className={`w-8 h-8 rounded-full border-2 cursor-pointer ${
-                  accent === preset ? 'border-white scale-110' : 'border-slate-600'
-                }`}
-                style={{ backgroundColor: COVER_ACCENT_HEX[preset] }}
-                title={preset}
-              />
-            ))}
-          </div>
-        </div>
-      </div>
+      <p className="text-[10.5px] text-emerald-300/90 bg-emerald-950/25 border border-emerald-500/25 rounded-md px-2.5 py-1.5 font-myanmar leading-snug">
+        {isMy
+          ? '✓ Clean Cover Mode: စာသားနှင့် အပိုင်း Badge မပါဘဲ ပုံသန့်သန့်သာ ဒေါင်းလုဒ်ပေးပါမည် — ခေါင်းစဉ်နှင့် အညွှန်းများကို အပေါ်ရှိ Promo Kit မှ Copy ယူသုံးနိုင်ပါသည်။'
+          : '✓ Clean Cover Mode: Exports pure clean artwork with zero baked-in title text or episode badges — copy titles from Promo Kit above.'}
+      </p>
 
       <div className="rounded-lg border border-slate-800 bg-black/40 p-2 flex justify-center">
         <canvas ref={previewCanvasRef} className="max-w-full h-auto rounded-md" />
@@ -645,7 +552,11 @@ export const CoverPhotoStudio: React.FC<CoverPhotoStudioProps> = ({
         ) : (
           <Download className="w-4 h-4" />
         )}
-        <span>{isMy ? '📥 Cover Photo ဒေါင်းလုဒ်ဆွဲမည် (HD PNG)' : 'Download HD Cover PNG'}</span>
+        <span>
+          {isMy
+            ? '📥 Clean Cover Photo ဒေါင်းလုဒ်ဆွဲမည် (HD PNG)'
+            : 'Download Clean HD Cover PNG'}
+        </span>
       </button>
     </div>
   );

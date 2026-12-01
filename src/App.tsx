@@ -139,6 +139,7 @@ export default function App() {
     applySourceMetadataFromInspect,
     updateSourceMetadata,
     updateMasterPromoLock,
+    resetPromoStateForNewSource,
   } = useWorkspacePersistence();
 
   const {
@@ -578,7 +579,7 @@ export default function App() {
     onPreviewPartLoaded: handlePreviewEpisodePartLoaded,
   });
 
-  // Reset rendered recap outputs & mismatched masterAnalysisCache whenever a brand-new original video is loaded
+  // Reset rendered recap outputs, mismatched masterAnalysisCache, & stale promo state whenever a brand-new video is loaded
   const handleSelectOriginalMediaFile: typeof handleSelectMediaFile = async (
     file,
     options
@@ -586,6 +587,21 @@ export default function App() {
     const isAttachOnly = Boolean(
       options?.preserveExistingSubtitles && segments.length > 0
     );
+    const nextFp = getVideoFingerprint(file);
+    const isDifferentLocalVideo =
+      !isAttachOnly &&
+      (Boolean(sourceMetadata?.sourceUrl?.trim()) ||
+        (Boolean(checkpoint.mediaFileName) &&
+          (checkpoint.mediaFileName !== file.name ||
+            (typeof checkpoint.mediaFileSize === 'number' &&
+              checkpoint.mediaFileSize > 0 &&
+              checkpoint.mediaFileSize !== file.size))) ||
+        (Boolean(masterAnalysisCache?.videoFingerprint) &&
+          masterAnalysisCache!.videoFingerprint !== nextFp));
+
+    if (isDifferentLocalVideo) {
+      await resetPromoStateForNewSource({ clearSourceMetadata: true });
+    }
 
     // Auto-trigger Smart 10-Minute Part Mode for EVERY local video > 10 minutes (0 MB RAM probe)
     if (!isAttachOnly && !file.type.startsWith('audio/')) {
@@ -608,7 +624,6 @@ export default function App() {
       await clearEpisodeSession();
     }
 
-    const nextFp = getVideoFingerprint(file);
     if (
       !isAttachOnly &&
       masterAnalysisCache &&
@@ -637,6 +652,16 @@ export default function App() {
     bilibiliSessdata,
     cookiesFromBrowser
   ) => {
+    const cleanUrl = url.trim();
+    const prevUrl = (sourceMetadata?.sourceUrl || '').trim();
+    const isDifferentSource =
+      (Boolean(cleanUrl && prevUrl) && cleanUrl !== prevUrl) ||
+      Boolean(cleanUrl && !prevUrl && (promoKit || masterPromoLock));
+
+    if (isDifferentSource) {
+      await resetPromoStateForNewSource({ clearSourceMetadata: true });
+    }
+
     setMasterAnalysisCache(null);
     recapUndoStackRef.current = [];
     setRecapUndoCount(0);

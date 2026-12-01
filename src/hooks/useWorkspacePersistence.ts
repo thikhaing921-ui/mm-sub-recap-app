@@ -737,9 +737,14 @@ export function useWorkspacePersistence() {
         targetLanguage: override?.targetLanguage ?? settings.targetLanguage,
         slangMode: override?.slangMode ?? settings.slangMode,
         timingOffsetSeconds: override?.timingOffsetSeconds ?? timingOffsetSeconds,
-        promoKit: override?.promoKit ?? promoKit ?? undefined,
-        sourceMetadata: override?.sourceMetadata ?? sourceMetadata,
-        masterPromoLock: override?.masterPromoLock ?? masterPromoLock,
+        promoKit:
+          override && 'promoKit' in override
+            ? override.promoKit ?? undefined
+            : promoKit ?? undefined,
+        sourceMetadata:
+          override && 'sourceMetadata' in override ? override.sourceMetadata : sourceMetadata,
+        masterPromoLock:
+          override && 'masterPromoLock' in override ? override.masterPromoLock : masterPromoLock,
       });
     },
     [
@@ -1930,25 +1935,62 @@ export function useWorkspacePersistence() {
     return resolvePromoSourceMode(segments, recapScript) !== null;
   }, [activeProjectId, segments]);
 
-  const applySourceMetadataFromInspect = useCallback(
-    async (sourceUrl: string, inspect: UrlInspectResult) => {
-      const nextMeta = sanitizeSourceMetadata(
-        {
-          sourceUrl: sourceUrl.trim(),
-          originalTitle: inspect.originalTitle || inspect.title,
-          originalDescription: inspect.originalDescription || '',
-          originalThumbnailUrl: inspect.originalThumbnailUrl || inspect.thumbnail || '',
-        },
-        sourceMetadata?.customCoverDataUrl
-      );
-      setSourceMetadata(nextMeta);
+  const resetPromoStateForNewSource = useCallback(
+    async (options?: { clearSourceMetadata?: boolean }) => {
+      const shouldClearMeta = Boolean(options?.clearSourceMetadata);
+      setPromoKit(null);
+      setMasterPromoLock(undefined);
+      if (shouldClearMeta) {
+        setSourceMetadata(undefined);
+      }
       const snap = buildCurrentProjectSnapshot({
-        sourceMetadata: nextMeta,
+        promoKit: undefined,
+        masterPromoLock: undefined,
+        ...(shouldClearMeta ? { sourceMetadata: undefined } : {}),
         updatedAt: Date.now(),
       });
       await saveProjectSnapshot(snap);
     },
-    [buildCurrentProjectSnapshot, sourceMetadata?.customCoverDataUrl]
+    [buildCurrentProjectSnapshot]
+  );
+
+  const applySourceMetadataFromInspect = useCallback(
+    async (sourceUrl: string, inspect: UrlInspectResult) => {
+      const cleanNewUrl = sourceUrl.trim();
+      const prevUrl = (sourceMetadata?.sourceUrl || '').trim();
+      const isDifferentSource =
+        (Boolean(cleanNewUrl && prevUrl) && cleanNewUrl !== prevUrl) ||
+        Boolean(cleanNewUrl && !prevUrl && (promoKit || masterPromoLock));
+
+      if (isDifferentSource) {
+        setPromoKit(null);
+        setMasterPromoLock(undefined);
+      }
+
+      const nextMeta = sanitizeSourceMetadata(
+        {
+          sourceUrl: cleanNewUrl,
+          originalTitle: inspect.originalTitle || inspect.title,
+          originalDescription: inspect.originalDescription || '',
+          originalThumbnailUrl: inspect.originalThumbnailUrl || inspect.thumbnail || '',
+        },
+        isDifferentSource ? undefined : sourceMetadata?.customCoverDataUrl
+      );
+      setSourceMetadata(nextMeta);
+      const snap = buildCurrentProjectSnapshot({
+        sourceMetadata: nextMeta,
+        ...(isDifferentSource ? { promoKit: undefined, masterPromoLock: undefined } : {}),
+        updatedAt: Date.now(),
+      });
+      await saveProjectSnapshot(snap);
+    },
+    [
+      buildCurrentProjectSnapshot,
+      masterPromoLock,
+      promoKit,
+      sourceMetadata?.customCoverDataUrl,
+      sourceMetadata?.sourceUrl,
+    ]
   );
 
   const updateSourceMetadata = useCallback(
@@ -2170,5 +2212,6 @@ export function useWorkspacePersistence() {
     applySourceMetadataFromInspect,
     updateSourceMetadata,
     updateMasterPromoLock,
+    resetPromoStateForNewSource,
   };
 }
