@@ -978,8 +978,10 @@ export async function generateJsonWithModelFallback(
           if (isGeminiServerOverloadError(msg)) {
             sawServerOverload = true;
             rateLimitedKeyIndices.add(clientIdx);
-            // Transient 503 High Demand — brief 2.5s backoff before trying next key, never mark RPD exhausted
-            await sleepServerAbortable(2_500);
+            // Transient 503 High Demand: when client pinned 1 key, skip server sleep so client rotates immediately
+            if (!clientPinnedKey) {
+              await sleepServerAbortable(2_500);
+            }
             break;
           }
 

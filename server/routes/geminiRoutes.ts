@@ -151,14 +151,23 @@ function validateChatMessagesPayload(messages: unknown): Array<{ role: string; c
   return sanitized;
 }
 
-function buildGeminiRouteErrorBody(message: string, status: number): Record<string, string> {
+function buildGeminiRouteErrorBody(
+  message: string,
+  status: number,
+  upstreamStatus?: number,
+  reason?: string
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    error: message,
+    upstreamStatus: upstreamStatus ?? status,
+    ...(reason ? { reason } : {}),
+  };
   if (status === 429 && message.includes(GEMINI_ERROR_RPM)) {
-    return { error: message, errorCode: GEMINI_ERROR_RPM };
+    body.errorCode = GEMINI_ERROR_RPM;
+  } else if (message.includes(GEMINI_ERROR_RPD)) {
+    body.errorCode = GEMINI_ERROR_RPD;
   }
-  if (message.includes(GEMINI_ERROR_RPD)) {
-    return { error: message, errorCode: GEMINI_ERROR_RPD };
-  }
-  return { error: message };
+  return body;
 }
 
 export function createGeminiRouter(): Router {
@@ -255,6 +264,8 @@ export function createGeminiRouter(): Router {
       } catch {
         res.status(502).json({
           error: 'Gemini returned malformed JSON output.',
+          upstreamStatus: 502,
+          reason: 'gemini_malformed_json',
           modelUsed,
           raw: rawJson.slice(0, 600),
         });
@@ -274,39 +285,108 @@ export function createGeminiRouter(): Router {
       res.json({ items, modelUsed, keyIndexUsed, usageMetadata });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
+      const lowerMsg = message.toLowerCase();
       const numericStatus = (() => {
         if (!err || typeof err !== 'object') return undefined;
         const rec = err as { status?: unknown; statusCode?: unknown; code?: unknown };
         for (const value of [rec.status, rec.statusCode, rec.code]) {
           const parsed = typeof value === 'number' ? value : Number(value);
-          if (parsed === 503 || parsed === 504 || parsed === 429 || parsed === 403 || parsed === 404) {
+          if (
+            parsed === 400 ||
+            parsed === 401 ||
+            parsed === 403 ||
+            parsed === 404 ||
+            parsed === 429 ||
+            parsed === 500 ||
+            parsed === 502 ||
+            parsed === 503 ||
+            parsed === 504
+          ) {
             return parsed;
           }
         }
         return undefined;
       })();
-      const status =
+
+      const isNetworkError =
+        lowerMsg.includes('fetch failed') ||
+        lowerMsg.includes('econnreset') ||
+        lowerMsg.includes('etimedout') ||
+        lowerMsg.includes('econnrefused') ||
+        lowerMsg.includes('enotfound') ||
+        lowerMsg.includes('eai_again') ||
+        lowerMsg.includes('socket hang up') ||
+        lowerMsg.includes('network');
+
+      let status = 500;
+      let reason = 'gemini_internal_or_unknown_error';
+
+      if (
         numericStatus === 503 ||
         (isGeminiServerOverloadError(message) &&
           !message.includes('429') &&
           !message.includes('RESOURCE_EXHAUSTED'))
-          ? 503
-          : isTimeoutErrorMessage(message) || numericStatus === 504
-          ? 504
-          : numericStatus === 429 ||
-            message.includes('429') ||
-            message.includes('RESOURCE_EXHAUSTED')
-          ? 429
-          : numericStatus === 403 ||
-            message.includes('403') ||
-            message.includes('PERMISSION_DENIED') ||
-            message.includes('API_KEY_INVALID')
-          ? 403
-          : numericStatus === 404 || message.includes('404') || message.includes('NOT_FOUND')
-          ? 404
-          : 500;
+      ) {
+        status = 503;
+        reason = 'gemini_503_high_demand';
+      } else if (isTimeoutErrorMessage(message) || numericStatus === 504) {
+        status = 504;
+        reason = 'gemini_504_timeout';
+      } else if (
+        numericStatus === 429 ||
+        message.includes('429') ||
+        message.includes('RESOURCE_EXHAUSTED')
+      ) {
+        status = 429;
+        reason = message.includes(GEMINI_ERROR_RPD)
+          ? 'gemini_429_rpd_exhausted'
+          : 'gemini_429_rate_limit';
+      } else if (
+        numericStatus === 401 ||
+        numericStatus === 403 ||
+        message.includes('403') ||
+        message.includes('PERMISSION_DENIED') ||
+        message.includes('API_KEY_INVALID')
+      ) {
+        status = numericStatus === 401 ? 401 : 403;
+        reason = 'gemini_auth_or_permission_denied';
+      } else if (
+        numericStatus === 404 ||
+        message.includes('404') ||
+        message.includes('NOT_FOUND')
+      ) {
+        status = 404;
+        reason = 'gemini_404_model_or_resource_not_found';
+      } else if (
+        numericStatus === 400 ||
+        message.includes('400') ||
+        message.includes('INVALID_ARGUMENT') ||
+        lowerMsg.includes('bad request')
+      ) {
+        status = 400;
+        reason = 'gemini_400_bad_request';
+      } else if (
+        numericStatus === 502 ||
+        message.includes('502') ||
+        lowerMsg.includes('bad gateway')
+      ) {
+        status = 502;
+        reason = 'gemini_502_bad_gateway';
+      } else if (isNetworkError) {
+        status = 502;
+        reason = 'upstream_network_error';
+      } else if (
+        numericStatus === 500 ||
+        message.includes('500') ||
+        message.includes('INTERNAL')
+      ) {
+        status = 500;
+        reason = 'gemini_500_internal_error';
+      }
 
-      res.status(status).json(buildGeminiRouteErrorBody(message, status));
+      res
+        .status(status)
+        .json(buildGeminiRouteErrorBody(message, status, numericStatus ?? status, reason));
     }
   });
 

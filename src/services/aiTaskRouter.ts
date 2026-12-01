@@ -65,7 +65,7 @@ export const SERVER_VISION_TIMEOUT_MS = 30_000;
 
 const KEY_COOLDOWN_MS = 60_000;
 const KEY_ROTATION_DELAY_MS = 250;
-const SERVER_503_BACKOFF_MS = 2_500;
+const SERVER_503_BACKOFF_MS = 800;
 const DIFFERENT_KEY_PACING_MS = 250;
 const MAX_SHORT_COOLDOWN_WAIT_MS = 20_000;
 const CLIENT_RPM_WINDOW_MS = 60_000;
@@ -1361,7 +1361,8 @@ export async function executeBurmeseTranslateTask(params: {
   let sawExplicitDailyRpdOnly = false;
   let minTransientRetrySec: number | undefined;
   let lastError = 'All Gemini keys and models exhausted.';
-  let consecutiveHydrogen503 = 0;
+  let consecutiveHydrogenTransient = 0;
+  const transientSweepsPerModel = new Map<number, number>();
 
   for (let pass = 1; pass <= 2; pass++) {
     if (pass === 2) {
@@ -1396,6 +1397,9 @@ export async function executeBurmeseTranslateTask(params: {
     const candidateModel = lockedGeminiChain[mIdx];
     const rateLimitedKeyIndices = new Set<number>();
     let leaveHydrogenThisBatch = false;
+    let sweepAttemptedCount = 0;
+    let sweepTransientNonRpmCount = 0;
+    let sweepRpmCooldownCount = 0;
 
     const orderedGeminiIndices = sortKeyIndicesForModelSweep(
       'gemini',
@@ -1501,28 +1505,30 @@ export async function executeBurmeseTranslateTask(params: {
       const { response, timedOut, networkError } = fetchOutcome;
 
       markRouterKeyUsed('gemini', apiKey);
+      sweepAttemptedCount += 1;
 
       if (timedOut || !response) {
         sawTimeout = true;
+        sweepTransientNonRpmCount += 1;
         lastError = networkError || `Gemini (${candidateModel}) translate timed out.`;
-        if (candidateModel === 'gemini-4-hydrogen') {
-          consecutiveHydrogen503 = 0;
-        }
         rateLimitedKeyIndices.add(keyIdx);
-        markKeyStatus({
-          provider: 'gemini',
-          apiKey,
-          model: candidateModel,
-          status: 'busy_503',
-          detail: lastError,
-        });
-        markRouterKeyCooldown('gemini', apiKey, 20_000, candidateModel);
+        if (candidateModel === 'gemini-4-hydrogen') {
+          consecutiveHydrogenTransient += 1;
+          if (consecutiveHydrogenTransient >= 3) {
+            onLog?.(
+              '[Stage 3] gemini-4-hydrogen hit 3 consecutive transient errors (timeout/network/5xx) — temporarily falling back to gemini-3.8-flash for this batch',
+              'warn'
+            );
+            leaveHydrogenThisBatch = true;
+            break;
+          }
+        }
         if (orderPos < orderedGeminiIndices.length - 1) {
           onLog?.(
             `[Gemini Pool] Key #${keyIdx + 1}/${geminiKeys.length} timed out on ${candidateModel} (${label}). Rotating to next Gemini key...`,
             'warn'
           );
-          await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
+          await abortableSleep(SERVER_503_BACKOFF_MS, shouldAbort, signal);
         }
         continue;
       }
@@ -1574,8 +1580,23 @@ export async function executeBurmeseTranslateTask(params: {
         errMsg.includes('UNAVAILABLE') ||
         errMsg.toLowerCase().includes('high demand') ||
         errMsg.toLowerCase().includes('overloaded');
-      if (candidateModel === 'gemini-4-hydrogen' && !isServer503) {
-        consecutiveHydrogen503 = 0;
+      const isTransientUpstream5xx =
+        !flags.isRateLimit &&
+        !flags.isAuthOrCredit &&
+        (isServer503 ||
+          flags.isTimeout ||
+          effectiveStatus === 500 ||
+          effectiveStatus === 502 ||
+          effectiveStatus === 504 ||
+          Boolean(payload.isGatewayHtml) ||
+          errMsg.includes('GATEWAY_HTML_ERROR'));
+
+      if (candidateModel === 'gemini-4-hydrogen') {
+        if (isTransientUpstream5xx) {
+          consecutiveHydrogenTransient += 1;
+        } else {
+          consecutiveHydrogenTransient = 0;
+        }
       }
 
       if (effectiveStatus === 402) {
@@ -1622,20 +1643,18 @@ export async function executeBurmeseTranslateTask(params: {
         });
       } else if (isServer503 && !flags.isRateLimit) {
         sawServerOverload = true;
-        if (candidateModel === 'gemini-4-hydrogen') {
-          consecutiveHydrogen503 += 1;
-          if (consecutiveHydrogen503 >= 3) {
-            onLog?.(
-              '[Stage 3] gemini-4-hydrogen hit 3 consecutive 503s — temporarily falling back to gemini-3.8-flash for this batch',
-              'warn'
-            );
-            leaveHydrogenThisBatch = true;
-            break;
-          }
-        }
+        sweepTransientNonRpmCount += 1;
         rateLimitedKeyIndices.add(keyIdx);
+        if (candidateModel === 'gemini-4-hydrogen' && consecutiveHydrogenTransient >= 3) {
+          onLog?.(
+            '[Stage 3] gemini-4-hydrogen hit 3 consecutive transient errors (timeout/network/5xx) — temporarily falling back to gemini-3.8-flash for this batch',
+            'warn'
+          );
+          leaveHydrogenThisBatch = true;
+          break;
+        }
         onLog?.(
-          `[Gemini Server Busy 503] Key #${keyIdx + 1}/${geminiKeys.length} တွင် Google Server ခေတ္တကျပ်နေသည် (${candidateModel} — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ 2.5s စောင့်ပြီး နောက် Key ဖြင့် စမ်းပါမည်...`,
+          `[Gemini Server Busy 503] Key #${keyIdx + 1}/${geminiKeys.length} တွင် Google Server ခေတ္တကျပ်နေသည် (${candidateModel} — Quota ပြည့်ခြင်းမဟုတ်ပါ)။ 0.8s စောင့်ပြီး နောက် Key ဖြင့် စမ်းပါမည်...`,
           'warn'
         );
         await abortableSleep(SERVER_503_BACKOFF_MS, shouldAbort, signal);
@@ -1650,6 +1669,7 @@ export async function executeBurmeseTranslateTask(params: {
           sawExplicitDailyRpdOnly = true;
           markClientKeyModelDailyExhausted('gemini', apiKey, candidateModel);
         } else {
+          sweepRpmCooldownCount += 1;
           const entry = markKeyStatus({
             provider: 'gemini',
             apiKey,
@@ -1676,19 +1696,33 @@ export async function executeBurmeseTranslateTask(params: {
             ? `Gemini RPD နေ့စဉ် Quota ပြည့် (${candidateModel})`
             : `Gemini HTTP 429 Rate Limit (${candidateModel})`,
         });
-      } else if (flags.isTimeout) {
-        sawTimeout = true;
+      } else if (isTransientUpstream5xx) {
+        if (flags.isTimeout) {
+          sawTimeout = true;
+        } else {
+          sawServerOverload = true;
+        }
+        sweepTransientNonRpmCount += 1;
         rateLimitedKeyIndices.add(keyIdx);
-        markKeyStatus({
-          provider: 'gemini',
-          apiKey,
-          model: candidateModel,
-          status: 'busy_503',
-          detail: errMsg,
-        });
-        markRouterKeyCooldown('gemini', apiKey, 20_000, candidateModel);
+        if (candidateModel === 'gemini-4-hydrogen' && consecutiveHydrogenTransient >= 3) {
+          onLog?.(
+            '[Stage 3] gemini-4-hydrogen hit 3 consecutive transient errors (timeout/network/5xx) — temporarily falling back to gemini-3.8-flash for this batch',
+            'warn'
+          );
+          leaveHydrogenThisBatch = true;
+          break;
+        }
+        if (orderPos < orderedGeminiIndices.length - 1) {
+          onLog?.(
+            `[Gemini Pool] Key #${keyIdx + 1}/${geminiKeys.length} hit HTTP ${effectiveStatus} on ${candidateModel} (${label}). Rotating to next Gemini key...`,
+            'warn'
+          );
+          await abortableSleep(SERVER_503_BACKOFF_MS, shouldAbort, signal);
+        }
+        continue;
       } else {
         sawNonQuotaError = true;
+        sweepTransientNonRpmCount += 1;
         rateLimitedKeyIndices.add(keyIdx);
       }
 
@@ -1724,6 +1758,24 @@ export async function executeBurmeseTranslateTask(params: {
       continue;
     }
 
+    const modelSweepAttempts = (transientSweepsPerModel.get(mIdx) ?? 0) + 1;
+    transientSweepsPerModel.set(mIdx, modelSweepAttempts);
+
+    // Hard Anti-Infinite-Loop Guard: if full sweep completed with 0 successes due to transient 5xx/400 (no RPM cooldowns),
+    // advance mIdx++ immediately instead of looping endlessly on the same model.
+    if (sweepAttemptedCount > 0 && sweepRpmCooldownCount === 0 && sweepTransientNonRpmCount > 0) {
+      mIdx++;
+      if (mIdx < lockedGeminiChain.length) {
+        const nextModel = lockedGeminiChain[mIdx];
+        onLog?.(
+          `[Gemini Pool · Guard] Full sweep on ${candidateModel} finished with ${sweepTransientNonRpmCount} transient/HTTP error(s) — advancing to ${nextModel} for this batch.`,
+          'warn'
+        );
+        await abortableSleep(KEY_ROTATION_DELAY_MS, shouldAbort, signal);
+      }
+      continue;
+    }
+
     const waitPlan = computeEarliestRunnableWaitMs(
       'gemini',
       geminiKeys,
@@ -1731,25 +1783,28 @@ export async function executeBurmeseTranslateTask(params: {
       modelSweepDeps,
       deadGeminiKeyIndices
     );
-    if (waitPlan.hasCandidate && waitPlan.minWaitMs <= 120_000) {
-      if (waitPlan.minWaitMs > 0) {
-        onLog?.(
-          `[Gemini Pool · Option A] ${candidateModel} · တိုတောင်းဆုံး RPM slot ${Math.ceil(
-            waitPlan.minWaitMs / 1000
-          )}s စောင့်နေသည် (Model #2 သို့ မကျော်ပါ) — ${label}`,
-          'warn'
-        );
-        await waitWithRpmCountdown({
-          waitMs: waitPlan.minWaitMs + 300,
-          label,
-          providerLabel: `Gemini ${candidateModel} (RPM slot)`,
-          progressPercent: params.progressPercent,
-          onLog,
-          onProgress: params.onProgress,
-          shouldAbort,
-          signal,
-        });
-      }
+    if (
+      waitPlan.hasCandidate &&
+      waitPlan.minWaitMs > 0 &&
+      waitPlan.minWaitMs <= 120_000 &&
+      modelSweepAttempts < 3
+    ) {
+      onLog?.(
+        `[Gemini Pool · Option A] ${candidateModel} · တိုတောင်းဆုံး RPM slot ${Math.ceil(
+          waitPlan.minWaitMs / 1000
+        )}s စောင့်နေသည် (Model #2 သို့ မကျော်ပါ) — ${label}`,
+        'warn'
+      );
+      await waitWithRpmCountdown({
+        waitMs: waitPlan.minWaitMs + 300,
+        label,
+        providerLabel: `Gemini ${candidateModel} (RPM slot)`,
+        progressPercent: params.progressPercent,
+        onLog,
+        onProgress: params.onProgress,
+        shouldAbort,
+        signal,
+      });
       continue modelSweepLoop;
     }
 
