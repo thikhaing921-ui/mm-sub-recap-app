@@ -16,6 +16,7 @@ import {
   expandSegmentsForPagedDisplay,
   hasMyanmarExportText,
   resolveSegmentLanguages,
+  stripStrayHtmlTags,
 } from '../utils/srt';
 import {
   StyledTextSpan,
@@ -42,7 +43,9 @@ import {
   BURMESE_LINE_HEIGHT_RATIO,
   SECONDARY_FONT_CQMIN,
   SECONDARY_LINE_HEIGHT_RATIO,
+  clampVideoZoom,
   computeRenderRatioMetrics,
+  resolveOverlayMaskCover,
 } from '../utils/videoRatioPreset';
 
 export interface RenderVideoOptions {
@@ -450,7 +453,7 @@ function buildCachedSubtitleBitmap(
     color: string,
     lineHeight: number
   ) => {
-    const trimmed = rawTxt.trim();
+    const trimmed = stripStrayHtmlTags(rawTxt);
     if (!trimmed) return;
     if (useCustomStyling && srtStylingConfig) {
       const styledText = applySrtStylingToText(trimmed, srtStylingConfig, {
@@ -820,6 +823,33 @@ interface PersistentBlurRect {
 }
 
 /**
+ * Draws the source video frame onto `ctx` with matching Mirror (horizontal flip)
+ * and Centered Zoom crop BEFORE any Blur/Mask or Subtitle overlays are composited.
+ */
+function drawTransformedVideoFrame(
+  ctx: CanvasRenderingContext2D,
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+  style: OverlayStyleConfig
+): void {
+  const mirror = Boolean(style.mirrorVideo);
+  const zoom = clampVideoZoom(style.videoZoom);
+
+  if (!mirror && zoom <= 1.001) {
+    ctx.drawImage(source, 0, 0, width, height);
+    return;
+  }
+
+  ctx.save();
+  ctx.translate(width / 2, height / 2);
+  if (mirror) ctx.scale(-1, 1);
+  if (zoom > 1.001) ctx.scale(zoom, zoom);
+  ctx.drawImage(source, -width / 2, -height / 2, width, height);
+  ctx.restore();
+}
+
+/**
  * Computes the exact 1:1 fixed Blur Box rectangle used continuously across every frame
  * in Preview, Browser WebCodecs/MediaRecorder, and Native FFmpeg (zero flickering, zero resizing).
  */
@@ -830,19 +860,15 @@ function computePersistentBlurRect(
 ): PersistentBlurRect | null {
   const ratioMetrics = computeRenderRatioMetrics(canvasWidth, canvasHeight);
   const cqmin = ratioMetrics.cqmin;
-  const blurCqmin =
-    BLUR_STRENGTH_CQMIN[
-      Math.max(0, Math.min(BLUR_STRENGTH_CQMIN.length - 1, style.blurStep))
-    ] ?? 0;
+  const maskCover = resolveOverlayMaskCover(style);
+  const blurCqmin = maskCover.isSolidBar
+    ? 0
+    : BLUR_STRENGTH_CQMIN[
+        Math.max(0, Math.min(BLUR_STRENGTH_CQMIN.length - 1, style.blurStep))
+      ] ?? 0;
   const blurPx = Math.round(blurCqmin * cqmin);
-  const bgOpacity =
-    BG_OPACITY_VALUES[
-      Math.max(0, Math.min(BG_OPACITY_VALUES.length - 1, style.bgOpacityStep))
-    ] ?? 0.75;
-  const borderOpacity =
-    BORDER_OPACITY_VALUES[
-      Math.max(0, Math.min(BORDER_OPACITY_VALUES.length - 1, style.bgOpacityStep))
-    ] ?? 0.15;
+  const bgOpacity = maskCover.effectiveBgOpacity;
+  const borderOpacity = bgOpacity > 0.02 ? 0.18 : 0;
 
   if (blurPx <= 0 && bgOpacity <= 0.02) {
     return null;
@@ -909,21 +935,30 @@ function compositePersistentBlurBoxFast(
   const { x, y, w, h, blurPx, bgOpacity, borderOpacity, borderRadius } = rect;
 
   if (blurPx > 0 && w > 0 && h > 0) {
-    const downsampleFactor = Math.max(6, Math.min(18, Math.round(blurPx * 0.85)));
+    const downsampleFactor = Math.max(6, Math.min(22, Math.round(blurPx * 0.9)));
     const smallW = Math.max(4, Math.ceil(w / downsampleFactor));
     const smallH = Math.max(4, Math.ceil(h / downsampleFactor));
 
     if (blurScratchCanvas.width < smallW) blurScratchCanvas.width = smallW;
     if (blurScratchCanvas.height < smallH) blurScratchCanvas.height = smallH;
 
-    const srcW = sourceWidth && sourceWidth > 0 ? sourceWidth : canvasWidth;
-    const srcH = sourceHeight && sourceHeight > 0 ? sourceHeight : canvasHeight;
+    const hasVideoTransform =
+      Boolean(style.mirrorVideo) || clampVideoZoom(style.videoZoom) > 1.001;
+    const sampleSource = hasVideoTransform || !sourceMedia ? ctx.canvas : sourceMedia;
+    const srcW =
+      !hasVideoTransform && sourceMedia && sourceWidth && sourceWidth > 0
+        ? sourceWidth
+        : canvasWidth;
+    const srcH =
+      !hasVideoTransform && sourceMedia && sourceHeight && sourceHeight > 0
+        ? sourceHeight
+        : canvasHeight;
     const scaleX = srcW / canvasWidth;
     const scaleY = srcH / canvasHeight;
 
     blurScratchCtx.imageSmoothingEnabled = true;
     blurScratchCtx.drawImage(
-      sourceMedia ?? ctx.canvas,
+      sampleSource,
       x * scaleX,
       y * scaleY,
       w * scaleX,
@@ -1875,7 +1910,7 @@ async function tryRenderWithWebCodecsDemuxPipeline(
           srcPts !== lastCanvasFrameTimestamp ||
           activeSegKey !== lastCanvasSegKey)
       ) {
-        ctx.drawImage(sourceFrame, 0, 0, width, height);
+        drawTransformedVideoFrame(ctx, sourceFrame, width, height, overlayStyle);
 
         const srcW = sourceFrame.displayWidth || codedWidth;
         const srcH = sourceFrame.displayHeight || codedHeight;
@@ -2241,7 +2276,7 @@ async function renderWithMediaRecorderFallback(
       }
 
       const t = video.currentTime;
-      ctx.drawImage(video, 0, 0, width, height);
+      drawTransformedVideoFrame(ctx, video, width, height, overlayStyle);
       compositePersistentBlurBoxFast(
         ctx,
         width,
@@ -2618,7 +2653,7 @@ export async function renderHardsubVideoMp4(
         const timestampSec = Math.min(duration - 0.005, startOffset + i / fps);
         await seekVideoTo(video, timestampSec);
 
-        ctx.drawImage(video, 0, 0, width, height);
+        drawTransformedVideoFrame(ctx, video, width, height, overlayStyle);
 
         // Permanent Always-On Blur Box (rendered unconditionally on every frame)
         compositePersistentBlurBoxFast(
@@ -2991,7 +3026,7 @@ function buildAssScriptForNativeFfmpeg(
   const formatLineForAss = (rawLine: string, isSecondary: boolean): string => {
     const subLines = rawLine
       .split(/\r?\n/)
-      .map((line) => line.trim())
+      .map((line) => stripStrayHtmlTags(line))
       .filter(Boolean);
     if (subLines.length === 0) return '';
     return subLines
@@ -3174,6 +3209,9 @@ export async function renderHardsubVideoViaNativeFfmpeg(
     };
   }
 
+  const maskCover = resolveOverlayMaskCover(overlayStyle);
+  const mirrorVideo = Boolean(overlayStyle.mirrorVideo);
+  const videoZoom = clampVideoZoom(overlayStyle.videoZoom);
   const persistentBlur = computePersistentBlurRect(width, height, overlayStyle);
   const blurBand = persistentBlur
     ? {
@@ -3183,10 +3221,11 @@ export async function renderHardsubVideoViaNativeFfmpeg(
         w: persistentBlur.w,
         h: persistentBlur.h,
         lumaRadius:
-          persistentBlur.blurPx > 0
-            ? Math.max(3, Math.min(36, Math.round(persistentBlur.blurPx * 0.75)))
+          !maskCover.isSolidBar && persistentBlur.blurPx > 0
+            ? Math.max(4, Math.min(64, Math.round(persistentBlur.blurPx * 0.9)))
             : 0,
         bgOpacity: persistentBlur.bgOpacity,
+        maskMode: maskCover.maskMode,
       }
     : undefined;
 
@@ -3241,6 +3280,8 @@ export async function renderHardsubVideoViaNativeFfmpeg(
       startTimeSeconds: startOffset > 0 ? startOffset : undefined,
       maxDurationSeconds: options.maxDurationSeconds,
       blurBand,
+      mirrorVideo,
+      videoZoom,
     }),
   });
 

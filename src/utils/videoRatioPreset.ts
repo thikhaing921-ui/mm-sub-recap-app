@@ -1,4 +1,4 @@
-import { OverlayStyleConfig } from '../types/subtitle';
+import { OverlayStyleConfig, SubtitleMaskMode } from '../types/subtitle';
 
 /**
  * Unified WYSIWYG overlay metrics expressed in `cqmin` units (`1 cqmin = Math.min(videoW, videoH) / 100`).
@@ -10,7 +10,8 @@ import { OverlayStyleConfig } from '../types/subtitle';
  */
 export const BURMESE_FONT_CQMIN = [3.0, 3.6, 4.4, 5.2, 6.0, 7.0, 8.2, 9.6] as const;
 export const SECONDARY_FONT_CQMIN = [2.4, 2.9, 3.4, 4.0, 4.6, 5.4, 6.2, 7.2] as const;
-export const BLUR_STRENGTH_CQMIN = [0, 0.5, 1.0, 1.8, 2.8, 4.0, 5.6, 8.0] as const;
+export const BLUR_STRENGTH_CQMIN = [0, 0.8, 1.6, 2.8, 4.4, 6.5, 9.5, 13.5] as const;
+export const LEGACY_BG_OPACITY_PCT = [0, 20, 35, 50, 65, 75, 85, 95] as const;
 export const BOX_PADDING_CQMIN = [
   { px: 1.6, py: 0.6, radius: 0.8 },
   { px: 2.4, py: 1.0, radius: 1.2 },
@@ -313,5 +314,47 @@ export function computeRenderRatioMetrics(width: number, height: number): {
     canvasScale,
     assScaleFactor,
     maxAutoWidthRatio,
+  };
+}
+
+/**
+ * Clamps centered video zoom factor to 1.00..1.50 (step 0.05).
+ */
+export function clampVideoZoom(rawZoom?: number): number {
+  if (typeof rawZoom !== 'number' || !Number.isFinite(rawZoom)) return 1.0;
+  const clamped = Math.max(1.0, Math.min(1.5, rawZoom));
+  return Number((Math.round(clamped * 20) / 20).toFixed(2));
+}
+
+/**
+ * Single source of truth resolving mask mode (`frosted_blur` vs `solid_bar`) and
+ * dark tint opacity (0..100%) across CSS Preview, Browser Canvas, and Native FFmpeg.
+ */
+export function resolveOverlayMaskCover(style: OverlayStyleConfig): {
+  maskMode: SubtitleMaskMode;
+  darkOpacityPct: number;
+  effectiveBgOpacity: number;
+  isSolidBar: boolean;
+} {
+  const maskMode: SubtitleMaskMode =
+    style.maskMode === 'solid_bar' ? 'solid_bar' : 'frosted_blur';
+  const fallbackPct =
+    LEGACY_BG_OPACITY_PCT[
+      Math.max(0, Math.min(LEGACY_BG_OPACITY_PCT.length - 1, style.bgOpacityStep ?? 6))
+    ] ?? 85;
+  const darkOpacityPct =
+    typeof style.maskDarkOpacity === 'number' && Number.isFinite(style.maskDarkOpacity)
+      ? Math.max(0, Math.min(100, Math.round(style.maskDarkOpacity)))
+      : fallbackPct;
+  const isSolidBar = maskMode === 'solid_bar';
+  const effectiveBgOpacity = isSolidBar
+    ? Math.max(0.95, darkOpacityPct / 100)
+    : darkOpacityPct / 100;
+
+  return {
+    maskMode,
+    darkOpacityPct,
+    effectiveBgOpacity: Number(effectiveBgOpacity.toFixed(2)),
+    isSolidBar,
   };
 }

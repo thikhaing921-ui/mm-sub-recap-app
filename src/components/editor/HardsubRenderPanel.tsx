@@ -26,6 +26,10 @@ import {
   VideoExportResolution,
 } from '../../types/subtitle';
 import {
+  clampVideoZoom,
+  resolveOverlayMaskCover,
+} from '../../utils/videoRatioPreset';
+import {
   renderHardsubVideoMp4,
   renderHardsubVideoViaNativeFfmpeg,
   triggerMp4Download,
@@ -50,6 +54,7 @@ export interface HardsubRenderPanelProps {
   overlayMode: OverlayDisplayMode;
   slangMode: boolean;
   overlayStyle: OverlayStyleConfig;
+  onUpdateOverlayStyle?: (partial: Partial<OverlayStyleConfig>) => void;
   isEnglishSource: boolean;
   baseFileName: string;
   srtStylingConfig?: SrtStylingConfig;
@@ -72,6 +77,7 @@ export const HardsubRenderPanel: React.FC<HardsubRenderPanelProps> = ({
   overlayMode,
   slangMode,
   overlayStyle,
+  onUpdateOverlayStyle,
   isEnglishSource,
   baseFileName,
   srtStylingConfig,
@@ -525,6 +531,71 @@ export const HardsubRenderPanel: React.FC<HardsubRenderPanelProps> = ({
           />
         </label>
       </div>
+
+      {/* Video Transform Controls (Mirror Flip + Centered Crop Zoom) synced 1:1 with Preview */}
+      {(() => {
+        const currentZoom = clampVideoZoom(overlayStyle.videoZoom);
+        const isMirrored = Boolean(overlayStyle.mirrorVideo);
+        const maskCover = resolveOverlayMaskCover(overlayStyle);
+        return (
+          <div className="bg-slate-900/90 border border-slate-800 rounded-md px-2.5 py-2 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-slate-300 font-medium font-myanmar">
+                {uiLanguage === 'my'
+                  ? 'ဗီဒီယို Mirror / Zoom ချိန်ညှိမှု'
+                  : 'Video Mirror & Zoom'}
+              </span>
+              <span className="font-mono-tabular text-[10px] text-slate-400">
+                {maskCover.isSolidBar
+                  ? `Solid Bar ${Math.round(maskCover.effectiveBgOpacity * 100)}%`
+                  : `Blur + ${maskCover.darkOpacityPct}% Dark`}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={isRenderingVideo || !onUpdateOverlayStyle}
+                onClick={() => onUpdateOverlayStyle?.({ mirrorVideo: !isMirrored })}
+                className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-50 font-myanmar ${
+                  isMirrored
+                    ? 'bg-indigo-600/30 border-indigo-500/70 text-indigo-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {uiLanguage === 'my'
+                  ? isMirrored
+                    ? '⇄ Mirror ဖွင့်ထားသည်'
+                    : '⇄ Mirror Flip ပိတ်'
+                  : isMirrored
+                  ? '⇄ Mirror: ON'
+                  : '⇄ Mirror: OFF'}
+              </button>
+
+              <div className="flex-1 flex items-center gap-2 min-w-0">
+                <span className="text-[10.5px] text-slate-400 shrink-0">Zoom:</span>
+                <input
+                  type="range"
+                  min={1.0}
+                  max={1.5}
+                  step={0.05}
+                  disabled={isRenderingVideo || !onUpdateOverlayStyle}
+                  value={currentZoom}
+                  onChange={(e) =>
+                    onUpdateOverlayStyle?.({
+                      videoZoom: clampVideoZoom(parseFloat(e.target.value)),
+                    })
+                  }
+                  className="w-full accent-indigo-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg disabled:opacity-50"
+                />
+                <span className="font-mono-tabular text-[11px] text-indigo-300 font-semibold min-w-[38px] text-right">
+                  {Math.round(currentZoom * 100)}%
+                </span>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {(!mediaFile || isAudioOnlyMedia) && (
         <div className="flex items-center justify-between gap-2 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-md px-2.5 py-1.5 font-myanmar">

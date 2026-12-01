@@ -382,6 +382,21 @@ export function segmentNeedsSlangTranslation(seg: SubtitleSegment): boolean {
   return !(seg.slangBurmeseText || '').trim();
 }
 
+const STRAY_HTML_FORMAT_TAG_RE = /<\/?(?:i|b|u|font)(?:\s+[^>]*)?>/gi;
+
+/**
+ * Strips stray inline HTML formatting tags (`<i>`, `<b>`, `<u>`, `<font ...>`)
+ * from subtitle text while preserving intentional line breaks.
+ */
+export function stripStrayHtmlTags(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(STRAY_HTML_FORMAT_TAG_RE, '')
+    .replace(/[^\S\r\n]{2,}/g, ' ')
+    .replace(/[^\S\r\n]*\r?\n[^\S\r\n]*/g, '\n')
+    .trim();
+}
+
 /**
  * Generates standard SRT file content from subtitle segments using the 2-language rule (original language excluded):
  * - Myanmar is always available ('burmese', 'perfect_myanmar', 'slang_myanmar')
@@ -408,26 +423,29 @@ export function buildSrtContent(
   for (const seg of cleanSegments) {
     const timeRange = formatTimestampRange(seg.startTime, seg.endTime);
     const { secondary } = resolveSegmentLanguages(seg, preferSlang, episodeSourceLang);
-    const exportMyanmar = resolveExportMyanmarText(
-      seg,
-      mode === 'bilingual' ? 'burmese' : mode,
-      preferSlang,
-      episodeSourceLang
+    const cleanExportMyanmar = stripStrayHtmlTags(
+      resolveExportMyanmarText(
+        seg,
+        mode === 'bilingual' ? 'burmese' : mode,
+        preferSlang,
+        episodeSourceLang
+      )
     );
+    const cleanSecondary = stripStrayHtmlTags(secondary || '');
 
     let text = '';
     if (mode === 'perfect_myanmar' || mode === 'slang_myanmar' || mode === 'burmese') {
-      if (!hasMyanmarExportText(seg)) continue;
+      if (!hasMyanmarExportText(seg) || !cleanExportMyanmar) continue;
       text = useStyling
-        ? applySrtStylingToText(exportMyanmar, stylingConfig!).text
-        : exportMyanmar;
+        ? applySrtStylingToText(cleanExportMyanmar, stylingConfig!).text
+        : cleanExportMyanmar;
     } else if (mode === 'english') {
-      const raw = secondary || exportMyanmar;
+      const raw = cleanSecondary || cleanExportMyanmar;
       if (!raw?.trim()) continue;
       text = useStyling ? applySrtStylingToText(raw, stylingConfig!).text : raw;
     } else {
-      const myanmar = exportMyanmar;
-      const sec = (secondary || '').trim();
+      const myanmar = cleanExportMyanmar;
+      const sec = cleanSecondary;
       const hasMy = hasMyanmarExportText(seg);
       if (!sec && !hasMy) continue;
       if (sec && hasMy && myanmar) {

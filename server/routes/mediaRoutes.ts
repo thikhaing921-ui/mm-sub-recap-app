@@ -2908,6 +2908,8 @@ export function createMediaRouter(port: number): Router {
         startTimeSeconds,
         maxDurationSeconds,
         blurBand,
+        mirrorVideo = false,
+        videoZoom = 1.0,
       } = req.body as {
         jobId?: string;
         uploadId?: string;
@@ -2921,6 +2923,8 @@ export function createMediaRouter(port: number): Router {
         startTimeSeconds?: number;
         maxDurationSeconds?: number;
         activeSubtitleIntervals?: Array<{ start: number; end: number }>;
+        mirrorVideo?: boolean;
+        videoZoom?: number;
         blurBand?: {
           enabled: boolean;
           x: number;
@@ -2929,6 +2933,7 @@ export function createMediaRouter(port: number): Router {
           h: number;
           lumaRadius: number;
           bgOpacity?: number;
+          maskMode?: 'frosted_blur' | 'solid_bar';
         };
       };
 
@@ -2946,7 +2951,7 @@ export function createMediaRouter(port: number): Router {
         }
         const renderJob = createTempJobDir('render');
         cleanJobId = renderJob.jobId;
-        jobDir = renderJob.jobDir;
+        jobDir = renderJob.jobId ? renderJob.jobDir : '';
         inputVideoPath = sourceInfo.sourcePath;
         cleanupUploadDir = uploadDir;
       } else {
@@ -2983,6 +2988,11 @@ export function createMediaRouter(port: number): Router {
         startTimeSeconds,
         maxDurationSeconds,
         blurBand,
+        mirrorVideo: Boolean(mirrorVideo),
+        videoZoom:
+          typeof videoZoom === 'number' && Number.isFinite(videoZoom)
+            ? Math.max(1.0, Math.min(1.5, videoZoom))
+            : 1.0,
         activeSubtitleIntervals: undefined,
         abortSignal: abortController.signal,
       });

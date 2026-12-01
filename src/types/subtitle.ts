@@ -126,6 +126,7 @@ export interface SeriesProfile {
 export type OverlayDisplayMode = 'myanmar' | 'bilingual' | 'english';
 export type OverlayTextColorId = 'amber' | 'white' | 'yellow' | 'emerald' | 'cyan' | 'rose';
 export type BlurBoxMode = 'auto_fit' | 'fixed_bar' | 'independent';
+export type SubtitleMaskMode = 'frosted_blur' | 'solid_bar';
 
 export interface OverlayStyleConfig {
   xStep: number; // legacy 0..16 (10% to 90% in 5% steps)
@@ -142,7 +143,11 @@ export interface OverlayStyleConfig {
   fontWeightStep: number; // 0..4
   textColor: OverlayTextColorId;
   blurStep: number; // 0..7
-  bgOpacityStep: number; // 0..7
+  bgOpacityStep: number; // 0..7 (legacy quantized step)
+  maskMode?: SubtitleMaskMode; // 'frosted_blur' (default) | 'solid_bar'
+  maskDarkOpacity?: number; // 0..100 (default 85)
+  mirrorVideo?: boolean; // Horizontal flip (default false)
+  videoZoom?: number; // Centered crop zoom 1.00..1.50 (default 1.00)
   boxPaddingStep: number; // 0..5
   boxWidthStep: number; // 0..5
   autoFitByRatio?: boolean; // Automatically adapt Blur box & Subtitle text layout to detected video aspect ratio

@@ -18,10 +18,11 @@ import type { AutoBlurDetectionResult } from '../../utils/autoBlurDetector';
 import {
   VideoAspectPresetMeta,
   buildAutoFixedOverlayStyle,
+  clampVideoZoom,
+  resolveOverlayMaskCover,
 } from '../../utils/videoRatioPreset';
 import {
   BG_OPACITY_CLASSES,
-  BG_OPACITY_LABELS,
   BLUR_STRENGTH_CLASSES,
   BLUR_STRENGTH_LABELS,
   BOX_PADDING_CLASSES,
@@ -73,6 +74,9 @@ export const BlurStylePanel: React.FC<BlurStylePanelProps> = ({
   const blurYPct = Math.max(2, Math.min(98, Math.round(overlayStyle.blurYPercent ?? textYPct)));
   const blurWPct = Math.max(15, Math.min(100, Math.round(overlayStyle.blurWidthPercent ?? 76)));
   const blurHPct = Math.max(4, Math.min(35, Math.round(overlayStyle.blurHeightPercent ?? 10)));
+  const maskCover = resolveOverlayMaskCover(overlayStyle);
+  const currentZoom = clampVideoZoom(overlayStyle.videoZoom);
+  const isMirrored = Boolean(overlayStyle.mirrorVideo);
 
   return (
     <div className="space-y-3">
@@ -587,13 +591,58 @@ export const BlurStylePanel: React.FC<BlurStylePanelProps> = ({
           />
         </div>
 
-        <div className="space-y-1">
+        {/* Mask Mode Toggle: Frosted Blur vs Solid Black Bar */}
+        <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-slate-300 font-medium font-myanmar">
+              {uiLanguage === 'my' ? 'မူရင်းစာတန်း ဖုံးကွယ်ပုံ (Mask Mode)' : 'Subtitle Mask Mode'}
+            </span>
+            <span className="font-mono-tabular text-[10.5px] text-cyan-300 font-semibold">
+              {maskCover.isSolidBar ? 'Solid Bar' : 'Frosted Blur'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {(
+              [
+                {
+                  id: 'frosted_blur',
+                  labelMy: 'Frosted Blur + အရိပ်',
+                  labelEn: 'Frosted Blur',
+                },
+                {
+                  id: 'solid_bar',
+                  labelMy: 'Solid Black Bar (100%)',
+                  labelEn: 'Solid Black Bar',
+                },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onUpdateOverlayStyle({ maskMode: opt.id })}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-medium border transition-colors cursor-pointer font-myanmar ${
+                  maskCover.maskMode === opt.id
+                    ? 'bg-cyan-600/25 border-cyan-500/70 text-cyan-200 font-semibold'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {uiLanguage === 'my' ? opt.labelMy : opt.labelEn}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className={`space-y-1 transition-opacity ${maskCover.isSolidBar ? 'opacity-45' : ''}`}>
           <div className="flex items-center justify-between text-xs">
             <span className="text-slate-300 font-myanmar">
               {uiLanguage === 'my' ? 'Blur အထူအပါး (Strength)' : 'Blur Intensity'}
             </span>
             <span className="font-mono-tabular text-indigo-400 font-semibold text-[11px]">
-              {BLUR_STRENGTH_LABELS[overlayStyle.blurStep]}
+              {maskCover.isSolidBar
+                ? uiLanguage === 'my'
+                  ? 'Solid Bar ဖွင့်ထားသည်'
+                  : 'Off (Solid Bar)'
+                : BLUR_STRENGTH_LABELS[overlayStyle.blurStep]}
             </span>
           </div>
           <input
@@ -601,32 +650,105 @@ export const BlurStylePanel: React.FC<BlurStylePanelProps> = ({
             min={0}
             max={BLUR_STRENGTH_CLASSES.length - 1}
             step={1}
+            disabled={maskCover.isSolidBar}
             value={overlayStyle.blurStep}
             onChange={(e) => onUpdateOverlayStyle({ blurStep: parseInt(e.target.value, 10) })}
-            className="w-full accent-indigo-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+            className="w-full accent-indigo-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg disabled:cursor-not-allowed"
           />
         </div>
 
         <div className="space-y-1">
           <div className="flex items-center justify-between text-xs">
             <span className="text-slate-300 font-myanmar">
-              {uiLanguage === 'my' ? 'နောက်ခံ အမည်းရောင် (Opacity)' : 'Box Opacity'}
+              {uiLanguage === 'my' ? 'အမည်းရောင် ဖုံးအုပ်မှု (Mask Dark Opacity)' : 'Mask Dark Opacity'}
             </span>
             <span className="font-mono-tabular text-indigo-400 font-semibold text-[11px]">
-              {BG_OPACITY_LABELS[overlayStyle.bgOpacityStep]}
+              {maskCover.isSolidBar
+                ? `${Math.round(maskCover.effectiveBgOpacity * 100)}% (Solid)`
+                : `${maskCover.darkOpacityPct}%`}
             </span>
           </div>
           <input
             type="range"
             min={0}
-            max={BG_OPACITY_CLASSES.length - 1}
-            step={1}
-            value={overlayStyle.bgOpacityStep}
-            onChange={(e) =>
-              onUpdateOverlayStyle({ bgOpacityStep: parseInt(e.target.value, 10) })
-            }
+            max={100}
+            step={5}
+            value={maskCover.darkOpacityPct}
+            onChange={(e) => {
+              const pct = Math.max(0, Math.min(100, parseInt(e.target.value, 10)));
+              const approxStep = Math.max(
+                0,
+                Math.min(BG_OPACITY_CLASSES.length - 1, Math.round((pct / 100) * 7))
+              );
+              onUpdateOverlayStyle({ maskDarkOpacity: pct, bgOpacityStep: approxStep });
+            }}
             className="w-full accent-indigo-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
           />
+        </div>
+
+        {/* Preview & FFmpeg Render Transform: Mirror Flip + Center Zoom (100% - 150%) */}
+        <div className="pt-2 border-t border-slate-800/80 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-300 font-myanmar">
+              {uiLanguage === 'my'
+                ? 'ဗီဒီယို Mirror Flip နှင့် Center Zoom'
+                : 'Video Mirror & Center Zoom'}
+            </span>
+            {(isMirrored || currentZoom > 1.0) && (
+              <button
+                type="button"
+                onClick={() => onUpdateOverlayStyle({ mirrorVideo: false, videoZoom: 1.0 })}
+                className="text-[10.5px] px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-amber-300 cursor-pointer font-myanmar"
+              >
+                {uiLanguage === 'my' ? 'ပြန်စမည်' : 'Reset'}
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onUpdateOverlayStyle({ mirrorVideo: !isMirrored })}
+            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors cursor-pointer font-myanmar ${
+              isMirrored
+                ? 'bg-indigo-600/25 border-indigo-500/70 text-indigo-200 font-semibold'
+                : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
+            }`}
+          >
+            <span>
+              {uiLanguage === 'my'
+                ? '⇄ ဗီဒီယို ဘယ်/ညာ ပြောင်းပြန်လှန်မည် (Mirror Video)'
+                : '⇄ Mirror Video (Horizontal Flip)'}
+            </span>
+            <span className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-black/40 border border-white/10">
+              {isMirrored ? 'ON' : 'OFF'}
+            </span>
+          </button>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-300 font-myanmar">
+                {uiLanguage === 'my'
+                  ? 'အလယ်ဗဟို Zoom ချဲ့ရန် (ဘေး Watermark ဖြတ်ထုတ်)'
+                  : 'Center Video Zoom (Crop Edges)'}
+              </span>
+              <span className="font-mono-tabular text-indigo-400 font-semibold text-[11px]">
+                {Math.round(currentZoom * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={1.0}
+              max={1.5}
+              step={0.05}
+              value={currentZoom}
+              onChange={(e) =>
+                onUpdateOverlayStyle({
+                  videoZoom: clampVideoZoom(parseFloat(e.target.value)),
+                })
+              }
+              className="w-full accent-indigo-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+            />
+          </div>
         </div>
 
         {blurMode === 'auto_fit' && (

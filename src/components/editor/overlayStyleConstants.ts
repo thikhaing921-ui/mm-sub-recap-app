@@ -1,4 +1,5 @@
 import { OverlayStyleConfig, OverlayTextColorId } from '../../types/subtitle';
+import { clampVideoZoom } from '../../utils/videoRatioPreset';
 
 export const OVERLAY_STYLE_STORAGE_KEY = 'subtitle_video_overlay_style_v1';
 
@@ -17,7 +18,11 @@ export const DEFAULT_OVERLAY_STYLE: OverlayStyleConfig = {
   fontWeightStep: 2,
   textColor: 'amber',
   blurStep: 4,
-  bgOpacityStep: 5,
+  bgOpacityStep: 6,
+  maskMode: 'frosted_blur',
+  maskDarkOpacity: 85,
+  mirrorVideo: false,
+  videoZoom: 1.0,
   boxPaddingStep: 2,
   boxWidthStep: 3,
   autoFitByRatio: true,
@@ -198,24 +203,24 @@ export const TEXT_COLOR_OPTIONS: {
 // Proportional Blur Strength matching BLUR_STRENGTH_CQMIN in videoRatioPreset.ts
 export const BLUR_STRENGTH_CLASSES = [
   'backdrop-blur-none',
-  'backdrop-blur-[0.5cqmin]',
-  'backdrop-blur-[1.0cqmin]',
-  'backdrop-blur-[1.8cqmin]',
+  'backdrop-blur-[0.8cqmin]',
+  'backdrop-blur-[1.6cqmin]',
   'backdrop-blur-[2.8cqmin]',
-  'backdrop-blur-[4.0cqmin]',
-  'backdrop-blur-[5.6cqmin]',
-  'backdrop-blur-[8.0cqmin]',
+  'backdrop-blur-[4.4cqmin]',
+  'backdrop-blur-[6.5cqmin]',
+  'backdrop-blur-[9.5cqmin]',
+  'backdrop-blur-[13.5cqmin]',
 ];
 
 export const BLUR_STRENGTH_LABELS = [
   'Off (0%)',
-  'Subtle (0.5%)',
-  'XS (1.0%)',
-  'SM (1.8%)',
-  'MD (2.8%)',
-  'LG (4.0%)',
-  'XL (5.6%)',
-  '2XL (8.0%)',
+  'Subtle (0.8%)',
+  'XS (1.6%)',
+  'SM (2.8%)',
+  'MD (4.4%)',
+  'LG (6.5%)',
+  'XL (9.5%)',
+  '2XL (13.5%)',
 ];
 
 export const BG_OPACITY_CLASSES = [
@@ -295,6 +300,13 @@ export function loadSavedOverlayStyle(): OverlayStyleConfig {
           : typeof parsed.fontSizeStep === 'number'
           ? parsed.fontSizeStep
           : 2,
+      maskMode: parsed.maskMode === 'solid_bar' ? 'solid_bar' : 'frosted_blur',
+      maskDarkOpacity:
+        typeof parsed.maskDarkOpacity === 'number' && Number.isFinite(parsed.maskDarkOpacity)
+          ? Math.max(0, Math.min(100, Math.round(parsed.maskDarkOpacity)))
+          : DEFAULT_OVERLAY_STYLE.maskDarkOpacity,
+      mirrorVideo: Boolean(parsed.mirrorVideo),
+      videoZoom: clampVideoZoom(parsed.videoZoom),
     };
   } catch {
     return DEFAULT_OVERLAY_STYLE;

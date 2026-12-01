@@ -48,6 +48,7 @@ interface ExportModalProps {
   mediaFile: File | null;
   overlayMode: OverlayDisplayMode;
   overlayStyle: OverlayStyleConfig;
+  onUpdateOverlayStyle?: (partial: Partial<OverlayStyleConfig>) => void;
   baseFileName: string;
   srtStylingConfig: SrtStylingConfig;
   videoDimensions: { width: number; height: number } | null;
@@ -101,6 +102,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   mediaFile,
   overlayMode,
   overlayStyle,
+  onUpdateOverlayStyle,
   baseFileName,
   srtStylingConfig,
   videoDimensions,
@@ -505,6 +507,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               overlayMode={overlayMode}
               slangMode={slangMode}
               overlayStyle={overlayStyle}
+              onUpdateOverlayStyle={onUpdateOverlayStyle}
               isEnglishSource={isEnglishSource}
               baseFileName={baseFileName}
               srtStylingConfig={srtStylingConfig}

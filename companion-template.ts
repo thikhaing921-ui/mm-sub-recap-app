@@ -244,7 +244,10 @@ export interface NativeFfmpegHardsubParams {
     h: number;
     lumaRadius: number;
     bgOpacity?: number;
+    maskMode?: 'frosted_blur' | 'solid_bar';
   };
+  mirrorVideo?: boolean;
+  videoZoom?: number;
   abortSignal?: AbortSignal;
 }
 
@@ -276,14 +279,32 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
   const evenW = Math.max(320, Math.round(params.targetWidth / 2) * 2);
   const evenH = Math.max(240, Math.round(params.targetHeight / 2) * 2);
 
-  const baseChain = `[0:v]scale=${evenW}:${evenH}:flags=fast_bilinear,fps=${params.fps}`;
+  // Filter order: [0:v] -> hflip (if mirrorVideo) -> centered scale+crop (if videoZoom > 1.0) -> fps -> Mask -> ASS
+  const zoom =
+    typeof params.videoZoom === 'number' && Number.isFinite(params.videoZoom)
+      ? Math.max(1.0, Math.min(1.5, params.videoZoom))
+      : 1.0;
+  const baseFilters: string[] = [];
+  if (params.mirrorVideo) {
+    baseFilters.push('hflip');
+  }
+  if (zoom > 1.001) {
+    const zoomW = Math.max(evenW, Math.round((evenW * zoom) / 2) * 2);
+    const zoomH = Math.max(evenH, Math.round((evenH * zoom) / 2) * 2);
+    baseFilters.push(`scale=${zoomW}:${zoomH}:flags=fast_bilinear`, `crop=${evenW}:${evenH}`);
+  } else {
+    baseFilters.push(`scale=${evenW}:${evenH}:flags=fast_bilinear`);
+  }
+  baseFilters.push(`fps=${params.fps}`);
+
+  const baseChain = `[0:v]${baseFilters.join(',')}`;
   const assFilter = hasAssDialogues
     ? escapedFontsDir
       ? `ass=filename='${escapedAss}':fontsdir='${escapedFontsDir}'`
       : `ass=filename='${escapedAss}'`
     : '';
 
-  // Permanent Always-On Blur: never gate blur/drawbox with enable='between(...)' so original subtitles
+  // Permanent Always-On Blur/Mask: never gate blur/drawbox with enable='between(...)' so original subtitles
   // remain continuously masked across 100% of video frames with zero flickering and faster FFmpeg evaluation.
   const shouldApplyBlurBand = Boolean(params.blurBand && params.blurBand.enabled);
 
@@ -296,13 +317,17 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
     const by = Math.max(0, Math.min(evenH - 16, Math.round(params.blurBand.y / 2) * 2));
     const bw = Math.max(16, Math.min(evenW - bx, Math.round(params.blurBand.w / 2) * 2));
     const bh = Math.max(16, Math.min(evenH - by, Math.round(params.blurBand.h / 2) * 2));
-    const maxRadius = Math.max(2, Math.floor(Math.min(bw, bh) / 4) - 1);
-    const rawRadius = typeof params.blurBand.lumaRadius === 'number' ? params.blurBand.lumaRadius : 10;
-    const lumaR = rawRadius > 0 ? Math.max(2, Math.min(maxRadius, rawRadius)) : 0;
-    const bgOp =
+    const isSolidBar = params.blurBand.maskMode === 'solid_bar';
+    const maxLumaRadius = Math.max(2, Math.min(64, Math.floor(Math.min(bw, bh) / 2) - 1));
+    const maxChromaRadius = Math.max(1, Math.floor(Math.min(bw, bh) / 4) - 1);
+    const rawRadius = typeof params.blurBand.lumaRadius === 'number' ? params.blurBand.lumaRadius : 12;
+    const lumaR = !isSolidBar && rawRadius > 0 ? Math.max(2, Math.min(maxLumaRadius, rawRadius)) : 0;
+    const chromaR = lumaR > 0 ? Math.max(1, Math.min(maxChromaRadius, Math.round(lumaR * 0.5))) : 0;
+    const rawBgOp =
       typeof params.blurBand.bgOpacity === 'number'
-        ? Math.max(0, Math.min(0.95, params.blurBand.bgOpacity))
+        ? Math.max(0, Math.min(1.0, params.blurBand.bgOpacity))
         : 0;
+    const bgOp = isSolidBar ? Math.max(0.95, rawBgOp) : rawBgOp;
 
     const drawboxClause =
       bgOp > 0.02
@@ -314,7 +339,7 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
       const postChain = postOverlayFilters ? `,${postOverlayFilters}` : '';
       filterComplex =
         `${baseChain},split=2[base][tmp];` +
-        `[tmp]crop=${bw}:${bh}:${bx}:${by},boxblur=luma_radius=${lumaR}:luma_power=1[blurred];` +
+        `[tmp]crop=${bw}:${bh}:${bx}:${by},boxblur=luma_radius=${lumaR}:luma_power=2:chroma_radius=${chromaR}:chroma_power=2[blurred];` +
         `[base][blurred]overlay=${bx}:${by}${postChain}[vout]`;
     } else if (drawboxClause) {
       const postChain = assFilter ? `,${assFilter}` : '';

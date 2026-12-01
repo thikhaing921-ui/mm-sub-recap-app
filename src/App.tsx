@@ -1593,6 +1593,9 @@ export default function App() {
         mediaFile={activePreviewFile}
         overlayMode={editorOverlayMode}
         overlayStyle={overlayStyle}
+        onUpdateOverlayStyle={(partial) =>
+          setOverlayStyle((prev) => ({ ...prev, ...partial }))
+        }
         baseFileName={activeExportBaseFileName}
         srtStylingConfig={srtStylingConfig}
         videoDimensions={editorVideoDimensions}

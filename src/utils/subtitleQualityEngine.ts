@@ -1,5 +1,5 @@
 import { GlossaryEntry, SubtitleSegment } from '../types/subtitle';
-import { hasChineseScript } from './srt';
+import { hasChineseScript, stripStrayHtmlTags } from './srt';
 
 export interface QualityPolishOptions {
   /** Max visible grapheme characters on a single Burmese line before balanced 2-line wrapping (default: 54). */
@@ -878,13 +878,15 @@ export function polishTranslatedSegments(
     };
     const isVisual = nextSeg.source === 'visual_ocr' || Boolean(nextSeg.isVisualOcr);
 
-    // 1. Glossary Term Enforcement + Clean Prefix Removal + Smart Burmese Line Wrapping
+    // 1. Glossary Term Enforcement + Clean Prefix Removal + Stray HTML Cleanup + Smart Burmese Line Wrapping
     const polishBurmeseField = (raw: string | undefined, countWrap: boolean): string | undefined => {
       if (!raw || !raw.trim()) return raw;
-      if (hasGluedMyanmarLatinHybrid(raw, glossaryEntries)) {
-        return raw;
+      const deTagged = stripStrayHtmlTags(raw);
+      if (!deTagged) return '';
+      if (hasGluedMyanmarLatinHybrid(deTagged, glossaryEntries)) {
+        return deTagged;
       }
-      const cleanedRaw = isVisual ? stripVisualBracketPrefix(raw) : raw;
+      const cleanedRaw = isVisual ? stripVisualBracketPrefix(deTagged) : deTagged;
       const gRes = enforceGlossaryOnBurmeseText(seg.originalText, cleanedRaw, compiledRules);
       if (gRes.fixes > 0) glossaryFixes += gRes.fixes;
       const wrapped = smartWrapBurmeseLine(gRes.text, maxBurmeseChars);

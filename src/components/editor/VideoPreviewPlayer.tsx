@@ -28,13 +28,15 @@ import {
   SubtitleSegment,
   UILanguage,
 } from '../../types/subtitle';
-import { formatSrtTimestamp } from '../../utils/srt';
+import { formatSrtTimestamp, stripStrayHtmlTags } from '../../utils/srt';
 import {
   PreviewRatioSelection,
   VIDEO_ASPECT_PRESET_LIST,
   VideoAspectPresetMeta,
   VideoAspectPresetId,
+  clampVideoZoom,
   detectVideoAspectPreset,
+  resolveOverlayMaskCover,
 } from '../../utils/videoRatioPreset';
 import {
   COLOR_HEX_TO_TEXT_CLASS,
@@ -42,23 +44,20 @@ import {
   parseStyledLineToSpans,
 } from '../../utils/srtStyling';
 
-function stripStrayInlineSrtTags(rawText: string): string {
-  return rawText.replace(/<\/?(?:b|i|u|font)(?:\s+[^>]*)?>/gi, '');
-}
-
 function renderStyledPreviewOverlayText(
   rawText: string,
   srtStylingConfig?: SrtStylingConfig,
   isSecondary = false
 ): React.ReactNode {
   if (!rawText) return rawText;
+  const cleanedInput = stripStrayHtmlTags(rawText);
   const isLiveCustomStyleActive = Boolean(
     srtStylingConfig?.enabled && srtStylingConfig?.applyToVideoPreviewAndRender
   );
   if (!isLiveCustomStyleActive || !srtStylingConfig) {
-    return stripStrayInlineSrtTags(rawText);
+    return cleanedInput;
   }
-  const styledHtml = applySrtStylingToText(rawText, srtStylingConfig, {
+  const styledHtml = applySrtStylingToText(cleanedInput, srtStylingConfig, {
     isSecondaryLanguage: isSecondary,
     forceSyntax: 'srt_html',
   }).text;
@@ -69,7 +68,7 @@ function renderStyledPreviewOverlayText(
       <React.Fragment key={lineIdx}>
         {lineIdx > 0 && <br />}
         {spans.length === 0
-          ? stripStrayInlineSrtTags(line)
+          ? stripStrayHtmlTags(line)
           : spans.map((sp, spIdx) => {
               const colorClass = sp.colorHex
                 ? COLOR_HEX_TO_TEXT_CLASS[sp.colorHex.toLowerCase()] || 'text-amber-300'
@@ -92,7 +91,6 @@ function renderStyledPreviewOverlayText(
   });
 }
 import {
-  BG_OPACITY_CLASSES,
   BLUR_STRENGTH_CLASSES,
   BOX_PADDING_CLASSES,
   BOX_WIDTH_CLASSES,
@@ -510,12 +508,30 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
   );
   const visualCaptionFontSizeClass =
     VISUAL_CAPTION_FONT_SIZE_CLASSES[visualFontStep] ?? 'text-[length:3.78cqmin]';
+  const maskCover = resolveOverlayMaskCover(overlayStyle);
+  const videoZoom = clampVideoZoom(overlayStyle.videoZoom);
+  const mirrorVideo = Boolean(overlayStyle.mirrorVideo);
+  const videoTransformValue = [
+    mirrorVideo ? 'scaleX(-1)' : '',
+    videoZoom > 1.001 ? `scale(${videoZoom})` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const videoTransformStyle: React.CSSProperties | undefined = videoTransformValue
+    ? { transform: videoTransformValue, transformOrigin: 'center center' }
+    : undefined;
   const fontWeightClass =
     FONT_WEIGHT_CLASSES[overlayStyle.fontWeightStep] ?? 'font-semibold';
-  const blurStrengthClass =
-    BLUR_STRENGTH_CLASSES[overlayStyle.blurStep] ?? 'backdrop-blur-[2.8cqmin]';
-  const bgOpacityClass =
-    BG_OPACITY_CLASSES[overlayStyle.bgOpacityStep] ?? 'bg-black/75 border-white/15';
+  const blurStrengthClass = maskCover.isSolidBar
+    ? 'backdrop-blur-none'
+    : BLUR_STRENGTH_CLASSES[overlayStyle.blurStep] ?? 'backdrop-blur-[4.4cqmin]';
+  const maskBoxInlineStyle: React.CSSProperties = {
+    backgroundColor: `rgba(0, 0, 0, ${maskCover.effectiveBgOpacity.toFixed(2)})`,
+    borderColor:
+      maskCover.effectiveBgOpacity > 0.02
+        ? 'rgba(255, 255, 255, 0.18)'
+        : 'transparent',
+  };
   const boxPaddingClass =
     BOX_PADDING_CLASSES[overlayStyle.boxPaddingStep] ??
     'px-[3.4cqmin] py-[1.6cqmin] rounded-[1.6cqmin]';
@@ -1037,6 +1053,7 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
             src={mediaUrl ?? undefined}
             controls={Boolean(mediaUrl) && !isStageFullscreen}
             controlsList="nofullscreen"
+            style={videoTransformStyle}
             onDoubleClick={() => void handleToggleStageFullscreen()}
             onTimeUpdate={(e) => onTimeUpdate(e.currentTarget.currentTime)}
             onLoadedMetadata={(e) => {
@@ -1064,9 +1081,9 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
             className={
               mediaUrl && videoDimensions
                 ? isVideoWidthConstrained
-                  ? 'block w-full h-auto cursor-pointer'
-                  : 'block h-full w-auto cursor-pointer'
-                : 'w-full h-full object-contain cursor-pointer'
+                  ? 'block w-full h-auto cursor-pointer transition-transform duration-150'
+                  : 'block h-full w-auto cursor-pointer transition-transform duration-150'
+                : 'w-full h-full object-contain cursor-pointer transition-transform duration-150'
             }
             playsInline
           />
@@ -1100,9 +1117,10 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
             ref={videoContainerRef}
             className="absolute inset-0 [container-type:size] overflow-hidden pointer-events-none"
           >
-            {/* Track 1 Layer 1 (Permanent Always-On Blur Mask): Stays visible 100% of the time without flickering! */}
+            {/* Track 1 Layer 1 (Permanent Always-On Blur/Dark Mask): Stays upright outside transformed <video> */}
             {!suppressHtmlOverlayForBurnedRecap &&
-              (overlayStyle.blurStep > 0 || overlayStyle.bgOpacityStep > 0) && (
+              ((!maskCover.isSolidBar && overlayStyle.blurStep > 0) ||
+                maskCover.effectiveBgOpacity > 0.02) && (
               <div
                 onPointerDown={
                   blurMode === 'independent' ? handleBlurBoxPointerDown : handleOverlayPointerDown
@@ -1113,16 +1131,17 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
                 onPointerUp={
                   blurMode === 'independent' ? handleBlurBoxPointerUp : handleOverlayPointerUp
                 }
+                style={maskBoxInlineStyle}
                 title={
                   uiLanguage === 'my'
-                    ? 'အမြဲဖုံး Blur အကွက် — ဗီဒီယိုတစ်လျှောက်လုံး ပေါ်လိုက်ပျောက်လိုက်မဖြစ်ဘဲ အမြဲဖုံးထားပေးပါသည် (Mouse ဖြင့် စိတ်ကြိုက် ဆွဲရွှေ့နိုင်ပါသည်)'
-                    : 'Always-On Blur Mask — Permanently covers original hardcoded subtitles across the entire video (Drag to move)'
+                    ? 'အမြဲဖုံး Blur / Dark Mask — ဗီဒီယိုတစ်လျှောက်လုံး မူရင်းစာသားကို အမြဲဖုံးထားပေးပါသည် (Mouse ဖြင့် စိတ်ကြိုက် ဆွဲရွှေ့နိုင်ပါသည်)'
+                    : 'Always-On Blur / Dark Mask — Permanently covers original hardcoded subtitles across the entire video (Drag to move)'
                 }
                 className={`pointer-events-auto absolute ${
                   blurMode === 'independent' ? blurXPosClass : xPosClass
                 } ${
                   blurMode === 'independent' ? blurYPosClass : yPosClass
-                } -translate-x-1/2 -translate-y-1/2 z-10 ${blurWidthClass} ${blurExactHeightClass} rounded-[1.4cqmin] ${blurStrengthClass} ${bgOpacityClass} border shadow-lg transition-shadow touch-none flex items-start justify-end p-[0.6cqmin] ${
+                } -translate-x-1/2 -translate-y-1/2 z-10 ${blurWidthClass} ${blurExactHeightClass} rounded-[1.4cqmin] ${blurStrengthClass} border shadow-lg transition-shadow touch-none flex items-start justify-end p-[0.6cqmin] ${
                   isDraggingBlurBox || isDraggingOverlay
                     ? 'cursor-grabbing ring-2 ring-cyan-400/90'
                     : 'cursor-grab hover:ring-1 hover:ring-cyan-400/50'
@@ -1130,7 +1149,8 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
               >
                 {(blurMode === 'independent' || overlayStyle.hideSubtitleText) && (
                   <span className="px-1.5 py-0.5 rounded bg-cyan-950/80 border border-cyan-500/40 text-[9px] font-mono-tabular text-cyan-200 pointer-events-none opacity-80">
-                    BLUR ({blurMode === 'independent' ? blurXPct : textXPct}%,{' '}
+                    {maskCover.isSolidBar ? 'MASK' : 'BLUR'} (
+                    {blurMode === 'independent' ? blurXPct : textXPct}%,{' '}
                     {blurMode === 'independent' ? blurYPct : textYPct}%)
                   </span>
                 )}
