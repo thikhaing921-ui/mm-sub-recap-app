@@ -30,6 +30,11 @@ import {
   safeRemoveNativeTempDir,
   writeNativeUploadChunkPart,
 } from '../services/nativeMediaHelper.ts';
+import {
+  buildChannelBrandingAssScript,
+  computeChannelBrandingMetrics,
+  resolveChannelBranding,
+} from '../../src/utils/channelBranding.ts';
 
 function isYouTubeUrl(rawUrl: string): boolean {
   return /(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/i.test(rawUrl);
@@ -3189,6 +3194,7 @@ export function createMediaRouter(port: number): Router {
   router.post('/api/media/render-hardsub', async (req: Request, res: Response) => {
     let cleanupUploadDir: string | null = null;
     let renderJobDir: string | null = null;
+    let tempBrandingLogoPath: string | null = null;
     let renderSucceeded = false;
     const abortController = new AbortController();
     const handleClientDisconnect = () => {
@@ -3214,6 +3220,7 @@ export function createMediaRouter(port: number): Router {
         blurBand,
         mirrorVideo = false,
         videoZoom = 1.0,
+        channelBranding,
       } = req.body as {
         jobId?: string;
         uploadId?: string;
@@ -3229,6 +3236,14 @@ export function createMediaRouter(port: number): Router {
         activeSubtitleIntervals?: Array<{ start: number; end: number }>;
         mirrorVideo?: boolean;
         videoZoom?: number;
+        channelBranding?: {
+          enableChannelBranding?: boolean;
+          channelHandle?: string;
+          logoDataUrl?: string | null;
+          logoPosition?: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+          logoScalePct?: number;
+          logoOpacity?: number;
+        };
         blurBand?: {
           enabled: boolean;
           x: number;
@@ -3277,6 +3292,50 @@ export function createMediaRouter(port: number): Router {
       const fontsDir = await ensurePadaukFontDir(TEMP_MEDIA_ROOT);
       const outputFileName = 'rendered_hardsub.mp4';
       const outputVideoPath = path.join(jobDir, outputFileName);
+      const evenTargetW = Math.max(320, Math.round((Number(targetWidth) || 1280) / 2) * 2);
+      const evenTargetH = Math.max(240, Math.round((Number(targetHeight) || 720) / 2) * 2);
+
+      const resolvedBranding = resolveChannelBranding(channelBranding);
+      let ffmpegBranding:
+        | {
+            logoPath?: string;
+            logoWidthPx: number;
+            logoXExpr: string;
+            logoYExpr: string;
+            logoOpacity: number;
+            brandingAssContent?: string;
+          }
+        | undefined;
+
+      if (resolvedBranding.isActive) {
+        const metrics = computeChannelBrandingMetrics(evenTargetW, evenTargetH, resolvedBranding);
+        if (resolvedBranding.logoDataUrl) {
+          const match = /^data:image\/(png|webp);base64,([A-Za-z0-9+/=]+)$/i.exec(
+            resolvedBranding.logoDataUrl
+          );
+          if (match) {
+            const ext = match[1].toLowerCase() === 'webp' ? 'webp' : 'png';
+            const logoBuf = Buffer.from(match[2], 'base64');
+            if (logoBuf.length > 0 && logoBuf.length <= 1024 * 1024) {
+              tempBrandingLogoPath = path.join(jobDir, `branding_logo.${ext}`);
+              fs.writeFileSync(tempBrandingLogoPath, logoBuf);
+            }
+          }
+        }
+        const brandingAssContent = resolvedBranding.hasHandle
+          ? buildChannelBrandingAssScript(evenTargetW, evenTargetH, resolvedBranding)
+          : undefined;
+        if (tempBrandingLogoPath || brandingAssContent) {
+          ffmpegBranding = {
+            logoPath: tempBrandingLogoPath ?? undefined,
+            logoWidthPx: metrics.logoW,
+            logoXExpr: metrics.logoXExpr,
+            logoYExpr: metrics.logoYExpr,
+            logoOpacity: resolvedBranding.logoOpacity,
+            brandingAssContent,
+          };
+        }
+      }
 
       // Permanent always-on blur: ignore activeSubtitleIntervals so blur never flickers on/off
       const renderStats = await runNativeFfmpegHardsub({
@@ -3284,8 +3343,8 @@ export function createMediaRouter(port: number): Router {
         outputVideoPath,
         assContent,
         fontsDir,
-        targetWidth: Number(targetWidth) || 1280,
-        targetHeight: Number(targetHeight) || 720,
+        targetWidth: evenTargetW,
+        targetHeight: evenTargetH,
         fps: Number(fps) || 30,
         crf: Number(crf) || 22,
         includeAudio: Boolean(includeAudio),
@@ -3298,6 +3357,7 @@ export function createMediaRouter(port: number): Router {
             ? Math.max(1.0, Math.min(1.5, videoZoom))
             : 1.0,
         activeSubtitleIntervals: undefined,
+        branding: ffmpegBranding,
         abortSignal: abortController.signal,
       });
 
@@ -3326,6 +3386,13 @@ export function createMediaRouter(port: number): Router {
     } finally {
       req.off('close', handleClientDisconnect);
       req.off('aborted', handleClientDisconnect);
+      if (tempBrandingLogoPath) {
+        try {
+          if (fs.existsSync(tempBrandingLogoPath)) fs.unlinkSync(tempBrandingLogoPath);
+        } catch {
+          // ignore
+        }
+      }
       safeRemoveNativeTempDir(cleanupUploadDir);
       if (renderJobDir && !renderSucceeded) {
         try {

@@ -127,6 +127,7 @@ export type OverlayDisplayMode = 'myanmar' | 'bilingual' | 'english';
 export type OverlayTextColorId = 'amber' | 'white' | 'yellow' | 'emerald' | 'cyan' | 'rose';
 export type BlurBoxMode = 'auto_fit' | 'fixed_bar' | 'independent';
 export type SubtitleMaskMode = 'frosted_blur' | 'solid_bar';
+export type LogoCornerPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 
 export interface OverlayStyleConfig {
   xStep: number; // legacy 0..16 (10% to 90% in 5% steps)
@@ -154,6 +155,12 @@ export interface OverlayStyleConfig {
   showVisualCaptions?: boolean; // Show or hide Track 2 On-Screen Visual OCR floating captions (default true)
   visualCaptionFontSizeStep?: number; // 0..7 independent font size step for Track 2 floating Visual OCR captions
   hideSubtitleText?: boolean; // Hide all rendered subtitle/caption text while keeping the persistent Blur Box active
+  enableChannelBranding?: boolean; // Show Channel Logo PNG & Channel Name watermark on Hardsub Preview & MP4 render
+  channelHandle?: string; // English or Myanmar Unicode channel name
+  logoDataUrl?: string | null; // Persisted PNG/WebP data URL (quota-guarded)
+  logoPosition?: LogoCornerPosition; // Corner placement: top-left | top-right | bottom-left | bottom-right
+  logoScalePct?: number; // 6..25 (% of output video width, default 12)
+  logoOpacity?: number; // 0.2..1.0 (default 0.85)
 }
 
 export type RenderTextSourceMode = 'subtitles' | 'recap' | 'none';

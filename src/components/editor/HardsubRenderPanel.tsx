@@ -2,18 +2,23 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clapperboard,
   Download,
   EyeOff,
   FileText,
   Film,
+  ImagePlus,
   Play,
   Square,
   Subtitles,
+  Trash2,
   Zap,
 } from 'lucide-react';
 import {
   LogLevel,
+  LogoCornerPosition,
   OverlayDisplayMode,
   OverlayStyleConfig,
   PreviewSourceMode,
@@ -29,6 +34,13 @@ import {
   clampVideoZoom,
   resolveOverlayMaskCover,
 } from '../../utils/videoRatioPreset';
+import {
+  clampLogoOpacity,
+  clampLogoScalePct,
+  compressLogoImageToDataUrl,
+  resolveChannelBranding,
+  sanitizeChannelHandle,
+} from '../../utils/channelBranding';
 import {
   renderHardsubVideoMp4,
   renderHardsubVideoViaNativeFfmpeg,
@@ -89,6 +101,11 @@ export const HardsubRenderPanel: React.FC<HardsubRenderPanelProps> = ({
 }) => {
   const renderAbortRef = useRef<boolean>(false);
   const renderAbortControllerRef = useRef<AbortController | null>(null);
+  const logoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [brandingSectionOpen, setBrandingSectionOpen] = useState<boolean>(() =>
+    Boolean(overlayStyle.enableChannelBranding)
+  );
+  const [logoUploadError, setLogoUploadError] = useState<string | null>(null);
 
   const resolvedSubtitleSegments = useMemo(
     () => subtitleSegments ?? (previewSourceMode === 'original' ? segments : []),
@@ -593,6 +610,246 @@ export const HardsubRenderPanel: React.FC<HardsubRenderPanelProps> = ({
                 </span>
               </div>
             </div>
+          </div>
+        );
+      })()}
+
+      {(() => {
+        const branding = resolveChannelBranding(overlayStyle);
+        const corners: Array<{ id: LogoCornerPosition; label: string }> = [
+          { id: 'top-left', label: uiLanguage === 'my' ? '↖ ဘယ်အပေါ်' : '↖ Top-Left' },
+          { id: 'top-right', label: uiLanguage === 'my' ? '↗ ညာအပေါ်' : '↗ Top-Right' },
+          { id: 'bottom-left', label: uiLanguage === 'my' ? '↙ ဘယ်အောက်' : '↙ Bottom-Left' },
+          { id: 'bottom-right', label: uiLanguage === 'my' ? '↘ ညာအောက်' : '↘ Bottom-Right' },
+        ];
+
+        const handleLogoFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (!file || !onUpdateOverlayStyle) return;
+          setLogoUploadError(null);
+          try {
+            const compressed = await compressLogoImageToDataUrl(file);
+            onUpdateOverlayStyle({
+              logoDataUrl: compressed,
+              enableChannelBranding: true,
+            });
+          } catch (err) {
+            setLogoUploadError(
+              err instanceof Error ? err.message : 'Failed to process logo image.'
+            );
+          }
+        };
+
+        return (
+          <div className="bg-slate-900/90 border border-slate-800 rounded-md overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setBrandingSectionOpen((prev) => !prev)}
+              className="w-full px-2.5 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[11px] font-medium text-slate-200 font-myanmar truncate">
+                  {uiLanguage === 'my'
+                    ? 'Channel Logo နှင့် နာမည် Overlay'
+                    : 'Channel Logo & Name Overlay'}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono-tabular border ${
+                    branding.enabled
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-950 border-slate-800 text-slate-500'
+                  }`}
+                >
+                  {branding.enabled ? 'ON' : 'OFF'}
+                </span>
+              </div>
+              {brandingSectionOpen ? (
+                <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              )}
+            </button>
+
+            {brandingSectionOpen && (
+              <div className="px-2.5 pb-2.5 pt-1 border-t border-slate-800/80 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    disabled={isRenderingVideo || !onUpdateOverlayStyle}
+                    onClick={() =>
+                      onUpdateOverlayStyle?.({ enableChannelBranding: !branding.enabled })
+                    }
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-50 font-myanmar ${
+                      branding.enabled
+                        ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {uiLanguage === 'my'
+                      ? branding.enabled
+                        ? 'Branding ဖွင့်ထားသည်'
+                        : 'Branding ပိတ်ထားသည်'
+                      : branding.enabled
+                      ? 'Branding: ON'
+                      : 'Branding: OFF'}
+                  </button>
+
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={logoFileInputRef}
+                      type="file"
+                      accept="image/png,image/webp"
+                      className="hidden"
+                      onChange={(e) => void handleLogoFileSelected(e)}
+                    />
+                    <button
+                      type="button"
+                      disabled={isRenderingVideo || !onUpdateOverlayStyle}
+                      onClick={() => logoFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-medium bg-indigo-600/25 hover:bg-indigo-600/35 border border-indigo-500/50 text-indigo-200 cursor-pointer disabled:opacity-50 font-myanmar"
+                    >
+                      <ImagePlus className="w-3 h-3" />
+                      <span>
+                        {branding.hasLogo
+                          ? uiLanguage === 'my'
+                            ? 'Logo ပြောင်းရန်'
+                            : 'Change Logo'
+                          : uiLanguage === 'my'
+                          ? 'Logo PNG တင်ရန်'
+                          : 'Upload PNG/WebP'}
+                      </span>
+                    </button>
+                    {branding.hasLogo && (
+                      <button
+                        type="button"
+                        disabled={isRenderingVideo || !onUpdateOverlayStyle}
+                        onClick={() => {
+                          setLogoUploadError(null);
+                          onUpdateOverlayStyle?.({ logoDataUrl: null });
+                        }}
+                        title={uiLanguage === 'my' ? 'Logo ဖယ်ရှားရန်' : 'Clear Logo'}
+                        className="p-1 rounded bg-slate-950 hover:bg-red-950/60 border border-slate-800 hover:border-red-700/60 text-slate-400 hover:text-red-300 cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {branding.logoDataUrl && (
+                  <div className="flex items-center gap-2 px-2 py-1.5 rounded bg-slate-950/80 border border-slate-800">
+                    <img
+                      src={branding.logoDataUrl}
+                      alt="Channel logo preview"
+                      className="w-8 h-8 object-contain rounded bg-slate-900 border border-slate-800 shrink-0"
+                    />
+                    <span className="text-[10.5px] text-slate-400 font-myanmar truncate">
+                      {uiLanguage === 'my'
+                        ? 'Logo PNG သိမ်းဆည်းပြီး (Refresh လုပ်လည်း မပျောက်ပါ)'
+                        : 'Logo saved (persisted across refreshes)'}
+                    </span>
+                  </div>
+                )}
+
+                {logoUploadError && (
+                  <p className="text-[10.5px] text-red-300 bg-red-950/40 border border-red-900/50 rounded px-2 py-1">
+                    {logoUploadError}
+                  </p>
+                )}
+
+                <div className="space-y-1">
+                  <label className="block text-[10.5px] text-slate-400 font-myanmar">
+                    {uiLanguage === 'my'
+                      ? 'Channel နာမည် (English / မြန်မာ)'
+                      : 'Channel Name (English / Myanmar Unicode)'}
+                  </label>
+                  <input
+                    type="text"
+                    disabled={isRenderingVideo || !onUpdateOverlayStyle}
+                    value={overlayStyle.channelHandle ?? ''}
+                    maxLength={80}
+                    onChange={(e) =>
+                      onUpdateOverlayStyle?.({
+                        channelHandle: sanitizeChannelHandle(e.target.value),
+                      })
+                    }
+                    placeholder={
+                      uiLanguage === 'my'
+                        ? 'ဥပမာ - @MyChannelMM သို့မဟုတ် မြန်မာနာမည်'
+                        : 'e.g. @MyChannelMM or မြန်မာချန်နယ်'
+                    }
+                    className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 text-[11px] text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-indigo-500 disabled:opacity-50 font-myanmar"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {corners.map((corner) => (
+                    <button
+                      key={corner.id}
+                      type="button"
+                      disabled={isRenderingVideo || !onUpdateOverlayStyle}
+                      onClick={() => onUpdateOverlayStyle?.({ logoPosition: corner.id })}
+                      className={`px-2 py-1 rounded text-[10.5px] font-medium border transition-colors cursor-pointer disabled:opacity-50 font-myanmar ${
+                        branding.logoPosition === corner.id
+                          ? 'bg-indigo-600/30 border-indigo-500/70 text-indigo-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {corner.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-1.5 pt-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10.5px] text-slate-400 w-16 shrink-0 font-myanmar">
+                      {uiLanguage === 'my' ? 'Logo အရွယ်:' : 'Scale:'}
+                    </span>
+                    <input
+                      type="range"
+                      min={6}
+                      max={25}
+                      step={1}
+                      disabled={isRenderingVideo || !onUpdateOverlayStyle}
+                      value={branding.logoScalePct}
+                      onChange={(e) =>
+                        onUpdateOverlayStyle?.({
+                          logoScalePct: clampLogoScalePct(parseInt(e.target.value, 10)),
+                        })
+                      }
+                      className="w-full accent-indigo-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg disabled:opacity-50"
+                    />
+                    <span className="font-mono-tabular text-[10.5px] text-indigo-300 font-semibold min-w-[36px] text-right">
+                      {branding.logoScalePct}%
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10.5px] text-slate-400 w-16 shrink-0 font-myanmar">
+                      {uiLanguage === 'my' ? 'အလင်းဖောက်:' : 'Opacity:'}
+                    </span>
+                    <input
+                      type="range"
+                      min={0.2}
+                      max={1.0}
+                      step={0.05}
+                      disabled={isRenderingVideo || !onUpdateOverlayStyle}
+                      value={branding.logoOpacity}
+                      onChange={(e) =>
+                        onUpdateOverlayStyle?.({
+                          logoOpacity: clampLogoOpacity(parseFloat(e.target.value)),
+                        })
+                      }
+                      className="w-full accent-indigo-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg disabled:opacity-50"
+                    />
+                    <span className="font-mono-tabular text-[10.5px] text-indigo-300 font-semibold min-w-[36px] text-right">
+                      {Math.round(branding.logoOpacity * 100)}%
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         );
       })()}

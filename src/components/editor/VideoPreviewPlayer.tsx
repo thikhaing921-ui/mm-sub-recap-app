@@ -43,6 +43,7 @@ import {
   applySrtStylingToText,
   parseStyledLineToSpans,
 } from '../../utils/srtStyling';
+import { resolveChannelBranding } from '../../utils/channelBranding';
 
 function renderStyledPreviewOverlayText(
   rawText: string,
@@ -1313,6 +1314,63 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
                 </div>
               );
             })}
+
+            {/* Layer 4 (Channel Branding Overlay): Outside transformed <video> so Mirror Flip / Zoom never flip or crop it */}
+            {!suppressHtmlOverlayForBurnedRecap && (() => {
+              const branding = resolveChannelBranding(overlayStyle);
+              if (!branding.isActive) return null;
+              const isLeft =
+                branding.logoPosition === 'top-left' ||
+                branding.logoPosition === 'bottom-left';
+              const isTop =
+                branding.logoPosition === 'top-left' ||
+                branding.logoPosition === 'top-right';
+
+              return (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: isTop ? '2.2%' : undefined,
+                    bottom: !isTop ? '2.2%' : undefined,
+                    left: isLeft ? '2.2%' : undefined,
+                    right: !isLeft ? '2.2%' : undefined,
+                    opacity: branding.logoOpacity,
+                    gap: '0.8cqmin',
+                    maxWidth: '92%',
+                  }}
+                  className={`z-30 flex flex-col pointer-events-none select-none ${
+                    isLeft ? 'items-start text-left' : 'items-end text-right'
+                  }`}
+                >
+                  {branding.logoDataUrl && (
+                    <img
+                      src={branding.logoDataUrl}
+                      alt="Channel logo overlay"
+                      style={{
+                        width: `${branding.logoScalePct}cqw`,
+                        height: 'auto',
+                        display: 'block',
+                      }}
+                      className="object-contain drop-shadow-[0_1px_4px_rgba(0,0,0,0.75)]"
+                    />
+                  )}
+                  {branding.hasHandle && (
+                    <span
+                      style={{
+                        fontSize: '2.7cqmin',
+                        lineHeight: 1.35,
+                        fontWeight: 700,
+                        color: '#ffffff',
+                        textShadow: '0 1px 3px rgba(0, 0, 0, 0.9)',
+                      }}
+                      className="font-myanmar whitespace-nowrap"
+                    >
+                      {branding.channelHandle}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
 

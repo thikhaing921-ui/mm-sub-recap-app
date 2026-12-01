@@ -1,5 +1,15 @@
 import { OverlayStyleConfig, OverlayTextColorId } from '../../types/subtitle';
 import { clampVideoZoom } from '../../utils/videoRatioPreset';
+import {
+  DEFAULT_LOGO_OPACITY,
+  DEFAULT_LOGO_POSITION,
+  DEFAULT_LOGO_SCALE_PCT,
+  clampLogoOpacity,
+  clampLogoScalePct,
+  sanitizeChannelHandle,
+  sanitizeLogoDataUrl,
+  sanitizeLogoPosition,
+} from '../../utils/channelBranding';
 
 export const OVERLAY_STYLE_STORAGE_KEY = 'subtitle_video_overlay_style_v1';
 
@@ -28,6 +38,12 @@ export const DEFAULT_OVERLAY_STYLE: OverlayStyleConfig = {
   autoFitByRatio: true,
   showVisualCaptions: true,
   visualCaptionFontSizeStep: 2,
+  enableChannelBranding: false,
+  channelHandle: '',
+  logoDataUrl: null,
+  logoPosition: DEFAULT_LOGO_POSITION,
+  logoScalePct: DEFAULT_LOGO_SCALE_PCT,
+  logoOpacity: DEFAULT_LOGO_OPACITY,
 };
 
 // 1% fine-resolution static Tailwind classes (0% to 100%) so users can move Blur & Subtitle freely with 1% precision
@@ -307,6 +323,12 @@ export function loadSavedOverlayStyle(): OverlayStyleConfig {
           : DEFAULT_OVERLAY_STYLE.maskDarkOpacity,
       mirrorVideo: Boolean(parsed.mirrorVideo),
       videoZoom: clampVideoZoom(parsed.videoZoom),
+      enableChannelBranding: Boolean(parsed.enableChannelBranding),
+      channelHandle: sanitizeChannelHandle(parsed.channelHandle),
+      logoDataUrl: sanitizeLogoDataUrl(parsed.logoDataUrl),
+      logoPosition: sanitizeLogoPosition(parsed.logoPosition),
+      logoScalePct: clampLogoScalePct(parsed.logoScalePct),
+      logoOpacity: clampLogoOpacity(parsed.logoOpacity),
     };
   } catch {
     return DEFAULT_OVERLAY_STYLE;

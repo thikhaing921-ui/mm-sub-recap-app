@@ -248,6 +248,14 @@ export interface NativeFfmpegHardsubParams {
   };
   mirrorVideo?: boolean;
   videoZoom?: number;
+  branding?: {
+    logoPath?: string;
+    logoWidthPx: number;
+    logoXExpr: string;
+    logoYExpr: string;
+    logoOpacity: number;
+    brandingAssContent?: string;
+  };
   abortSignal?: AbortSignal;
 }
 
@@ -269,11 +277,24 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
     fs.writeFileSync(assPath, params.assContent, 'utf-8');
   }
 
+  const brandingAssPath = path.join(jobDir, 'branding_handle.ass');
+  const hasBrandingLogo = Boolean(
+    params.branding?.logoPath && fs.existsSync(params.branding.logoPath)
+  );
+  const hasBrandingAss = Boolean(
+    params.branding?.brandingAssContent &&
+      /\bDialogue:\s/i.test(params.branding.brandingAssContent)
+  );
+  if (hasBrandingAss && params.branding?.brandingAssContent) {
+    fs.writeFileSync(brandingAssPath, params.branding.brandingAssContent, 'utf-8');
+  }
+
   // Escape path for ffmpeg filter string (handle colons/backslashes/quotes on Windows & Linux)
   const escapeFilterPath = (p: string) =>
     p.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
 
   const escapedAss = escapeFilterPath(assPath);
+  const escapedBrandingAss = escapeFilterPath(brandingAssPath);
   const escapedFontsDir = params.fontsDir ? escapeFilterPath(params.fontsDir) : '';
 
   const evenW = Math.max(320, Math.round(params.targetWidth / 2) * 2);
@@ -304,13 +325,12 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
       : `ass=filename='${escapedAss}'`
     : '';
 
-  // Permanent Always-On Blur/Mask: never gate blur/drawbox with enable='between(...)' so original subtitles
-  // remain continuously masked across 100% of video frames with zero flickering and faster FFmpeg evaluation.
+  // Filter order: [0:v] -> hflip -> zoom+crop -> fps -> Blur/Mask -> Subtitle ASS -> Logo PNG -> Channel Name ASS
   const shouldApplyBlurBand = Boolean(params.blurBand && params.blurBand.enabled);
 
-  let filterComplex = assFilter
-    ? `${baseChain},${assFilter}[vout]`
-    : `${baseChain}[vout]`;
+  let preBrandingChain = assFilter
+    ? `${baseChain},${assFilter}`
+    : `${baseChain}`;
 
   if (shouldApplyBlurBand && params.blurBand) {
     const bx = Math.max(0, Math.min(evenW - 16, Math.round(params.blurBand.x / 2) * 2));
@@ -337,14 +357,42 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
     if (lumaR > 0) {
       const postOverlayFilters = [drawboxClause, assFilter].filter(Boolean).join(',');
       const postChain = postOverlayFilters ? `,${postOverlayFilters}` : '';
-      filterComplex =
+      preBrandingChain =
         `${baseChain},split=2[base][tmp];` +
         `[tmp]crop=${bw}:${bh}:${bx}:${by},boxblur=luma_radius=${lumaR}:luma_power=2:chroma_radius=${chromaR}:chroma_power=2[blurred];` +
-        `[base][blurred]overlay=${bx}:${by}${postChain}[vout]`;
+        `[base][blurred]overlay=${bx}:${by}${postChain}`;
     } else if (drawboxClause) {
       const postChain = assFilter ? `,${assFilter}` : '';
-      filterComplex = `${baseChain},${drawboxClause}${postChain}[vout]`;
+      preBrandingChain = `${baseChain},${drawboxClause}${postChain}`;
     }
+  }
+
+  let filterComplex = `${preBrandingChain}[vout]`;
+  if (hasBrandingLogo || hasBrandingAss) {
+    const brandingStages: string[] = [];
+    let currentLabel = '[subtitled]';
+
+    if (hasBrandingLogo && params.branding) {
+      const logoW = Math.max(24, Math.round(params.branding.logoWidthPx || 120));
+      const alpha = Math.max(0.2, Math.min(1.0, params.branding.logoOpacity ?? 0.85)).toFixed(2);
+      const logoX = params.branding.logoXExpr || 'W-w-28';
+      const logoY = params.branding.logoYExpr || '28';
+      const logoOutLabel = hasBrandingAss ? '[post_logo]' : '[vout]';
+      brandingStages.push(
+        `[1:v]scale=${logoW}:-1:flags=lanczos,format=rgba,colorchannelmixer=aa=${alpha}[logo]`,
+        `${currentLabel}[logo]overlay=${logoX}:${logoY}:format=auto:eof_action=repeat${logoOutLabel}`
+      );
+      currentLabel = logoOutLabel;
+    }
+
+    if (hasBrandingAss) {
+      const handleAssFilter = escapedFontsDir
+        ? `ass=filename='${escapedBrandingAss}':fontsdir='${escapedFontsDir}'`
+        : `ass=filename='${escapedBrandingAss}'`;
+      brandingStages.push(`${currentLabel}${handleAssFilter}[vout]`);
+    }
+
+    filterComplex = [`${preBrandingChain}[subtitled]`, ...brandingStages].join(';');
   }
 
   const timeArgs: string[] = [];
@@ -400,41 +448,55 @@ export async function runNativeFfmpegHardsub(params: NativeFfmpegHardsubParams):
     return new Error(String(err || 'Native FFmpeg hardsub rendering failed.'));
   };
 
+  const logoInputArgs =
+    hasBrandingLogo && params.branding?.logoPath ? ['-i', params.branding.logoPath] : [];
+
   let lastErr: unknown = null;
-  for (const enc of encodersToTry) {
-    try {
-      const ffArgs = [
-        '-hide_banner',
-        '-y',
-        ...timeArgs,
-        '-i',
-        params.inputVideoPath,
-        '-filter_complex',
-        filterComplex,
-        '-map',
-        '[vout]',
-        ...enc.args,
-        ...audioArgs,
-        '-movflags',
-        '+faststart',
-        params.outputVideoPath,
-      ];
-      await spawnFfmpegAndWait(ffArgs, {
-        abortSignal: params.abortSignal,
-        timeoutMs: 900000,
-        maxBuffer: 25 * 1024 * 1024,
-      });
-      if (fs.existsSync(params.outputVideoPath) && fs.statSync(params.outputVideoPath).size > 1024) {
-        return {
-          durationElapsedMs: Date.now() - startedAt,
-          encoderUsed: enc.name,
-        };
+  try {
+    for (const enc of encodersToTry) {
+      try {
+        const ffArgs = [
+          '-hide_banner',
+          '-y',
+          ...timeArgs,
+          '-i',
+          params.inputVideoPath,
+          ...logoInputArgs,
+          '-filter_complex',
+          filterComplex,
+          '-map',
+          '[vout]',
+          ...enc.args,
+          ...audioArgs,
+          '-movflags',
+          '+faststart',
+          params.outputVideoPath,
+        ];
+        await spawnFfmpegAndWait(ffArgs, {
+          abortSignal: params.abortSignal,
+          timeoutMs: 900000,
+          maxBuffer: 25 * 1024 * 1024,
+        });
+        if (fs.existsSync(params.outputVideoPath) && fs.statSync(params.outputVideoPath).size > 1024) {
+          return {
+            durationElapsedMs: Date.now() - startedAt,
+            encoderUsed: enc.name,
+          };
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message === RENDER_ABORTED_MSG) {
+          throw err;
+        }
+        lastErr = formatExecStderr(err);
       }
-    } catch (err) {
-      if (err instanceof Error && err.message === RENDER_ABORTED_MSG) {
-        throw err;
+    }
+  } finally {
+    for (const tempAss of [assPath, brandingAssPath]) {
+      try {
+        if (fs.existsSync(tempAss)) fs.unlinkSync(tempAss);
+      } catch {
+        // ignore cleanup errors; TTL GC sweeps jobDir
       }
-      lastErr = formatExecStderr(err);
     }
   }
 

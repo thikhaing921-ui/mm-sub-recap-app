@@ -47,6 +47,12 @@ import {
   computeRenderRatioMetrics,
   resolveOverlayMaskCover,
 } from '../utils/videoRatioPreset';
+import {
+  ChannelBrandingMetrics,
+  ResolvedChannelBranding,
+  computeChannelBrandingMetrics,
+  resolveChannelBranding,
+} from '../utils/channelBranding';
 
 export interface RenderVideoOptions {
   resolution: VideoExportResolution;
@@ -995,6 +1001,73 @@ function compositePersistentBlurBoxFast(
   }
 }
 
+interface PreparedCanvasBranding {
+  branding: ResolvedChannelBranding;
+  metrics: ChannelBrandingMetrics;
+  logoImage: HTMLImageElement | null;
+}
+
+async function preloadCanvasBranding(
+  width: number,
+  height: number,
+  style: OverlayStyleConfig
+): Promise<PreparedCanvasBranding | null> {
+  const branding = resolveChannelBranding(style);
+  if (!branding.isActive) return null;
+  const metrics = computeChannelBrandingMetrics(width, height, branding);
+  let logoImage: HTMLImageElement | null = null;
+  if (branding.logoDataUrl) {
+    try {
+      logoImage = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('Failed to load branding logo onto canvas.'));
+        img.src = branding.logoDataUrl!;
+      });
+    } catch {
+      logoImage = null;
+    }
+  }
+  if (!logoImage && !branding.hasHandle) return null;
+  return { branding, metrics, logoImage };
+}
+
+function compositeChannelBrandingOverlay(
+  ctx: CanvasRenderingContext2D,
+  prepared: PreparedCanvasBranding | null
+): void {
+  if (!prepared) return;
+  const { branding, metrics, logoImage } = prepared;
+  ctx.save();
+  ctx.globalAlpha = branding.logoOpacity;
+
+  if (logoImage && metrics.logoW > 0 && metrics.logoH > 0) {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
+    ctx.shadowBlur = Math.max(2, Math.round(metrics.logoW * 0.04));
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 1;
+    ctx.drawImage(logoImage, metrics.logoX, metrics.logoY, metrics.logoW, metrics.logoH);
+  }
+
+  if (branding.hasHandle) {
+    ctx.font = `700 ${metrics.handleFontSize}px "Padauk", "Pyidaungsu", sans-serif`;
+    ctx.textAlign = metrics.isLeft ? 'left' : 'right';
+    ctx.textBaseline = metrics.isTop ? 'top' : 'bottom';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+    ctx.shadowBlur = 4;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 1;
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(2, metrics.handleFontSize * 0.11);
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+    ctx.strokeText(branding.channelHandle, metrics.handleX, metrics.handleY);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(branding.channelHandle, metrics.handleX, metrics.handleY);
+  }
+
+  ctx.restore();
+}
+
 /**
  * Composites the pre-rendered subtitle text bitmap onto `ctx` on top of the permanent blur box.
  */
@@ -1884,6 +1957,7 @@ async function tryRenderWithWebCodecsDemuxPipeline(
     canvas.height = height;
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return false;
+    const preparedBranding = await preloadCanvasBranding(width, height, overlayStyle);
 
     const totalFrames = Math.max(1, Math.ceil(renderDuration * fps));
     const frameDurationUs = Math.round((1 / fps) * 1_000_000);
@@ -1967,6 +2041,8 @@ async function tryRenderWithWebCodecsDemuxPipeline(
             episodeSourceLang
           );
         }
+
+        compositeChannelBrandingOverlay(ctx, preparedBranding);
 
         hasDrawnAtLeastOneFrame = true;
         lastCanvasFrameTimestamp = srcPts;
@@ -2220,6 +2296,7 @@ async function renderWithMediaRecorderFallback(
   canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Unable to create 2D canvas context.');
+  const preparedBranding = await preloadCanvasBranding(width, height, overlayStyle);
 
   const canvasStream = canvas.captureStream(fps);
   const combinedStream = new MediaStream(canvasStream.getVideoTracks());
@@ -2323,6 +2400,7 @@ async function renderWithMediaRecorderFallback(
           episodeSourceLang
         );
       }
+      compositeChannelBrandingOverlay(ctx, preparedBranding);
 
       const pct = Math.min(90, Math.round((t / renderDuration) * 88));
       const approxFrame = Math.min(totalFrames, Math.round(t * fps));
@@ -2633,6 +2711,7 @@ export async function renderHardsubVideoMp4(
       canvas.height = height;
       const ctx = canvas.getContext('2d', { alpha: false });
       if (!ctx) throw new Error('Failed to acquire 2D Canvas rendering context.');
+      const preparedBranding = await preloadCanvasBranding(width, height, overlayStyle);
 
       const frameDurationUs = Math.round((1 / fps) * 1_000_000);
       const loopStartMs = performance.now();
@@ -2709,6 +2788,8 @@ export async function renderHardsubVideoMp4(
             episodeSourceLang
           );
         }
+
+        compositeChannelBrandingOverlay(ctx, preparedBranding);
 
         const frame = new VideoFrame(canvas, {
           timestamp: Math.round((i / fps) * 1_000_000),
@@ -3212,6 +3293,17 @@ export async function renderHardsubVideoViaNativeFfmpeg(
   const maskCover = resolveOverlayMaskCover(overlayStyle);
   const mirrorVideo = Boolean(overlayStyle.mirrorVideo);
   const videoZoom = clampVideoZoom(overlayStyle.videoZoom);
+  const branding = resolveChannelBranding(overlayStyle);
+  const channelBrandingPayload = branding.isActive
+    ? {
+        enableChannelBranding: branding.enabled,
+        channelHandle: branding.channelHandle,
+        logoDataUrl: branding.logoDataUrl,
+        logoPosition: branding.logoPosition,
+        logoScalePct: branding.logoScalePct,
+        logoOpacity: branding.logoOpacity,
+      }
+    : undefined;
   const persistentBlur = computePersistentBlurRect(width, height, overlayStyle);
   const blurBand = persistentBlur
     ? {
@@ -3282,6 +3374,7 @@ export async function renderHardsubVideoViaNativeFfmpeg(
       blurBand,
       mirrorVideo,
       videoZoom,
+      channelBranding: channelBrandingPayload,
     }),
   });
 
